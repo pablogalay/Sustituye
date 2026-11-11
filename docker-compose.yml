@@ -1,6 +1,7 @@
 services:
   db:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: substitutions
       POSTGRES_USER: substitutions
@@ -13,6 +14,7 @@ services:
     volumes: [postgres_data:/var/lib/postgresql/data]
   api:
     build: ./backend
+    restart: unless-stopped
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://substitutions:substitutions@db:5432/substitutions
@@ -26,10 +28,12 @@ services:
     ports: ["8000:8000"]
   web:
     build: ./frontend
+    restart: unless-stopped
     depends_on: [api]
     ports: ["3000:80"]
   sync:
     build: ./sync
+    restart: unless-stopped
     env_file: .env
     environment:
       APP_API_URL: http://api:8000
