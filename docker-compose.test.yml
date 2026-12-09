@@ -1,0 +1,23 @@
+# Throwaway PostgreSQL for the backend integration tests. It is completely separate from
+# the production stack in docker-compose.yml: its own project name, port and database,
+# and its data lives in RAM (tmpfs), so it disappears when the container stops.
+#
+#   docker compose -f docker-compose.test.yml up -d --wait
+#   cd backend && TEST_DATABASE_URL=postgresql+psycopg://sustituye:sustituye@localhost:55432/sustituye_test python -m pytest tests/integration
+#   docker compose -f docker-compose.test.yml down
+name: sustituye-test
+services:
+  test-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: sustituye_test
+      POSTGRES_USER: sustituye
+      POSTGRES_PASSWORD: sustituye
+      TZ: UTC
+    ports: ["127.0.0.1:55432:5432"]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sustituye -d sustituye_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

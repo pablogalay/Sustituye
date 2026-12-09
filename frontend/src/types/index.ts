@@ -1,0 +1,15 @@
+export type Teacher={id:number;first_name:string;last_name:string;email:string;active:boolean;duty_weight:number};
+export type Group={id:number;name:string};
+export type Classroom={id:number;name:string};
+export type Slot={id:number;weekday:string;period_number:number;start_time:string;end_time:string};
+export type User={sub:string;role:'admin'|'teacher';teacher_id?:number};
+// A corridor post of one session. generated=false means the post has not been created yet
+// (GET endpoints never create it): id and teacher_id are then null.
+export type HallwayDuty={id:number|null;date:string;timeslot_id:number;post:string;label:string;teacher_id:number|null;generated:boolean};
+export type HallwayRoster={date:string;posts:{post:string;label:string}[];duties:HallwayDuty[];pending_count:number};
+export type DashboardHallwayDuty=Pick<HallwayDuty,'timeslot_id'|'post'|'label'|'teacher_id'|'generated'>;
+export type DashboardData={date:string;substitutions:Absence[];absence_count:number;covering_count:number;unassigned_count:number;hallway_duties:DashboardHallwayDuty[];hallway_uncovered_count:number;hallway_pending_count:number};
+export type Absence={id:number;date:string;timeslot_id:number;absent_teacher_id:number;class_group_id:number;class_group_name?:string|null;classroom_id:number;classroom_name?:string|null;task_left:string;observations?:string|null;substitute_teacher_id?:number|null;created_at?:string};
+export type EmailLogEntry={id:number;recipient_email:string;subject:string;sent_at:string;status:'SUCCESS'|'ERROR';error_message:string|null};
+export type TeacherAvailabilityStatus='GUARD'|'SUPPORT'|'BUSY'|'ABSENT'|'UNAVAILABLE';
+export type TeacherStatusEntry={id:number;first_name:string;last_name:string;status:TeacherAvailabilityStatus};

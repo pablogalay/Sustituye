@@ -1,0 +1,24 @@
+# One-off operations (Phase 1C.0a). Never started by `docker compose up`.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ops.yml --profile ops run --rm migrate
+#
+# `migrate` runs `alembic upgrade head` with the MIGRATIONS role (sustituye_migrator,
+# owner of the schema) and exits. Its credentials live ONLY in .env.migrator (outside the
+# repository, restricted permissions; template: .env.migrator.example), never in .env,
+# which the api and sync services receive. After migrating, apply the grants
+# (ops/roles/grants_1c0.sql) with the same role before starting the API: the API refuses
+# to start unless the database is exactly at the revision it was built for.
+#
+# Kept out of docker-compose.yml on purpose: a missing .env.migrator must not break the
+# everyday compose commands of the production stack.
+services:
+  migrate:
+    build: ./backend
+    profiles: ["ops"]
+    restart: "no"
+    env_file: .env.migrator
+    environment:
+      SUSTITUYE_ENV: production
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    depends_on:
+      db: { condition: service_healthy }

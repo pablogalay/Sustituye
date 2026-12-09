@@ -1,0 +1,362 @@
+"""PostgreSQL roles and EFFECTIVE privileges (design v3, 6 and 13.8; Phase 1C.0a).
+
+Everything is checked by connecting with the real role and trying the operation, or by
+asking PostgreSQL for the effective privileges (has_*_privilege), never by reading what a
+configuration file declares. The bootstrap superuser is not used here at all.
+"""
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.pool import NullPool
+
+from .conftest import BACKEND_DIR, role_url, run_alembic
+
+DENIED = '42501'  # insufficient_privilege
+MONDAY = '2099-09-07'
+
+
+@pytest.fixture(scope='module')
+def diag_engine(pg_roles):
+    engine = create_engine(role_url('sustituye_diag'), poolclass=NullPool)  # CONNECTION LIMIT 2
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(scope='module')
+def backup_engine(pg_roles):
+    engine = create_engine(role_url('sustituye_backup'), poolclass=NullPool)
+    yield engine
+    engine.dispose()
+
+
+def sqlstate(error):
+    return getattr(error.orig, 'sqlstate', None)
+
+
+def denied(engine, sql, params=None, *, code=DENIED):
+    """The statement must fail with ``code`` (permission denied by default). Rolled back."""
+    with engine.connect() as conn:
+        with pytest.raises(DBAPIError) as error:
+            with conn.begin():
+                conn.execute(text(sql), params or {})
+    assert sqlstate(error.value) == code, f'{sql!r} -> {error.value.orig!r}'
+
+
+@pytest.fixture()
+def school(clean_db):
+    """One session, three teachers, a group and a classroom (prepared by the migrations role)."""
+    with clean_db.begin() as conn:
+        slot = conn.execute(text("INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Monday',1,'08:25','09:20') RETURNING id")).scalar()
+        teachers = [conn.execute(text("INSERT INTO teachers (first_name,last_name,email,active) VALUES ('R',:l,:e,true) RETURNING id"),
+                                 {'l': f'Role{i}', 'e': f'role{i}@x.test'}).scalar() for i in range(3)]
+        conn.execute(text("INSERT INTO class_groups (name) VALUES ('RG')")); conn.execute(text("INSERT INTO classrooms (name) VALUES ('RR')"))
+    return slot, teachers
+
+
+# --- test 3 / R-01..R-04, R-07: the application role cannot change the schema nor bypass the triggers
+@pytest.mark.parametrize('sql', [
+    'ALTER TABLE absences DISABLE TRIGGER ALL',
+    'ALTER TABLE absences DISABLE TRIGGER trg_absences_no_delete',
+    'ALTER TABLE duty_assignments DISABLE TRIGGER USER',
+    'ALTER TABLE absences ADD COLUMN x integer',
+    'ALTER TABLE absences DROP CONSTRAINT uq_absences_external_ref',
+    'DROP TABLE absences',
+    'DROP TRIGGER trg_operations_append_only ON operations',
+    'DROP FUNCTION history_reject_modification()',
+    'CREATE TABLE intruder (id integer)',
+    'CREATE TEMP TABLE intruder (id integer)',
+    'CREATE FUNCTION public.intruder() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+    'CREATE TRIGGER intruder BEFORE INSERT ON absences FOR EACH ROW EXECUTE FUNCTION history_reject_modification()',
+    'CREATE SCHEMA intruder',
+    'SET session_replication_role = replica',
+    'SET ROLE sustituye_migrator',
+    'ALTER ROLE sustituye_app SUPERUSER',
+    'TRUNCATE absences',
+    'TRUNCATE operations',
+    'TRUNCATE assignment_statistics',
+    "COPY (SELECT 1) TO PROGRAM 'echo x'",
+])
+def test_application_role_cannot_alter_the_schema_nor_bypass_protections(clean_db, app_engine, sql):
+    denied(app_engine, sql)
+
+
+@pytest.mark.parametrize('table', ['operations', 'record_changes', 'duty_assignments', 'load_adjustments', 'academic_years', 'timeslots'])
+def test_application_role_cannot_write_history_tables_nor_sessions(clean_db, app_engine, table):
+    denied(app_engine, f'DELETE FROM {table}')
+    denied(app_engine, f'UPDATE {table} SET id = id')
+
+
+@pytest.mark.parametrize('sql', [
+    "INSERT INTO operations (kind, actor_type) VALUES ('CORRECTION', 'ADMIN')",
+    "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Friday',9,'20:00','21:00')",
+    'DELETE FROM idempotency_keys',
+    'DELETE FROM email_logs',
+    'DELETE FROM class_groups',
+])
+def test_application_role_cannot_insert_or_delete_outside_its_grants(clean_db, app_engine, sql):
+    denied(app_engine, sql)
+
+
+@pytest.mark.parametrize('sql', [
+    "UPDATE absences SET source = 'LEGACY'",
+    'UPDATE absences SET academic_year_id = NULL',
+    "UPDATE absences SET status = 'CANCELLED'",
+    'UPDATE absences SET created_operation_id = NULL',
+    "UPDATE absences SET external_ref = 'x'",
+    'UPDATE absences SET updated_at = now()',
+    "UPDATE hallway_posts SET source = 'GENERATED'",
+    'UPDATE hallway_posts SET generated_operation_id = NULL',
+    "UPDATE hallway_posts SET status = 'CANCELLED'",
+    'UPDATE availability SET valid_to = CURRENT_DATE',
+    'UPDATE availability SET teacher_id = teacher_id',
+])
+def test_application_role_cannot_write_provenance_or_history_columns(clean_db, app_engine, sql):
+    """R-05 (transitional form): the history/provenance columns are not writable. The old
+    columns (substitute_teacher_id, hallway teacher_id/weight) still are until 1C.2."""
+    denied(app_engine, sql)
+
+
+def test_columns_set_by_before_triggers_need_no_privilege(school, app_engine):
+    """R-06: academic_year_id (trigger) and updated_at (trigger) are written although the
+    application role has no privilege on them."""
+    slot, teachers = school
+    with app_engine.begin() as conn:
+        absence = conn.execute(text(
+            "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,created_at) "
+            "VALUES (:d,:s,:t,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'x',now()) RETURNING id"),
+            {'d': MONDAY, 's': slot, 't': teachers[0]}).scalar()
+        conn.execute(text("UPDATE absences SET task_left = 'y' WHERE id = :id"), {'id': absence})
+        updated_at = conn.execute(text('SELECT updated_at FROM absences WHERE id = :id'), {'id': absence}).scalar()
+    assert updated_at is not None
+
+
+def test_history_triggers_still_apply_to_the_application_role(school, app_engine, clean_db):
+    """A LEGACY absence cannot be deleted by the application role either (the transitional
+    DELETE privilege only reaches non-history rows)."""
+    slot, teachers = school
+    with clean_db.begin() as conn:  # prepared by the migrations role
+        legacy = conn.execute(text(
+            "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,source) "
+            "VALUES (:d,:s,:t,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'legacy','LEGACY') RETURNING id"),
+            {'d': MONDAY, 's': slot, 't': teachers[0]}).scalar()
+    with app_engine.connect() as conn:
+        with pytest.raises(DBAPIError, match='cannot be deleted'):
+            with conn.begin():
+                conn.execute(text('DELETE FROM absences WHERE id = :id'), {'id': legacy})
+
+
+# --- Effective privileges of the application role: exactly the transitional set ----------------
+EXPECTED_TABLE_PRIVILEGES = {
+    # table: privileges held at TABLE level (column-level grants are checked separately)
+    'absences': {'SELECT', 'DELETE'},
+    'academic_years': {'SELECT'},
+    'alembic_version': {'SELECT'},
+    'assignment_statistics': {'SELECT', 'INSERT', 'UPDATE', 'DELETE'},
+    'availability': {'SELECT', 'INSERT', 'DELETE'},
+    'class_groups': {'SELECT', 'INSERT'},
+    'classrooms': {'SELECT', 'INSERT'},
+    'duty_assignments': {'SELECT'},
+    'email_logs': {'SELECT', 'INSERT'},
+    'hallway_posts': {'SELECT', 'DELETE'},
+    'idempotency_keys': {'SELECT', 'INSERT', 'UPDATE'},
+    'load_adjustments': {'SELECT'},
+    'operations': {'SELECT'},
+    'record_changes': {'SELECT'},
+    'teachers': {'SELECT', 'INSERT', 'UPDATE', 'DELETE'},
+    'timeslots': {'SELECT'},
+}
+EXPECTED_COLUMN_WRITES = {
+    ('absences', 'INSERT'): {'date', 'timeslot_id', 'absent_teacher_id', 'class_group_id', 'classroom_id', 'task_left', 'observations',
+                             'substitute_teacher_id', 'created_at'},
+    ('absences', 'UPDATE'): {'date', 'timeslot_id', 'class_group_id', 'classroom_id', 'task_left', 'observations', 'substitute_teacher_id'},
+    ('hallway_posts', 'INSERT'): {'date', 'timeslot_id', 'post', 'teacher_id', 'weight'},
+    ('hallway_posts', 'UPDATE'): {'teacher_id', 'weight'},
+    ('availability', 'UPDATE'): {'duty_type'},
+}
+
+
+def orm_insert_columns(model) -> set[str]:
+    """Columns a plain ORM INSERT of ``model`` carries: every column except the
+    autoincrement primary key and those with a server default (FetchedValue included). The
+    ORM sends an explicit NULL for a column with no value and no default (it does not leave
+    it out), so each of these needs the INSERT privilege."""
+    table = model.__table__
+    return {c.name for c in table.columns if c is not table.autoincrement_column and c.server_default is None}
+
+
+def test_orm_inserts_only_columns_the_application_role_may_insert():
+    """No database: the mapped models against the column-level INSERT grants above. It fails
+    when a mapped column without a server default is not granted (cause A of 2026-12-08:
+    the ORM sent NULL for the provenance columns and PostgreSQL refused every INSERT)."""
+    from app.database import Base
+    models = {mapper.local_table.name: mapper.class_ for mapper in Base.registry.mappers}
+    for (table, privilege), granted in EXPECTED_COLUMN_WRITES.items():
+        if privilege != 'INSERT': continue
+        sent = orm_insert_columns(models[table])
+        assert sent <= granted, (table, sorted(sent - granted))
+
+
+def test_application_role_has_exactly_the_transitional_privileges(clean_db, app_engine):
+    with app_engine.connect() as conn:
+        tables = [r[0] for r in conn.execute(text("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                                                  "WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1"))]
+        assert set(tables) == set(EXPECTED_TABLE_PRIVILEGES), 'a table was added: decide its privileges in grants_1c0.sql'
+        for table in tables:
+            held = {p for p in ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER')
+                    if conn.execute(text('SELECT has_table_privilege(:t, :p)'), {'t': f'public.{table}', 'p': p}).scalar()}
+            assert held == EXPECTED_TABLE_PRIVILEGES[table], table
+        for (table, privilege), expected in EXPECTED_COLUMN_WRITES.items():
+            columns = {r[0] for r in conn.execute(text(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = :t"), {'t': table})}
+            writable = {c for c in columns if conn.execute(text('SELECT has_column_privilege(:t, :c, :p)'),
+                                                             {'t': f'public.{table}', 'c': c, 'p': privilege}).scalar()}
+            assert writable == expected, (table, privilege)
+        # CASE: PostgreSQL does not promise to evaluate the WHERE conditions in order, and
+        # has_sequence_privilege() raises an error on a relation that is not a sequence.
+        sequences = {r[0] for r in conn.execute(text(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'S' "
+            "AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE') ELSE false END"))}
+        assert sequences == {'teachers_id_seq', 'class_groups_id_seq', 'classrooms_id_seq', 'availability_id_seq', 'absences_id_seq',
+                             'email_logs_id_seq', 'idempotency_keys_id_seq'} | {s for s in sequences if 'hallway' in s}
+        assert any('hallway' in s for s in sequences)
+        assert not conn.execute(text("SELECT has_schema_privilege('public', 'CREATE')")).scalar()
+        assert not conn.execute(text("SELECT has_database_privilege(current_database(), 'CREATE')")).scalar()
+        assert not conn.execute(text("SELECT has_database_privilege(current_database(), 'TEMPORARY')")).scalar()
+        role = conn.execute(text("SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, rolreplication, rolinherit FROM pg_roles WHERE rolname = current_user")).one()
+        assert tuple(role) == (False, False, False, False, False, False)
+        assert conn.execute(text("SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = current_user")).scalar() == 0
+
+
+def test_application_role_owns_nothing(clean_db, app_engine):
+    with app_engine.connect() as conn:
+        owned = conn.execute(text(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relowner = "
+            "(SELECT oid FROM pg_roles WHERE rolname = current_user)")).scalar()
+        functions = conn.execute(text("SELECT count(*) FROM pg_proc WHERE proowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)")).scalar()
+    assert (owned, functions) == (0, 0)
+
+
+# --- test 4: the migrations role performs the planned schema changes ---------------------------
+def test_migrations_role_is_not_superuser_and_owns_the_schema(clean_db):
+    with clean_db.connect() as conn:
+        assert conn.execute(text('SELECT current_user')).scalar() == 'sustituye_migrator'
+        assert tuple(conn.execute(text('SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls FROM pg_roles WHERE rolname = current_user')).one()) == (False,) * 4
+        not_owned = conn.execute(text(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r','S','v') "
+            "AND pg_get_userbyid(c.relowner) <> 'sustituye_migrator'")).scalar()
+        assert not_owned == 0
+        assert conn.execute(text("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'")).scalar() == 'sustituye_migrator'
+        # The queries above autobegan a transaction: end it before begin(). The DDL probe is
+        # rolled back explicitly: leaving the block normally would COMMIT it, and an error
+        # inside the block rolls it back as well.
+        conn.rollback()
+        with conn.begin() as probe:
+            conn.execute(text('CREATE TABLE ddl_probe (id integer)')); conn.execute(text('ALTER TABLE ddl_probe ADD COLUMN x text'))
+            conn.execute(text('DROP TABLE ddl_probe'))
+            probe.rollback()
+        # It cannot become superuser nor bypass the triggers with replication mode.
+        with pytest.raises(DBAPIError) as error:
+            with conn.begin(): conn.execute(text('SET session_replication_role = replica'))
+        assert sqlstate(error.value) == DENIED
+
+
+def test_migrations_role_downgrades_and_upgrades_012(clean_db, app_engine):
+    run_alembic('downgrade', '011_temporal_guards')
+    try:
+        with clean_db.connect() as conn:
+            assert conn.execute(text("SELECT to_regclass('public.idempotency_keys')")).scalar() is None
+            assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == '011_temporal_guards'
+    finally:
+        run_alembic('upgrade', 'head')
+    with app_engine.begin() as conn:
+        key_id = conn.execute(text("INSERT INTO idempotency_keys (actor_scope, route, key, request_hash) VALUES ('S','R','downgrade-probe-0001',:h) RETURNING id"),
+                              {'h': 'd' * 64}).scalar()
+        conn.execute(text("UPDATE idempotency_keys SET response_status = 201, response_body = '{}', completed_at = now() WHERE id = :id"), {'id': key_id})
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        run_alembic('downgrade', '011_temporal_guards')
+    assert 'idempotency_keys is not empty' in error.value.stderr
+    with clean_db.connect() as conn:  # nothing was dropped
+        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == '012_idempotency_keys'
+        assert conn.execute(text('SELECT count(*) FROM idempotency_keys')).scalar() == 1
+
+
+# --- test 5: the diagnostics role cannot modify data nor read personal data ---------------------
+@pytest.mark.parametrize('sql', [
+    "INSERT INTO teachers (first_name,last_name,email) VALUES ('x','y','z@x.test')",
+    "UPDATE absences SET task_left = 'x'",
+    'DELETE FROM availability',
+    "INSERT INTO operations (kind, actor_type) VALUES ('X', 'SYSTEM')",
+    'TRUNCATE email_logs',
+    'CREATE TABLE intruder (id integer)',
+])
+def test_diagnostics_role_cannot_modify_even_after_leaving_read_only_mode(clean_db, diag_engine, sql):
+    """default_transaction_read_only is only a safety net: the barrier is the privileges."""
+    with diag_engine.connect() as conn:
+        with pytest.raises(DBAPIError) as error:
+            with conn.begin():
+                conn.execute(text('SET LOCAL transaction_read_only = off'))
+                conn.execute(text(sql))
+        assert sqlstate(error.value) == DENIED, error.value.orig
+
+
+@pytest.mark.parametrize('sql', ['SELECT password_hash FROM teachers', 'SELECT email FROM teachers', 'SELECT * FROM teachers',
+                                 'SELECT recipient_email FROM email_logs', 'SELECT error_message FROM email_logs'])
+def test_diagnostics_role_cannot_read_personal_data(clean_db, diag_engine, sql):
+    denied(diag_engine, sql)
+
+
+def test_diagnostics_role_reads_the_rest_and_is_bounded(clean_db, diag_engine):
+    with diag_engine.connect() as conn:
+        conn.execute(text('SELECT id, first_name, last_name, active, duty_weight FROM teachers')).all()
+        conn.execute(text('SELECT id, subject, sent_at, status FROM email_logs')).all()
+        for table in ('absences', 'hallway_posts', 'operations', 'duty_assignments', 'idempotency_keys', 'alembic_version'):
+            conn.execute(text(f'SELECT * FROM {table}')).all()
+        assert conn.execute(text('SHOW default_transaction_read_only')).scalar() == 'on'
+        assert conn.execute(text('SHOW statement_timeout')).scalar() == '1min'
+        assert conn.execute(text("SELECT rolconnlimit FROM pg_roles WHERE rolname = current_user")).scalar() == 2
+
+
+def test_history_check_runs_with_the_diagnostics_role(clean_db):
+    with clean_db.begin() as conn:  # prepared by the migrations role: the active year 010 creates
+        conn.execute(text("INSERT INTO academic_years (code, name, starts_on, ends_on, status, is_legacy, activated_at) "
+                          "VALUES ('2026-2027', 'Curso 2026-2027', '2026-09-01', '2027-08-31', 'ACTIVE', false, now())"))
+    done = subprocess.run([sys.executable, '-m', 'app.history_check'], cwd=BACKEND_DIR, capture_output=True, text=True, timeout=120,
+                          env={**os.environ, 'DATABASE_URL': role_url('sustituye_diag')})
+    assert 'permission denied' not in (done.stdout + done.stderr)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+# --- test 6: the backup role reads everything and writes nothing --------------------------------
+def test_backup_role_reads_everything_and_writes_nothing(school, backup_engine):
+    with backup_engine.connect() as conn:
+        assert tuple(conn.execute(text('SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls FROM pg_roles WHERE rolname = current_user')).one()) == (False,) * 4
+        assert conn.execute(text("SELECT pg_has_role(current_user, 'pg_read_all_data', 'MEMBER')")).scalar()
+        assert not conn.execute(text("SELECT pg_has_role(current_user, 'pg_write_all_data', 'MEMBER')")).scalar()
+        conn.execute(text('SELECT password_hash, email FROM teachers')).all()  # full read, hashes included
+    for sql in ("INSERT INTO class_groups (name) VALUES ('x')", 'DELETE FROM teachers', 'TRUNCATE absences', 'CREATE TABLE intruder (id integer)'):
+        denied(backup_engine, sql)
+
+
+def _pg_dump():
+    candidate = Path(os.getenv('PG_BIN_DIR', '')) / ('pg_dump.exe' if os.name == 'nt' else 'pg_dump')
+    return str(candidate) if os.getenv('PG_BIN_DIR') and candidate.exists() else shutil.which('pg_dump')
+
+
+@pytest.mark.skipif(not _pg_dump(), reason='pg_dump not available (set PG_BIN_DIR)')
+def test_pg_dump_with_the_backup_role_is_complete(school, tmp_path):
+    from sqlalchemy.engine import make_url
+    url = make_url(role_url('sustituye_backup'))
+    target = tmp_path / 'backup.dump'
+    done = subprocess.run([_pg_dump(), '-h', url.host, '-p', str(url.port), '-U', url.username, '-d', url.database, '-Fc', '--no-password',
+                           '-f', str(target)], capture_output=True, text=True, timeout=300, env={**os.environ, 'PGPASSWORD': url.password})
+    assert done.returncode == 0, done.stderr
+    listing = subprocess.run([_pg_dump().replace('pg_dump', 'pg_restore'), '--list', str(target)], capture_output=True, text=True, timeout=60)
+    assert listing.returncode == 0, listing.stderr
+    for table in ('absences', 'teachers', 'duty_assignments', 'idempotency_keys', 'alembic_version'):
+        assert f'TABLE DATA public {table} ' in listing.stdout, table

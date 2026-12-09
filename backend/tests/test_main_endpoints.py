@@ -286,18 +286,18 @@ def test_create_absence_rejects_blank_group_and_classroom(bad_value):
 
 
 def test_teacher_can_create_absence_for_self():
-    response = create_absence(teacher_headers(), date='2026-08-11', absent_teacher_id=TEACHER_ONE)
+    response = create_absence(teacher_headers(), date='2026-08-17', absent_teacher_id=TEACHER_ONE)
     assert response.status_code == 201
 
 
 def test_teacher_cannot_create_absence_for_someone_else():
-    response = create_absence(teacher_headers(), date='2026-08-12', absent_teacher_id=TEACHER_TWO)
+    response = create_absence(teacher_headers(), date='2026-08-31', absent_teacher_id=TEACHER_TWO)
     assert response.status_code == 403
 
 
 def test_teacher_only_sees_own_absences():
-    create_absence(admin_headers(), date='2026-08-13', absent_teacher_id=TEACHER_ONE, class_group='Own', classroom='Own')
-    create_absence(admin_headers(), date='2026-08-13', absent_teacher_id=TEACHER_TWO, class_group='Other', classroom='Other')
+    create_absence(admin_headers(), date='2026-09-07', absent_teacher_id=TEACHER_ONE, class_group='Own', classroom='Own')
+    create_absence(admin_headers(), date='2026-09-07', absent_teacher_id=TEACHER_TWO, class_group='Other', classroom='Other')
     response = client.get('/absences', headers=teacher_headers())
     assert response.status_code == 200
     seen_teacher_ids = {row['absent_teacher_id'] for row in response.json()} | {
@@ -321,7 +321,7 @@ def test_login_rejects_inactive_teacher():
 
 
 def test_groups_and_classrooms_reflect_absences_created():
-    create_absence(admin_headers(), date='2026-08-14', class_group='UniqueGroupXYZ', classroom='UniqueRoomXYZ')
+    create_absence(admin_headers(), date='2026-09-14', class_group='UniqueGroupXYZ', classroom='UniqueRoomXYZ')
     groups = client.get('/groups', headers=admin_headers()).json()
     classrooms = client.get('/classrooms', headers=admin_headers()).json()
     assert any(g['name'] == 'UniqueGroupXYZ' for g in groups)
@@ -358,7 +358,7 @@ def test_absences_filters_by_date_range_and_teacher():
 
 
 def test_absences_filter_by_group_id():
-    created = create_absence(admin_headers(), date='2020-02-01', class_group='GroupFilterOnly', classroom='RoomFilterOnly').json()
+    created = create_absence(admin_headers(), date='2020-02-03', class_group='GroupFilterOnly', classroom='RoomFilterOnly').json()
     group_id = created['class_group_id']
     response = client.get('/absences', headers=admin_headers(), params={'group_id': group_id}).json()
     assert all(row['class_group_id'] == group_id for row in response)
@@ -374,7 +374,7 @@ def test_sync_educamadrid_relays_non_200_as_502(monkeypatch):
         text = 'upstream sync service exploded'
         def json(self):
             return {}
-    monkeypatch.setattr('app.main.httpx.post', lambda url, headers=None, timeout=None: FakeResponse())
+    monkeypatch.setattr('app.routers.admin.httpx.post', lambda url, headers=None, timeout=None: FakeResponse())
     response = client.post('/admin/sync-educamadrid', headers=admin_headers())
     assert response.status_code == 502
     assert 'upstream sync service exploded' in response.json()['detail']
@@ -384,7 +384,7 @@ def test_sync_educamadrid_relays_non_200_as_502(monkeypatch):
 def test_sync_educamadrid_reports_503_for_any_connection_failure(monkeypatch, exception):
     def fake_post(url, headers=None, timeout=None):
         raise exception
-    monkeypatch.setattr('app.main.httpx.post', fake_post)
+    monkeypatch.setattr('app.routers.admin.httpx.post', fake_post)
     response = client.post('/admin/sync-educamadrid', headers=admin_headers())
     assert response.status_code == 503
 
@@ -440,11 +440,20 @@ def test_dashboard_counts_covering_and_unassigned_absences():
 # --- corridor guard duties ---------------------------------------------------
 
 
-def test_hallway_duties_roster_is_generated_on_read_for_the_requested_day():
+def test_hallway_duties_roster_is_generated_explicitly_and_then_read():
     for teacher in (TEACHER_ONE, TEACHER_TWO):
         client.put('/availability', headers=admin_headers(), json={'teacher_id': teacher, 'entries': [{'timeslot_id': TIMESLOT_MONDAY, 'duty_type': 'GUARD'}]})
 
-    body = client.get('/hallway-duties', headers=admin_headers(), params={'day': '2026-09-07'}).json()
+    # Reading first creates nothing: every post is reported as not generated yet.
+    before = client.get('/hallway-duties', headers=admin_headers(), params={'day': '2099-09-07'}).json()
+    assert before['pending_count'] == len(before['duties']) > 0
+    assert all(x['id'] is None and x['teacher_id'] is None and not x['generated'] for x in before['duties'])
+
+    generated = client.post('/hallway-duties/generate', headers=admin_headers(), params={'day': '2099-09-07'})
+    assert generated.status_code == 200
+    body = client.get('/hallway-duties', headers=admin_headers(), params={'day': '2099-09-07'}).json()
+    assert body == generated.json()
+    assert body['pending_count'] == 0
 
     assert [x['post'] for x in body['posts']] == ['GROUND', 'FIRST', 'SECOND']
     monday = [x for x in body['duties'] if x['timeslot_id'] == TIMESLOT_MONDAY]
@@ -472,7 +481,11 @@ def _isolated_timeslot(period_number):
     """A TimeSlot no teacher has ever been given availability for, so
     assign_substitute() is guaranteed to leave a new absence on it unassigned."""
     with TestingSessionLocal() as db:
-        slot = TimeSlot(weekday='Wednesday', period_number=period_number, start_time=time(8, 25), end_time=time(9, 20))
+        # Its own 20-minute interval: sessions of one weekday never overlap (Phase 1B.1,
+        # migration 011), so slots that all shared 08:25-09:20 were no longer isolated.
+        start = 6 * 60 + period_number * 25
+        slot = TimeSlot(weekday='Wednesday', period_number=period_number, start_time=time(start // 60, start % 60),
+                        end_time=time((start + 20) // 60, (start + 20) % 60))
         db.add(slot)
         db.commit()
         db.refresh(slot)
@@ -482,7 +495,7 @@ def _isolated_timeslot(period_number):
 def test_force_assign_credits_statistic_and_notifies(monkeypatch):
     notified = {}
     monkeypatch.setattr(
-        'app.main.send_substitution_email',
+        'app.routers.absences.send_substitution_email',
         lambda db, absence, substitute_teacher_id: notified.update(
             substitute_teacher_id=substitute_teacher_id, class_group=absence.class_group_name, classroom=absence.classroom_name,
         ) or True,
@@ -509,7 +522,7 @@ def test_force_assign_bypasses_availability_for_a_teacher_with_no_guard_or_suppo
     even though this teacher has zero Availability rows for the session."""
     timeslot_id = _isolated_timeslot(8)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'NoDuty', 'last_name': 'Sub', 'email': 'noduty@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-02-01', absent_teacher_id=TEACHER_ONE, class_group='BypassG', classroom='BypassR', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-05-06', absent_teacher_id=TEACHER_ONE, class_group='BypassG', classroom='BypassR', timeslot_id=timeslot_id).json()
 
     response = client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
     assert response.status_code == 200
@@ -526,11 +539,11 @@ def test_force_assign_returns_404_for_unknown_absence():
 
 
 def test_force_assign_returns_400_when_already_covered(monkeypatch):
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
     timeslot_id = _isolated_timeslot(2)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'Cov', 'last_name': 'Sub', 'email': 'covsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
     other = client.post('/teachers', headers=admin_headers(), json={'first_name': 'Cov2', 'last_name': 'Sub2', 'email': 'covsub2@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2026-09-10', absent_teacher_id=TEACHER_ONE, class_group='CovG', classroom='CovR', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2026-09-16', absent_teacher_id=TEACHER_ONE, class_group='CovG', classroom='CovR', timeslot_id=timeslot_id).json()
 
     first = client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
     assert first.status_code == 200
@@ -540,29 +553,29 @@ def test_force_assign_returns_400_when_already_covered(monkeypatch):
 
 def test_force_assign_returns_404_for_unknown_substitute():
     timeslot_id = _isolated_timeslot(3)
-    absence = create_absence(admin_headers(), date='2026-09-11', absent_teacher_id=TEACHER_ONE, class_group='UnkG', classroom='UnkR', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2026-09-23', absent_teacher_id=TEACHER_ONE, class_group='UnkG', classroom='UnkR', timeslot_id=timeslot_id).json()
     response = client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': 999999})
     assert response.status_code == 404
 
 
 def test_force_assign_returns_422_for_inactive_substitute():
     timeslot_id = _isolated_timeslot(4)
-    absence = create_absence(admin_headers(), date='2026-09-12', absent_teacher_id=TEACHER_ONE, class_group='InactG', classroom='InactR', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2026-09-30', absent_teacher_id=TEACHER_ONE, class_group='InactG', classroom='InactR', timeslot_id=timeslot_id).json()
     response = client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': TEACHER_INACTIVE})
     assert response.status_code == 422
 
 
 def test_force_assign_rejects_self_assignment():
     timeslot_id = _isolated_timeslot(5)
-    absence = create_absence(admin_headers(), date='2026-09-13', absent_teacher_id=TEACHER_ONE, class_group='SelfG', classroom='SelfR', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2026-10-07', absent_teacher_id=TEACHER_ONE, class_group='SelfG', classroom='SelfR', timeslot_id=timeslot_id).json()
     response = client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': TEACHER_ONE})
     assert response.status_code == 422
 
 
 def test_force_assign_rejects_a_substitute_who_is_also_absent_that_session():
     timeslot_id = _isolated_timeslot(9)
-    absence_one = create_absence(admin_headers(), date='2099-02-02', absent_teacher_id=TEACHER_ONE, class_group='DoubleAbsG1', classroom='DoubleAbsR1', timeslot_id=timeslot_id).json()
-    absence_two = create_absence(admin_headers(), date='2099-02-02', absent_teacher_id=TEACHER_TWO, class_group='DoubleAbsG2', classroom='DoubleAbsR2', timeslot_id=timeslot_id).json()
+    absence_one = create_absence(admin_headers(), date='2099-05-13', absent_teacher_id=TEACHER_ONE, class_group='DoubleAbsG1', classroom='DoubleAbsR1', timeslot_id=timeslot_id).json()
+    absence_two = create_absence(admin_headers(), date='2099-05-13', absent_teacher_id=TEACHER_TWO, class_group='DoubleAbsG2', classroom='DoubleAbsR2', timeslot_id=timeslot_id).json()
 
     response = client.patch(f"/absences/{absence_one['id']}/force-assign", headers=admin_headers(), json={'substitute_id': TEACHER_TWO})
     assert response.status_code == 422
@@ -577,14 +590,14 @@ def test_force_assign_releases_and_backfills_the_conflicting_absence(monkeypatch
     # False without touching the network; wrapping it still proves it was *called* (and
     # with which absence/substitute), which is what this test needs.
     notified_absence_ids = []
-    import app.main as main_module
+    import app.routers.absences as main_module
     real_send_substitution_email = main_module.send_substitution_email
 
     def spy(db, absence, substitute_teacher_id):
         notified_absence_ids.append((absence.id, substitute_teacher_id))
         return real_send_substitution_email(db, absence, substitute_teacher_id)
 
-    monkeypatch.setattr('app.main.send_substitution_email', spy)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', spy)
 
     timeslot_id = _isolated_timeslot(10)
     shared_substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'Shared', 'last_name': 'Sub', 'email': 'sharedsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
@@ -593,10 +606,10 @@ def test_force_assign_releases_and_backfills_the_conflicting_absence(monkeypatch
     backfill_candidate = client.post('/teachers', headers=admin_headers(), json={'first_name': 'Backfill', 'last_name': 'Sub', 'email': 'backfillsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
     client.put('/availability', headers=admin_headers(), json={'teacher_id': backfill_candidate['id'], 'entries': [{'timeslot_id': timeslot_id, 'duty_type': 'GUARD'}]})
 
-    other = create_absence(admin_headers(), date='2099-02-03', absent_teacher_id=TEACHER_ONE, class_group='ConflictOtherG', classroom='ConflictOtherR', timeslot_id=timeslot_id).json()
+    other = create_absence(admin_headers(), date='2099-05-20', absent_teacher_id=TEACHER_ONE, class_group='ConflictOtherG', classroom='ConflictOtherR', timeslot_id=timeslot_id).json()
     client.patch(f"/absences/{other['id']}/force-assign", headers=admin_headers(), json={'substitute_id': shared_substitute['id']})
 
-    target = create_absence(admin_headers(), date='2099-02-03', absent_teacher_id=TEACHER_TWO, class_group='ConflictTargetG', classroom='ConflictTargetR', timeslot_id=timeslot_id).json()
+    target = create_absence(admin_headers(), date='2099-05-20', absent_teacher_id=TEACHER_TWO, class_group='ConflictTargetG', classroom='ConflictTargetR', timeslot_id=timeslot_id).json()
     response = client.patch(f"/absences/{target['id']}/force-assign", headers=admin_headers(), json={'substitute_id': shared_substitute['id']})
     assert response.status_code == 200
     assert response.json()['substitute_teacher_id'] == shared_substitute['id']
@@ -627,10 +640,10 @@ def test_force_assign_does_not_crash_when_the_only_backfill_candidate_is_the_tea
     shared_substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'SelfConflict', 'last_name': 'Sub', 'email': 'selfconflictsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
     client.put('/availability', headers=admin_headers(), json={'teacher_id': shared_substitute['id'], 'entries': [{'timeslot_id': timeslot_id, 'duty_type': 'GUARD'}]})
 
-    other = create_absence(admin_headers(), date='2099-02-10', absent_teacher_id=TEACHER_ONE, class_group='SelfConflictOtherG', classroom='SelfConflictOtherR', timeslot_id=timeslot_id).json()
+    other = create_absence(admin_headers(), date='2099-05-27', absent_teacher_id=TEACHER_ONE, class_group='SelfConflictOtherG', classroom='SelfConflictOtherR', timeslot_id=timeslot_id).json()
     assert other['substitute_teacher_id'] == shared_substitute['id']  # auto-assigned: the only eligible candidate
 
-    target = create_absence(admin_headers(), date='2099-02-10', absent_teacher_id=TEACHER_TWO, class_group='SelfConflictTargetG', classroom='SelfConflictTargetR', timeslot_id=timeslot_id).json()
+    target = create_absence(admin_headers(), date='2099-05-27', absent_teacher_id=TEACHER_TWO, class_group='SelfConflictTargetG', classroom='SelfConflictTargetR', timeslot_id=timeslot_id).json()
     assert target['substitute_teacher_id'] is None
 
     response = client.patch(f"/absences/{target['id']}/force-assign", headers=admin_headers(), json={'substitute_id': shared_substitute['id']})
@@ -664,15 +677,15 @@ def test_teachers_status_reports_guard_support_busy_absent_and_unavailable():
 
     # Created before anyone has availability on this isolated timeslot, so the automatic
     # engine leaves it pending and `busy_sub` can be force-assigned deterministically.
-    covered = create_absence(admin_headers(), date='2099-02-04', absent_teacher_id=TEACHER_ONE, class_group='StatusCoveredG', classroom='StatusCoveredR', timeslot_id=timeslot_id).json()
+    covered = create_absence(admin_headers(), date='2099-06-03', absent_teacher_id=TEACHER_ONE, class_group='StatusCoveredG', classroom='StatusCoveredR', timeslot_id=timeslot_id).json()
     assign_response = client.patch(f"/absences/{covered['id']}/force-assign", headers=admin_headers(), json={'substitute_id': busy_sub['id']})
     assert assign_response.status_code == 200
-    create_absence(admin_headers(), date='2099-02-04', absent_teacher_id=absent_teacher['id'], class_group='StatusAbsentG', classroom='StatusAbsentR', timeslot_id=timeslot_id)
+    create_absence(admin_headers(), date='2099-06-03', absent_teacher_id=absent_teacher['id'], class_group='StatusAbsentG', classroom='StatusAbsentR', timeslot_id=timeslot_id)
 
     client.put('/availability', headers=admin_headers(), json={'teacher_id': guard['id'], 'entries': [{'timeslot_id': timeslot_id, 'duty_type': 'GUARD'}]})
     client.put('/availability', headers=admin_headers(), json={'teacher_id': support['id'], 'entries': [{'timeslot_id': timeslot_id, 'duty_type': 'SUPPORT'}]})
 
-    statuses = {row['id']: row['status'] for row in client.get(f"/sessions/2099-02-04/{timeslot_id}/teachers-status", headers=admin_headers()).json()}
+    statuses = {row['id']: row['status'] for row in client.get(f"/sessions/2099-06-03/{timeslot_id}/teachers-status", headers=admin_headers()).json()}
     assert statuses[guard['id']] == 'GUARD'
     assert statuses[support['id']] == 'SUPPORT'
     assert statuses[free['id']] == 'UNAVAILABLE'
@@ -694,7 +707,7 @@ def test_teacher_can_update_task_and_classroom_of_their_own_future_absence():
 
 
 def test_teacher_can_update_only_one_field_at_a_time():
-    absence = create_absence(teacher_headers(), date='2099-01-06', absent_teacher_id=TEACHER_ONE, class_group='EditG2', classroom='KeepRoom', task_left='Keep task').json()
+    absence = create_absence(teacher_headers(), date='2099-01-19', absent_teacher_id=TEACHER_ONE, class_group='EditG2', classroom='KeepRoom', task_left='Keep task').json()
     response = client.patch(f"/absences/{absence['id']}", headers=teacher_headers(), json={'task_left': 'Only task changed'})
     assert response.status_code == 200
     body = response.json()
@@ -705,30 +718,30 @@ def test_teacher_can_update_only_one_field_at_a_time():
 def test_update_absence_does_not_accept_date_timeslot_or_group_fields():
     """The schema simply has no fields for them, so attempting to send them is a no-op
     rather than a 422 - FastAPI/Pydantic silently ignores unknown extra fields."""
-    absence = create_absence(teacher_headers(), date='2099-01-07', absent_teacher_id=TEACHER_ONE, class_group='EditG3', classroom='SameRoom', task_left='Same task').json()
+    absence = create_absence(teacher_headers(), date='2099-01-26', absent_teacher_id=TEACHER_ONE, class_group='EditG3', classroom='SameRoom', task_left='Same task').json()
     response = client.patch(f"/absences/{absence['id']}", headers=teacher_headers(), json={'task_left': 'Changed task', 'date': '2099-02-02', 'timeslot_id': TIMESLOT_TUESDAY, 'class_group': 'HackedGroup'})
     assert response.status_code == 200
     body = response.json()
-    assert body['date'] == '2099-01-07'
+    assert body['date'] == '2099-01-26'
     assert body['timeslot_id'] == absence['timeslot_id']
     assert body['class_group_id'] == absence['class_group_id']
 
 
 def test_teacher_cannot_update_someone_elses_absence():
-    absence = create_absence(admin_headers(), date='2099-01-08', absent_teacher_id=TEACHER_TWO, class_group='OtherG', classroom='OtherRoom', task_left='Other task').json()
+    absence = create_absence(admin_headers(), date='2099-02-16', absent_teacher_id=TEACHER_TWO, class_group='OtherG', classroom='OtherRoom', task_left='Other task').json()
     response = client.patch(f"/absences/{absence['id']}", headers=teacher_headers(), json={'task_left': 'Hijacked'})
     assert response.status_code == 403
 
 
 def test_admin_can_update_any_absence():
-    absence = create_absence(admin_headers(), date='2099-01-09', absent_teacher_id=TEACHER_TWO, class_group='AdminG', classroom='AdminRoom', task_left='Admin task').json()
+    absence = create_absence(admin_headers(), date='2099-02-23', absent_teacher_id=TEACHER_TWO, class_group='AdminG', classroom='AdminRoom', task_left='Admin task').json()
     response = client.patch(f"/absences/{absence['id']}", headers=admin_headers(), json={'task_left': 'Fixed by admin'})
     assert response.status_code == 200
     assert response.json()['task_left'] == 'Fixed by admin'
 
 
 def test_update_absence_rejects_a_date_already_in_the_past():
-    absence = create_absence(admin_headers(), date='2020-01-01', absent_teacher_id=TEACHER_ONE, class_group='PastG', classroom='PastRoom', task_left='Past task').json()
+    absence = create_absence(admin_headers(), date='2019-12-30', absent_teacher_id=TEACHER_ONE, class_group='PastG', classroom='PastRoom', task_left='Past task').json()
     response = client.patch(f"/absences/{absence['id']}", headers=teacher_headers(), json={'task_left': 'Too late'})
     assert response.status_code == 409
 
@@ -739,12 +752,12 @@ def test_update_absence_returns_404_for_unknown_absence():
 
 
 def test_update_absence_requires_at_least_one_field():
-    absence = create_absence(teacher_headers(), date='2099-01-10', absent_teacher_id=TEACHER_ONE, class_group='EmptyG', classroom='EmptyRoom', task_left='Task').json()
+    absence = create_absence(teacher_headers(), date='2099-03-02', absent_teacher_id=TEACHER_ONE, class_group='EmptyG', classroom='EmptyRoom', task_left='Task').json()
     response = client.patch(f"/absences/{absence['id']}", headers=teacher_headers(), json={})
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize('date, field, bad_value', [('2099-01-11', 'task_left', '   '), ('2099-01-14', 'classroom', '')])
+@pytest.mark.parametrize('date, field, bad_value', [('2099-03-16', 'task_left', '   '), ('2099-03-23', 'classroom', '')])
 def test_update_absence_rejects_blank_values(date, field, bad_value):
     absence = create_absence(teacher_headers(), date=date, absent_teacher_id=TEACHER_ONE, class_group='BlankG', classroom='BlankRoom', task_left='Task').json()
     response = client.patch(f"/absences/{absence['id']}", headers=teacher_headers(), json={field: bad_value})
@@ -754,14 +767,14 @@ def test_update_absence_rejects_blank_values(date, field, bad_value):
 def test_update_absence_notifies_the_already_assigned_substitute(monkeypatch):
     notified = {}
     monkeypatch.setattr(
-        'app.main.send_absence_updated_email',
+        'app.routers.absences.send_absence_updated_email',
         lambda db, absence, substitute_teacher_id: notified.update(
             substitute_teacher_id=substitute_teacher_id, task_left=absence.task_left, classroom=absence.classroom_name,
         ) or True,
     )
     timeslot_id = _isolated_timeslot(6)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'Notif', 'last_name': 'Sub', 'email': 'notifsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-01-12', absent_teacher_id=TEACHER_ONE, class_group='NotifG', classroom='OldRoom', task_left='Old', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-06-10', absent_teacher_id=TEACHER_ONE, class_group='NotifG', classroom='OldRoom', task_left='Old', timeslot_id=timeslot_id).json()
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
 
     response = client.patch(f"/absences/{absence['id']}", headers=admin_headers(), json={'task_left': 'Updated task', 'classroom': 'NewRoom'})
@@ -771,9 +784,9 @@ def test_update_absence_notifies_the_already_assigned_substitute(monkeypatch):
 
 def test_update_absence_does_not_notify_when_no_substitute_is_assigned(monkeypatch):
     called = []
-    monkeypatch.setattr('app.main.send_absence_updated_email', lambda db, absence, substitute_teacher_id: called.append(1) or True)
+    monkeypatch.setattr('app.routers.absences.send_absence_updated_email', lambda db, absence, substitute_teacher_id: called.append(1) or True)
     timeslot_id = _isolated_timeslot(7)
-    absence = create_absence(teacher_headers(), date='2099-01-13', absent_teacher_id=TEACHER_ONE, class_group='NoSubG', classroom='NoSubRoom', task_left='Task', timeslot_id=timeslot_id).json()
+    absence = create_absence(teacher_headers(), date='2099-06-17', absent_teacher_id=TEACHER_ONE, class_group='NoSubG', classroom='NoSubRoom', task_left='Task', timeslot_id=timeslot_id).json()
     assert absence['substitute_teacher_id'] is None
 
     response = client.patch(f"/absences/{absence['id']}", headers=teacher_headers(), json={'task_left': 'Updated without substitute'})
@@ -793,18 +806,18 @@ def _put_body(**overrides):
 def test_admin_put_changing_only_details_sends_the_details_updated_email(monkeypatch):
     timeslot_id = _isolated_timeslot(12)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutDetails', 'last_name': 'Sub', 'email': 'putdetailssub@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-03-07', absent_teacher_id=TEACHER_ONE, class_group='PutDetailsG', classroom='OldRoom', task_left='Old task', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-06-24', absent_teacher_id=TEACHER_ONE, class_group='PutDetailsG', classroom='OldRoom', task_left='Old task', timeslot_id=timeslot_id).json()
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
 
     # Patched only after the setup calls above, so force-assign's own (real) notification
     # doesn't get counted as one of the PUT's notifications.
     notified = []
-    monkeypatch.setattr('app.main.send_absence_updated_email', lambda db, absence, substitute_teacher_id: notified.append((substitute_teacher_id, absence.task_left, absence.classroom_name)) or True)
+    monkeypatch.setattr('app.routers.absences.send_absence_updated_email', lambda db, absence, substitute_teacher_id: notified.append((substitute_teacher_id, absence.task_left, absence.classroom_name)) or True)
     assign_spy = []
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: assign_spy.append(substitute_teacher_id) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: assign_spy.append(substitute_teacher_id) or True)
 
     response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-03-07', timeslot_id=timeslot_id, class_group='PutDetailsG', classroom='NewRoom', task_left='New task', substitute_id=substitute['id'],
+        date='2099-06-24', timeslot_id=timeslot_id, class_group='PutDetailsG', classroom='NewRoom', task_left='New task', substitute_id=substitute['id'],
     ))
     assert response.status_code == 200
     assert response.json()['task_left'] == 'New task'
@@ -814,17 +827,17 @@ def test_admin_put_changing_only_details_sends_the_details_updated_email(monkeyp
 
 def test_admin_put_changing_substitute_releases_old_and_credits_new(monkeypatch):
     notified = []
-    monkeypatch.setattr('app.main.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.append(('cancel', substitute_teacher_id)) or True)
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: notified.append(('assign', substitute_teacher_id)) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.append(('cancel', substitute_teacher_id)) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: notified.append(('assign', substitute_teacher_id)) or True)
 
     timeslot_id = _isolated_timeslot(13)
     teacher_a = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutA', 'last_name': 'Sub', 'email': 'putasub@x.test', 'active': True, 'password': 'validpassword123'}).json()
     teacher_b = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutB', 'last_name': 'Sub', 'email': 'putbsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-03-01', absent_teacher_id=TEACHER_ONE, class_group='PutSwapG', classroom='PutSwapR', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-07-01', absent_teacher_id=TEACHER_ONE, class_group='PutSwapG', classroom='PutSwapR', timeslot_id=timeslot_id).json()
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': teacher_a['id']})
 
     response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-03-01', timeslot_id=timeslot_id, class_group='PutSwapG', classroom='PutSwapR', task_left='Trabajo', substitute_id=teacher_b['id'],
+        date='2099-07-01', timeslot_id=timeslot_id, class_group='PutSwapG', classroom='PutSwapR', task_left='Trabajo', substitute_id=teacher_b['id'],
     ))
     assert response.status_code == 200
     assert response.json()['substitute_teacher_id'] == teacher_b['id']
@@ -839,17 +852,17 @@ def test_admin_put_changing_substitute_releases_old_and_credits_new(monkeypatch)
 
 def test_admin_put_changing_session_with_same_substitute_moves_the_counter(monkeypatch):
     notified = []
-    monkeypatch.setattr('app.main.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.append(('cancel', substitute_teacher_id)) or True)
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: notified.append(('assign', substitute_teacher_id)) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.append(('cancel', substitute_teacher_id)) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: notified.append(('assign', substitute_teacher_id)) or True)
 
     old_timeslot_id = _isolated_timeslot(14)
     new_timeslot_id = _isolated_timeslot(15)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutMove', 'last_name': 'Sub', 'email': 'putmovesub@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-03-02', absent_teacher_id=TEACHER_ONE, class_group='PutMoveG', classroom='PutMoveR', timeslot_id=old_timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-07-08', absent_teacher_id=TEACHER_ONE, class_group='PutMoveG', classroom='PutMoveR', timeslot_id=old_timeslot_id).json()
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
 
     response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-03-03', timeslot_id=new_timeslot_id, class_group='PutMoveG', classroom='PutMoveR', task_left='Trabajo', substitute_id=substitute['id'],
+        date='2099-07-15', timeslot_id=new_timeslot_id, class_group='PutMoveG', classroom='PutMoveR', task_left='Trabajo', substitute_id=substitute['id'],
     ))
     assert response.status_code == 200
 
@@ -864,16 +877,16 @@ def test_admin_put_changing_session_with_same_substitute_moves_the_counter(monke
 def test_admin_put_unassigning_substitute_releases_credit_and_notifies_cancellation(monkeypatch):
     timeslot_id = _isolated_timeslot(16)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutUnassign', 'last_name': 'Sub', 'email': 'putunassignsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-03-04', absent_teacher_id=TEACHER_ONE, class_group='PutUnassignG', classroom='PutUnassignR', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-07-22', absent_teacher_id=TEACHER_ONE, class_group='PutUnassignG', classroom='PutUnassignR', timeslot_id=timeslot_id).json()
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
 
     cancel_spy = []
-    monkeypatch.setattr('app.main.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: cancel_spy.append(substitute_teacher_id) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: cancel_spy.append(substitute_teacher_id) or True)
     assign_spy = []
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: assign_spy.append(substitute_teacher_id) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: assign_spy.append(substitute_teacher_id) or True)
 
     response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-03-04', timeslot_id=timeslot_id, class_group='PutUnassignG', classroom='PutUnassignR', task_left='Trabajo', substitute_id=None,
+        date='2099-07-22', timeslot_id=timeslot_id, class_group='PutUnassignG', classroom='PutUnassignR', task_left='Trabajo', substitute_id=None,
     ))
     assert response.status_code == 200
     assert response.json()['substitute_teacher_id'] is None
@@ -887,17 +900,17 @@ def test_admin_put_unassigning_substitute_releases_credit_and_notifies_cancellat
 
 def test_admin_put_can_assign_a_substitute_to_a_previously_pending_absence(monkeypatch):
     assign_spy = []
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: assign_spy.append(substitute_teacher_id) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: assign_spy.append(substitute_teacher_id) or True)
     cancel_spy = []
-    monkeypatch.setattr('app.main.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: cancel_spy.append(substitute_teacher_id) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: cancel_spy.append(substitute_teacher_id) or True)
 
     timeslot_id = _isolated_timeslot(17)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutFill', 'last_name': 'Sub', 'email': 'putfillsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-03-05', absent_teacher_id=TEACHER_ONE, class_group='PutFillG', classroom='PutFillR', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-07-29', absent_teacher_id=TEACHER_ONE, class_group='PutFillG', classroom='PutFillR', timeslot_id=timeslot_id).json()
     assert absence['substitute_teacher_id'] is None
 
     response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-03-05', timeslot_id=timeslot_id, class_group='PutFillG', classroom='PutFillR', task_left='Trabajo', substitute_id=substitute['id'],
+        date='2099-07-29', timeslot_id=timeslot_id, class_group='PutFillG', classroom='PutFillR', task_left='Trabajo', substitute_id=substitute['id'],
     ))
     assert response.status_code == 200
     assert response.json()['substitute_teacher_id'] == substitute['id']
@@ -912,19 +925,19 @@ def test_admin_put_can_assign_a_substitute_to_a_previously_pending_absence(monke
 def test_admin_put_no_op_save_sends_no_emails_and_leaves_counters_unchanged(monkeypatch):
     timeslot_id = _isolated_timeslot(18)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutNoop', 'last_name': 'Sub', 'email': 'putnoopsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-03-06', absent_teacher_id=TEACHER_ONE, class_group='PutNoopG', classroom='PutNoopR', task_left='Trabajo', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-08-05', absent_teacher_id=TEACHER_ONE, class_group='PutNoopG', classroom='PutNoopR', task_left='Trabajo', timeslot_id=timeslot_id).json()
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
 
     with TestingSessionLocal() as db:
         before = db.get(AssignmentStatistic, (substitute['id'], timeslot_id)).assignment_count
 
     notified = []
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: notified.append(('assign', substitute_teacher_id)) or True)
-    monkeypatch.setattr('app.main.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.append(('cancel', substitute_teacher_id)) or True)
-    monkeypatch.setattr('app.main.send_absence_updated_email', lambda db, absence, substitute_teacher_id: notified.append(('update', substitute_teacher_id)) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: notified.append(('assign', substitute_teacher_id)) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.append(('cancel', substitute_teacher_id)) or True)
+    monkeypatch.setattr('app.routers.absences.send_absence_updated_email', lambda db, absence, substitute_teacher_id: notified.append(('update', substitute_teacher_id)) or True)
 
     response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-03-06', timeslot_id=timeslot_id, class_group='PutNoopG', classroom='PutNoopR', task_left='Trabajo', substitute_id=substitute['id'],
+        date='2099-08-05', timeslot_id=timeslot_id, class_group='PutNoopG', classroom='PutNoopR', task_left='Trabajo', substitute_id=substitute['id'],
     ))
     assert response.status_code == 200
 
@@ -935,14 +948,14 @@ def test_admin_put_no_op_save_sends_no_emails_and_leaves_counters_unchanged(monk
 
 def test_admin_put_releases_and_backfills_a_conflicting_absence(monkeypatch):
     notified_absence_ids = []
-    import app.main as main_module
+    import app.routers.absences as main_module
     real_send_substitution_email = main_module.send_substitution_email
 
     def spy(db, absence, substitute_teacher_id):
         notified_absence_ids.append((absence.id, substitute_teacher_id))
         return real_send_substitution_email(db, absence, substitute_teacher_id)
 
-    monkeypatch.setattr('app.main.send_substitution_email', spy)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', spy)
 
     timeslot_id = _isolated_timeslot(19)
     shared_substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutShared', 'last_name': 'Sub', 'email': 'putsharedsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
@@ -950,9 +963,9 @@ def test_admin_put_releases_and_backfills_a_conflicting_absence(monkeypatch):
 
     # Created before anyone has availability on this isolated timeslot, so both stay
     # pending from the automatic engine's point of view until explicitly assigned below.
-    other = create_absence(admin_headers(), date='2099-03-08', absent_teacher_id=TEACHER_ONE, class_group='PutConflictOtherG', classroom='PutConflictOtherR', timeslot_id=timeslot_id).json()
+    other = create_absence(admin_headers(), date='2099-08-12', absent_teacher_id=TEACHER_ONE, class_group='PutConflictOtherG', classroom='PutConflictOtherR', timeslot_id=timeslot_id).json()
     client.patch(f"/absences/{other['id']}/force-assign", headers=admin_headers(), json={'substitute_id': shared_substitute['id']})
-    target = create_absence(admin_headers(), date='2099-03-09', absent_teacher_id=TEACHER_TWO, class_group='PutConflictTargetG', classroom='PutConflictTargetR', timeslot_id=timeslot_id).json()
+    target = create_absence(admin_headers(), date='2099-08-19', absent_teacher_id=TEACHER_TWO, class_group='PutConflictTargetG', classroom='PutConflictTargetR', timeslot_id=timeslot_id).json()
     assert target['substitute_teacher_id'] is None
 
     # Only now does backfill_candidate become eligible, so assign_substitute() has
@@ -960,7 +973,7 @@ def test_admin_put_releases_and_backfills_a_conflicting_absence(monkeypatch):
     client.put('/availability', headers=admin_headers(), json={'teacher_id': backfill_candidate['id'], 'entries': [{'timeslot_id': timeslot_id, 'duty_type': 'GUARD'}]})
 
     response = client.put(f"/absences/{target['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-03-08', timeslot_id=timeslot_id, class_group='PutConflictTargetG', classroom='PutConflictTargetR', task_left='Trabajo', substitute_id=shared_substitute['id'],
+        date='2099-08-12', timeslot_id=timeslot_id, class_group='PutConflictTargetG', classroom='PutConflictTargetR', task_left='Trabajo', substitute_id=shared_substitute['id'],
     ))
     assert response.status_code == 200
     assert response.json()['substitute_teacher_id'] == shared_substitute['id']
@@ -990,8 +1003,8 @@ def test_admin_put_does_not_crash_when_the_only_backfill_candidate_is_the_teache
     shared_substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutSelfConflict', 'last_name': 'Sub', 'email': 'putselfconflictsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
     client.put('/availability', headers=admin_headers(), json={'teacher_id': shared_substitute['id'], 'entries': [{'timeslot_id': timeslot_id, 'duty_type': 'GUARD'}]})
 
-    other = create_absence(admin_headers(), date='2099-02-11', absent_teacher_id=TEACHER_ONE, class_group='PutSelfConflictOtherG', classroom='PutSelfConflictOtherR', timeslot_id=timeslot_id).json()
-    target = create_absence(admin_headers(), date='2099-02-12', absent_teacher_id=TEACHER_TWO, class_group='PutSelfConflictTargetG', classroom='PutSelfConflictTargetR', timeslot_id=timeslot_id).json()
+    other = create_absence(admin_headers(), date='2099-08-26', absent_teacher_id=TEACHER_ONE, class_group='PutSelfConflictOtherG', classroom='PutSelfConflictOtherR', timeslot_id=timeslot_id).json()
+    target = create_absence(admin_headers(), date='2099-09-02', absent_teacher_id=TEACHER_TWO, class_group='PutSelfConflictTargetG', classroom='PutSelfConflictTargetR', timeslot_id=timeslot_id).json()
     # Both auto-assigned to the only eligible candidate; two duties in the same weekly slot.
     assert other['substitute_teacher_id'] == shared_substitute['id']
     assert target['substitute_teacher_id'] == shared_substitute['id']
@@ -1000,7 +1013,7 @@ def test_admin_put_does_not_crash_when_the_only_backfill_candidate_is_the_teache
 
     # Move `target` onto `other`'s exact date/session, substitute unchanged.
     response = client.put(f"/absences/{target['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-02-11', timeslot_id=timeslot_id, class_group='PutSelfConflictTargetG', classroom='PutSelfConflictTargetR',
+        date='2099-08-26', timeslot_id=timeslot_id, class_group='PutSelfConflictTargetG', classroom='PutSelfConflictTargetR',
         task_left='Trabajo', substitute_id=shared_substitute['id'],
     ))
     assert response.status_code == 200
@@ -1022,52 +1035,52 @@ def test_admin_put_returns_404_for_unknown_absence():
 
 def test_admin_put_returns_404_for_unknown_session():
     timeslot_id = _isolated_timeslot(20)
-    absence = create_absence(admin_headers(), date='2099-03-11', absent_teacher_id=TEACHER_ONE, class_group='PutBadSessG', classroom='PutBadSessR', timeslot_id=timeslot_id).json()
-    response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(date='2099-03-11', timeslot_id=999999, class_group='PutBadSessG', classroom='PutBadSessR', task_left='Trabajo'))
+    absence = create_absence(admin_headers(), date='2099-09-09', absent_teacher_id=TEACHER_ONE, class_group='PutBadSessG', classroom='PutBadSessR', timeslot_id=timeslot_id).json()
+    response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(date='2099-09-09', timeslot_id=999999, class_group='PutBadSessG', classroom='PutBadSessR', task_left='Trabajo'))
     assert response.status_code == 404
 
 
 def test_admin_put_returns_404_for_unknown_substitute():
     timeslot_id = _isolated_timeslot(21)
-    absence = create_absence(admin_headers(), date='2099-03-12', absent_teacher_id=TEACHER_ONE, class_group='PutBadSubG', classroom='PutBadSubR', timeslot_id=timeslot_id).json()
-    response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(date='2099-03-12', timeslot_id=timeslot_id, class_group='PutBadSubG', classroom='PutBadSubR', task_left='Trabajo', substitute_id=999999))
+    absence = create_absence(admin_headers(), date='2099-09-16', absent_teacher_id=TEACHER_ONE, class_group='PutBadSubG', classroom='PutBadSubR', timeslot_id=timeslot_id).json()
+    response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(date='2099-09-16', timeslot_id=timeslot_id, class_group='PutBadSubG', classroom='PutBadSubR', task_left='Trabajo', substitute_id=999999))
     assert response.status_code == 404
 
 
 def test_admin_put_returns_422_for_inactive_substitute():
     timeslot_id = _isolated_timeslot(22)
-    absence = create_absence(admin_headers(), date='2099-03-13', absent_teacher_id=TEACHER_ONE, class_group='PutInactG', classroom='PutInactR', timeslot_id=timeslot_id).json()
-    response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(date='2099-03-13', timeslot_id=timeslot_id, class_group='PutInactG', classroom='PutInactR', task_left='Trabajo', substitute_id=TEACHER_INACTIVE))
+    absence = create_absence(admin_headers(), date='2099-09-23', absent_teacher_id=TEACHER_ONE, class_group='PutInactG', classroom='PutInactR', timeslot_id=timeslot_id).json()
+    response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(date='2099-09-23', timeslot_id=timeslot_id, class_group='PutInactG', classroom='PutInactR', task_left='Trabajo', substitute_id=TEACHER_INACTIVE))
     assert response.status_code == 422
 
 
 def test_admin_put_rejects_self_assignment():
     timeslot_id = _isolated_timeslot(23)
-    absence = create_absence(admin_headers(), date='2099-03-14', absent_teacher_id=TEACHER_ONE, class_group='PutSelfG', classroom='PutSelfR', timeslot_id=timeslot_id).json()
-    response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(date='2099-03-14', timeslot_id=timeslot_id, class_group='PutSelfG', classroom='PutSelfR', task_left='Trabajo', substitute_id=TEACHER_ONE))
+    absence = create_absence(admin_headers(), date='2099-09-30', absent_teacher_id=TEACHER_ONE, class_group='PutSelfG', classroom='PutSelfR', timeslot_id=timeslot_id).json()
+    response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(date='2099-09-30', timeslot_id=timeslot_id, class_group='PutSelfG', classroom='PutSelfR', task_left='Trabajo', substitute_id=TEACHER_ONE))
     assert response.status_code == 422
 
 
 def test_admin_put_rejects_a_substitute_who_is_also_absent_at_the_new_session():
     timeslot_id = _isolated_timeslot(24)
-    absence_one = create_absence(admin_headers(), date='2099-03-15', absent_teacher_id=TEACHER_ONE, class_group='PutDoubleAbsG1', classroom='PutDoubleAbsR1', timeslot_id=timeslot_id).json()
-    create_absence(admin_headers(), date='2099-03-15', absent_teacher_id=TEACHER_TWO, class_group='PutDoubleAbsG2', classroom='PutDoubleAbsR2', timeslot_id=timeslot_id)
+    absence_one = create_absence(admin_headers(), date='2099-10-07', absent_teacher_id=TEACHER_ONE, class_group='PutDoubleAbsG1', classroom='PutDoubleAbsR1', timeslot_id=timeslot_id).json()
+    create_absence(admin_headers(), date='2099-10-07', absent_teacher_id=TEACHER_TWO, class_group='PutDoubleAbsG2', classroom='PutDoubleAbsR2', timeslot_id=timeslot_id)
 
-    response = client.put(f"/absences/{absence_one['id']}", headers=admin_headers(), json=_put_body(date='2099-03-15', timeslot_id=timeslot_id, class_group='PutDoubleAbsG1', classroom='PutDoubleAbsR1', task_left='Trabajo', substitute_id=TEACHER_TWO))
+    response = client.put(f"/absences/{absence_one['id']}", headers=admin_headers(), json=_put_body(date='2099-10-07', timeslot_id=timeslot_id, class_group='PutDoubleAbsG1', classroom='PutDoubleAbsR1', task_left='Trabajo', substitute_id=TEACHER_TWO))
     assert response.status_code == 422
 
 
 def test_admin_put_rejects_a_duplicate_of_another_absence():
     timeslot_id = _isolated_timeslot(25)
-    create_absence(admin_headers(), date='2099-03-16', absent_teacher_id=TEACHER_ONE, class_group='PutDupG', classroom='PutDupR', task_left='Same task', timeslot_id=timeslot_id)
-    movable = create_absence(admin_headers(), date='2099-03-17', absent_teacher_id=TEACHER_ONE, class_group='PutDupG', classroom='PutDupR', task_left='Same task', timeslot_id=timeslot_id).json()
+    create_absence(admin_headers(), date='2099-10-14', absent_teacher_id=TEACHER_ONE, class_group='PutDupG', classroom='PutDupR', task_left='Same task', timeslot_id=timeslot_id)
+    movable = create_absence(admin_headers(), date='2099-10-21', absent_teacher_id=TEACHER_ONE, class_group='PutDupG', classroom='PutDupR', task_left='Same task', timeslot_id=timeslot_id).json()
 
-    response = client.put(f"/absences/{movable['id']}", headers=admin_headers(), json=_put_body(date='2099-03-16', timeslot_id=timeslot_id, class_group='PutDupG', classroom='PutDupR', task_left='Same task'))
+    response = client.put(f"/absences/{movable['id']}", headers=admin_headers(), json=_put_body(date='2099-10-14', timeslot_id=timeslot_id, class_group='PutDupG', classroom='PutDupR', task_left='Same task'))
     assert response.status_code == 409
 
 
 def test_admin_put_allows_editing_an_absence_with_a_past_date(monkeypatch):
-    monkeypatch.setattr('app.main.send_absence_updated_email', lambda db, absence, substitute_teacher_id: True)
+    monkeypatch.setattr('app.routers.absences.send_absence_updated_email', lambda db, absence, substitute_teacher_id: True)
     timeslot_id = _isolated_timeslot(26)
     absence = create_absence(admin_headers(), date='2020-01-01', absent_teacher_id=TEACHER_ONE, class_group='PutPastG', classroom='OldPastRoom', task_left='Old', timeslot_id=timeslot_id).json()
 
@@ -1080,7 +1093,7 @@ def test_admin_put_rolls_back_everything_if_a_later_step_fails(monkeypatch):
     timeslot_id = _isolated_timeslot(27)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutRollback', 'last_name': 'Sub', 'email': 'putrollbacksub@x.test', 'active': True, 'password': 'validpassword123'}).json()
     new_substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutRollback2', 'last_name': 'Sub2', 'email': 'putrollbacksub2@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-03-18', absent_teacher_id=TEACHER_ONE, class_group='PutRollbackG', classroom='OldRoom', task_left='Old', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-10-28', absent_teacher_id=TEACHER_ONE, class_group='PutRollbackG', classroom='OldRoom', task_left='Old', timeslot_id=timeslot_id).json()
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
 
     with TestingSessionLocal() as db:
@@ -1089,11 +1102,11 @@ def test_admin_put_rolls_back_everything_if_a_later_step_fails(monkeypatch):
 
     def boom(db, day, timeslot_id):
         raise RuntimeError('simulated failure')
-    monkeypatch.setattr('app.main.assign_hallway_duties', boom)
+    monkeypatch.setattr('app.routers.absences.assign_hallway_duties', boom)
 
     with pytest.raises(RuntimeError):
         client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
-            date='2099-03-18', timeslot_id=timeslot_id, class_group='PutRollbackG', classroom='NewRoom', task_left='New', substitute_id=new_substitute['id'],
+            date='2099-10-28', timeslot_id=timeslot_id, class_group='PutRollbackG', classroom='NewRoom', task_left='New', substitute_id=new_substitute['id'],
         ))
 
     with TestingSessionLocal() as db:
@@ -1112,7 +1125,7 @@ def test_absence_responses_carry_the_group_and_classroom_names():
     """The admin edit dialog prefills Grupo/Aula from these fields; it must not depend on
     the client's /groups and /classrooms lists, which are only loaded at login and go
     stale as soon as an absence creates a new group or classroom."""
-    created = create_absence(admin_headers(), date='2099-04-01', class_group='NamesG', classroom='NamesR', timeslot_id=_isolated_timeslot(30))
+    created = create_absence(admin_headers(), date='2099-11-04', class_group='NamesG', classroom='NamesR', timeslot_id=_isolated_timeslot(30))
     assert created.status_code == 201
     assert (created.json()['class_group_name'], created.json()['classroom_name']) == ('NamesG', 'NamesR')
 
@@ -1123,14 +1136,14 @@ def test_absence_responses_carry_the_group_and_classroom_names():
 def test_admin_put_changing_substitute_and_group_returns_and_emails_the_new_names(monkeypatch):
     timeslot_id = _isolated_timeslot(31)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'NamesPut', 'last_name': 'Sub', 'email': 'namesputsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    absence = create_absence(admin_headers(), date='2099-04-02', class_group='OldNamesG', classroom='OldNamesR', timeslot_id=timeslot_id).json()
+    absence = create_absence(admin_headers(), date='2099-11-11', class_group='OldNamesG', classroom='OldNamesR', timeslot_id=timeslot_id).json()
 
     from app.services import _place_names
     emailed = []
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, a, sid: emailed.append(_place_names(a)) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, a, sid: emailed.append(_place_names(a)) or True)
 
     response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-04-02', timeslot_id=timeslot_id, class_group='NewNamesG', classroom='NewNamesR', task_left='Trabajo', substitute_id=substitute['id'],
+        date='2099-11-11', timeslot_id=timeslot_id, class_group='NewNamesG', classroom='NewNamesR', task_left='Trabajo', substitute_id=substitute['id'],
     ))
     assert response.status_code == 200
     assert (response.json()['class_group_name'], response.json()['classroom_name']) == ('NewNamesG', 'NewNamesR')
@@ -1145,24 +1158,58 @@ def test_force_assign_backfill_email_includes_the_backfilled_absence_group_and_c
     backfill_candidate = client.post('/teachers', headers=admin_headers(), json={'first_name': 'NamesBackfill', 'last_name': 'Sub', 'email': 'namesbackfillsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
     client.put('/availability', headers=admin_headers(), json={'teacher_id': backfill_candidate['id'], 'entries': [{'timeslot_id': timeslot_id, 'duty_type': 'GUARD'}]})
 
-    other = create_absence(admin_headers(), date='2099-04-03', absent_teacher_id=TEACHER_ONE, class_group='BackfillOtherG', classroom='BackfillOtherR', timeslot_id=timeslot_id).json()
+    other = create_absence(admin_headers(), date='2099-11-18', absent_teacher_id=TEACHER_ONE, class_group='BackfillOtherG', classroom='BackfillOtherR', timeslot_id=timeslot_id).json()
     client.patch(f"/absences/{other['id']}/force-assign", headers=admin_headers(), json={'substitute_id': backfill_candidate['id']})
     # Re-point `other` onto shared_substitute so backfill_candidate is free to refill it later.
     client.put(f"/absences/{other['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-04-03', timeslot_id=timeslot_id, class_group='BackfillOtherG', classroom='BackfillOtherR', task_left='Trabajo', substitute_id=shared_substitute['id'],
+        date='2099-11-18', timeslot_id=timeslot_id, class_group='BackfillOtherG', classroom='BackfillOtherR', task_left='Trabajo', substitute_id=shared_substitute['id'],
     ))
-    target = create_absence(admin_headers(), date='2099-04-03', absent_teacher_id=TEACHER_TWO, class_group='BackfillTargetG', classroom='BackfillTargetR', timeslot_id=timeslot_id).json()
+    target = create_absence(admin_headers(), date='2099-11-18', absent_teacher_id=TEACHER_TWO, class_group='BackfillTargetG', classroom='BackfillTargetR', timeslot_id=timeslot_id).json()
     assert target['substitute_teacher_id'] == backfill_candidate['id']
     # Free backfill_candidate again so they're the one who refills `other`.
     client.put(f"/absences/{target['id']}", headers=admin_headers(), json=_put_body(
-        date='2099-04-03', timeslot_id=timeslot_id, class_group='BackfillTargetG', classroom='BackfillTargetR', task_left='Trabajo', substitute_id=None,
+        date='2099-11-18', timeslot_id=timeslot_id, class_group='BackfillTargetG', classroom='BackfillTargetR', task_left='Trabajo', substitute_id=None,
     ))
 
     from app.services import _place_names
     emailed = {}
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, a, sid: emailed.__setitem__(a.id, (sid, _place_names(a))) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, a, sid: emailed.__setitem__(a.id, (sid, _place_names(a))) or True)
 
     response = client.patch(f"/absences/{target['id']}/force-assign", headers=admin_headers(), json={'substitute_id': shared_substitute['id']})
     assert response.status_code == 200
     assert emailed[target['id']] == (shared_substitute['id'], ('BackfillTargetG', 'BackfillTargetR'))
     assert emailed[other['id']] == (backfill_candidate['id'], ('BackfillOtherG', 'BackfillOtherR'))
+
+
+# --- Phase 1B.1: date / session validation -----------------------------------
+
+
+@pytest.mark.parametrize('day, expected', [('2099-06-02', 'es martes'), ('2099-06-06', 'es sábado'), ('2099-06-07', 'es domingo')])
+def test_create_absence_rejects_a_date_outside_the_session_weekday(day, expected):
+    response = create_absence(admin_headers(), date=day, timeslot_id=TIMESLOT_MONDAY, class_group='SessG', classroom='SessR')
+    assert response.status_code == 422 and expected in response.json()['detail']
+    assert not [row for row in client.get('/absences', headers=admin_headers(), params={'date_from': day, 'date_to': day}).json()]
+
+
+def test_admin_put_validates_a_new_date_or_session():
+    absence = create_absence(admin_headers(), date='2099-06-08', absent_teacher_id=TEACHER_ONE, class_group='SessPutG', classroom='SessPutR').json()
+    body = _put_body(date='2099-06-08', timeslot_id=TIMESLOT_MONDAY, class_group='SessPutG', classroom='SessPutR', task_left='Trabajo')
+    assert client.put(f"/absences/{absence['id']}", headers=admin_headers(), json={**body, 'date': '2099-06-09'}).status_code == 422
+    assert client.put(f"/absences/{absence['id']}", headers=admin_headers(), json={**body, 'timeslot_id': TIMESLOT_TUESDAY}).status_code == 422
+    moved = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json={**body, 'date': '2099-06-09', 'timeslot_id': TIMESLOT_TUESDAY})
+    assert moved.status_code == 200 and moved.json()['date'] == '2099-06-09'
+
+
+def test_force_assign_and_status_refuse_an_absence_stored_with_an_impossible_session():
+    with TestingSessionLocal() as db:  # a record kept from before the validation existed
+        legacy = Absence(date=date(2099, 6, 16), timeslot_id=TIMESLOT_MONDAY, absent_teacher_id=TEACHER_ONE, class_group_id=1, classroom_id=1, task_left='legacy')
+        db.add(legacy); db.commit(); legacy_id = legacy.id
+    forced = client.patch(f'/absences/{legacy_id}/force-assign', headers=admin_headers(), json={'substitute_id': TEACHER_TWO})
+    assert forced.status_code == 422 and 'es martes' in forced.json()['detail']
+    assert client.get(f'/sessions/2099-06-16/{TIMESLOT_MONDAY}/teachers-status', headers=admin_headers()).status_code == 422
+    assert client.delete(f'/absences/{legacy_id}', headers=admin_headers()).status_code == 204
+
+
+def test_hallway_generation_refuses_weekends():
+    response = client.post('/hallway-duties/generate', headers=admin_headers(), params={'day': '2099-06-13'})
+    assert response.status_code == 422 and 'fin de semana' in response.json()['detail']

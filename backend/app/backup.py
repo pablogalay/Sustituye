@@ -2,11 +2,13 @@ import io, json
 from datetime import date, datetime, time
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
+from .core.clock import ensure_utc, now_utc
+from .core.deps import require_admin
 from .database import get_db
-from .models import Absence, AssignmentStatistic, Availability, ClassGroup, Classroom, HallwayDuty, Teacher, TimeSlot
+from .models import Absence, AcademicYear, AssignmentStatistic, Availability, ClassGroup, Classroom, HallwayDuty, Teacher, TimeSlot
 
 router = APIRouter(prefix='/backup', tags=['backup'])
 
@@ -22,26 +24,49 @@ TABLES = [
     ('availability', Availability),
     ('assignment_statistics', AssignmentStatistic),
     ('absences', Absence),
-    ('hallway_duties', HallwayDuty),
+    ('hallway_duties', HallwayDuty),  # JSON key kept for format compatibility; table is hallway_posts since 009
 ]
 
+# The import below empties every table above and re-inserts the file's rows. Once the
+# permanent history exists (migrations 009/010: academic_years, operations,
+# duty_assignments, load_adjustments, record_changes) that is no longer a restore: those
+# tables are not in the file, are append-only, and point at the very absences, posts,
+# teachers and sessions it would delete. So a restore is refused as soon as the history
+# has been initialised; a versioned export and a restore onto an empty database arrive
+# in Phase 1E. Exporting keeps working (it only reads).
+HISTORY_RESTORE_BLOCKED = ('La restauración de copias está deshabilitada desde que existe el historial permanente '
+                           '(cursos, operaciones y asignaciones): borraría o desincronizaría datos históricos. '
+                           'La nueva restauración sobre una base de datos vacía llegará en la Fase 1E.')
 
-def require_admin(request: Request):
-    if request.state.user.get('role') != 'admin': raise HTTPException(403, 'Administrator permission required')
+
+def history_initialised(db: Session) -> bool:
+    return db.scalar(select(AcademicYear.id).limit(1)) is not None
 
 
 def _serialize_value(value):
     return value.isoformat() if isinstance(value, (date, datetime, time)) else value
 
 
+def _columns(model):
+    """Columns of the version-1 backup format. The history columns added by migration 009
+    (deferred on the models) are left out: the format stays exactly as before, and history
+    is not restorable from it anyway (Phase 1E brings a versioned export)."""
+    deferred = {prop.columns[0].name for prop in model.__mapper__.column_attrs if prop.deferred}
+    return [column for column in model.__table__.columns if column.name not in deferred]
+
+
 def _serialize_row(model, row):
-    return {column.name: _serialize_value(getattr(row, column.name)) for column in model.__table__.columns}
+    return {column.name: _serialize_value(getattr(row, column.name)) for column in _columns(model)}
 
 
 def _deserialize_value(column, value):
     if value is None: return None
     python_type = column.type.python_type
-    if python_type in (date, datetime, time) and isinstance(value, str): return python_type.fromisoformat(value)
+    if python_type in (date, datetime, time) and isinstance(value, str):
+        parsed = python_type.fromisoformat(value)
+        # Backups taken before instants became timestamptz hold naive UTC wall times.
+        if python_type is datetime and getattr(column.type, 'timezone', False): parsed = ensure_utc(parsed)
+        return parsed
     return value
 
 
@@ -50,11 +75,11 @@ def export_database(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
     payload = {
         'version': 1,
-        'exported_at': datetime.utcnow().isoformat(),
+        'exported_at': now_utc().isoformat(),
         'tables': {name: [_serialize_row(model, row) for row in db.query(model).all()] for name, model in TABLES},
     }
     body = json.dumps(payload, indent=2, ensure_ascii=False).encode('utf-8')
-    filename = f"backup-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}.json"
+    filename = f"backup-{now_utc().strftime('%Y%m%d-%H%M%S')}.json"
     return StreamingResponse(io.BytesIO(body), media_type='application/json', headers={'Content-Disposition': f'attachment; filename="{filename}"'})
 
 
@@ -68,6 +93,8 @@ async def import_database(request: Request, db: Session = Depends(get_db), file:
     tables = payload.get('tables') if isinstance(payload, dict) else None
     if not isinstance(tables, dict):
         raise HTTPException(422, 'El archivo no tiene el formato de copia de seguridad esperado')
+    if history_initialised(db):
+        raise HTTPException(409, HISTORY_RESTORE_BLOCKED)
 
     try:
         for name, model in reversed(TABLES):
@@ -75,15 +102,16 @@ async def import_database(request: Request, db: Session = Depends(get_db), file:
         for name, model in TABLES:
             rows = tables.get(name) or []
             if not isinstance(rows, list): raise ValueError(f'"{name}" debe ser una lista')
-            columns = model.__table__.columns
+            columns = _columns(model)
             mappings = [{c.name: _deserialize_value(c, row.get(c.name)) for c in columns if c.name in row} for row in rows]
             if mappings: db.bulk_insert_mappings(model, mappings)
         if db.bind.dialect.name == 'postgresql':
             for name, model in TABLES:
                 primary_key = model.__table__.primary_key.columns.keys()
                 if primary_key == ['id']:
+                    table = model.__tablename__
                     db.execute(text(
-                        f"SELECT setval(pg_get_serial_sequence('{name}', 'id'), COALESCE((SELECT MAX(id) FROM {name}), 1), (SELECT MAX(id) FROM {name}) IS NOT NULL)"
+                        f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), COALESCE((SELECT MAX(id) FROM {table}), 1), (SELECT MAX(id) FROM {table}) IS NOT NULL)"
                     ))
     except (IntegrityError, DataError, KeyError, ValueError, TypeError, AttributeError) as error:
         db.rollback()

@@ -1,5 +1,10 @@
 from datetime import date, time, datetime
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Annotated
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from .core.clock import ensure_utc
+# An instant serialised in UTC with an explicit offset (e.g. 2026-12-05T10:00:00Z), so
+# clients never read it as local time. Activity dates stay plain ``date`` values.
+UtcDatetime = Annotated[datetime, AfterValidator(ensure_utc)]
 class TeacherIn(BaseModel):
     first_name: str
     last_name: str
@@ -38,7 +43,7 @@ class AbsenceUpdateIn(BaseModel):
     # recreate the absence instead of editing them in place.
     task_left: str | None = None
     classroom: str | None = None
-class AbsenceOut(BaseModel): id:int; date:date; timeslot_id:int; absent_teacher_id:int; class_group_id:int; class_group_name:str|None=None; classroom_id:int; classroom_name:str|None=None; task_left:str; observations:str|None; substitute_teacher_id:int|None; created_at:datetime; model_config=ConfigDict(from_attributes=True)
+class AbsenceOut(BaseModel): id:int; date:date; timeslot_id:int; absent_teacher_id:int; class_group_id:int; class_group_name:str|None=None; classroom_id:int; classroom_name:str|None=None; task_left:str; observations:str|None; substitute_teacher_id:int|None; created_at:UtcDatetime; model_config=ConfigDict(from_attributes=True)
 class AdminAbsenceUpdateIn(BaseModel):
     # A full administrative replace: unlike AbsenceUpdateIn (the teacher's own
     # task/classroom-only PATCH), every editable field is required here since this is
@@ -55,7 +60,7 @@ class EmailLogOut(BaseModel):
     id: int
     recipient_email: str
     subject: str
-    sent_at: datetime
+    sent_at: UtcDatetime
     status: str
     error_message: str | None
     model_config=ConfigDict(from_attributes=True)

@@ -122,7 +122,7 @@ def test_export_then_import_round_trips_data_respecting_foreign_keys():
 
     # The restored teacher/timeslot ids must still satisfy new FK inserts.
     absence_response = client.post('/absences', headers=admin_headers(), json={
-        'date': '2026-08-11', 'timeslot_id': 1, 'absent_teacher_id': 2,
+        'date': '2026-08-17', 'timeslot_id': 1, 'absent_teacher_id': 2,
         'class_group': '3ESOA', 'classroom': 'B-204', 'task_left': 'Otra tarea', 'observations': None,
     })
     assert absence_response.status_code == 201

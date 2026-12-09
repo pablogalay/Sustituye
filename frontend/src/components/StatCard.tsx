@@ -1,0 +1,4 @@
+import React from 'react';
+import {Avatar,Box,Paper,Stack,Typography} from '@mui/material';
+
+export function StatCard({label,value,detail,tone,icon}:{label:string;value:number;detail:string;tone:'indigo'|'green'|'amber';icon:React.ReactNode}){const colors={indigo:['#eef2ff','#4f46e5'],green:['#ecfdf3','#15803d'],amber:['#fff7ed','#d97706']}[tone];return <Paper sx={{p:2.5,borderRadius:3}}><Stack direction="row" justifyContent="space-between"><Box><Typography variant="body2" color="text.secondary" fontWeight={650}>{label}</Typography><Typography variant="h4" sx={{mt:.75}}>{value}</Typography></Box><Avatar variant="rounded" sx={{bgcolor:colors[0],color:colors[1],width:46,height:46}}>{icon}</Avatar></Stack><Typography variant="caption" color="text.secondary" sx={{display:'block',mt:1.5}}>{detail}</Typography></Paper>}

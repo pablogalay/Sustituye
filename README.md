@@ -107,8 +107,11 @@ flowchart LR
 | `db` | `postgres:16-alpine` | — | Persistencia (volumen `postgres_data`). |
 | `sync` | Python + Playwright (Chromium) | — (solo red interna) | Importación desde EducaMadrid bajo demanda. |
 
-Al arrancar, `api` aplica las migraciones de Alembic y siembra datos de ejemplo
-(20 docentes, grupos, aulas, 7 sesiones diarias de lunes a viernes y su disponibilidad).
+Al arrancar, `api` **no migra ni siembra datos**: solo comprueba que la base está exactamente
+en la revisión de Alembic que espera su código y que se conecta con el rol de aplicación sin
+privilegios (`sustituye_app`). Si no es así, se niega a arrancar con un mensaje que no muestra
+credenciales. Las migraciones se ejecutan a mano con el servicio de un solo uso `migrate`
+(`docker-compose.ops.yml`) y el rol de migraciones; los roles y permisos están en `ops/roles/`.
 
 ---
 
@@ -126,9 +129,30 @@ cp .env.example .env
 #    edita .env y define un JWT_SECRET largo y aleatorio
 #    (y ADMIN_EMAIL / ADMIN_PASSWORD si no quieres los valores por defecto)
 
-# 2. Levanta toda la plataforma
-docker compose up --build
+#    y APP_DATABASE_URL con la contraseña de sustituye_app (paso 4)
+#    crea .env.migrator a partir de .env.migrator.example (fuera del control de versiones)
+
+# 2. Base de datos (instalación nueva): la contraseña del superusuario solo se usa ahora
+POSTGRES_PASSWORD='<contraseña del superusuario>' docker compose up -d db
+
+# 3. Roles (sin contraseñas en el script) y propiedad del esquema
+docker compose exec -T db psql -U substitutions -d substitutions -v ON_ERROR_STOP=1 < ops/roles/create_roles.sql
+docker compose exec db psql -U substitutions -d substitutions -c 'ALTER SCHEMA public OWNER TO sustituye_migrator'
+
+# 4. Contraseñas de los roles, de forma interactiva (\password sustituye_migrator, sustituye_app, ...)
+docker compose exec db psql -U substitutions -d substitutions
+
+# 5. Migraciones (rol de migraciones) y permisos, después de cada migración
+docker compose -f docker-compose.yml -f docker-compose.ops.yml --profile ops run --rm migrate
+docker compose exec -T db psql -U sustituye_migrator -d substitutions -v ON_ERROR_STOP=1 < ops/roles/grants_1c0.sql
+
+# 6. Levanta toda la plataforma
+docker compose up --build -d
 ```
+
+> Una base que ya existía, creada y migrada con el superusuario, necesita además transferir la
+> propiedad de sus objetos: `ops/roles/generate_ownership_transfer.py` genera (sin ejecutar
+> nada) las sentencias para revisarlas y ejecutarlas en la ventana de despliegue.
 
 - **Aplicación:** <http://localhost:3000>
 - **Documentación de la API (Swagger):** <http://localhost:8000/docs>
@@ -145,7 +169,7 @@ Inicia sesión con las credenciales de administrador
 
 ```bash
 docker compose down       # detiene los contenedores; conserva la base de datos
-docker compose down -v     # además elimina el volumen y regenera los datos de ejemplo
+docker compose down -v     # además elimina el volumen (habrá que repetir los pasos 2-5)
 ```
 
 ---
@@ -157,8 +181,11 @@ docker compose down -v     # además elimina el volumen y regenera los datos de 
 | **Administrador** | Definido por `ADMIN_EMAIL` / `ADMIN_PASSWORD` en `.env`. | Todo: profesorado, disponibilidad, ausencias, historial, estadísticas, copias de seguridad, sincronización y reinicio de curso. |
 | **Profesor/a** | Un administrador le asigna una contraseña (mínimo 8 caracteres) en **Profesorado**. | Iniciar sesión, **comunicar su propia ausencia** y consultar sus sustituciones e historial. |
 
-El profesorado sembrado como ejemplo necesita que un administrador le establezca una
-contraseña antes de poder entrar.
+Datos de demostración (solo desarrollo y pruebas): `python -m app.devtools.seed_demo
+--confirm-demo-data`, con `SUSTITUYE_ENV=development` o `test`, una base cuyo nombre termine en
+`_dev`, `_demo` o `_test` y **vacía**, y el rol de migraciones. Si falta cualquiera de esas
+condiciones no escribe nada. Nunca completa ni modifica datos existentes. El profesorado de
+demostración necesita que un administrador le establezca una contraseña antes de poder entrar.
 
 ---
 
@@ -220,8 +247,16 @@ Toda sesión tiene, además de las sustituciones, **tres puestos de pasillo** qu
   cuadrante ya publicado solo cambia en lo imprescindible.
 
 El cuadrante está en **Guardias de pasillo** (con selector de día, para administración y
-profesorado) y en el **Resumen del día**; se genera solo al consultarlo, sin ninguna acción
-manual.
+profesorado) y en el **Resumen del día**. **Consultarlo nunca lo modifica**: los puestos que
+aún no existen aparecen como *Sin generar*. Se crean y cubren de forma explícita:
+
+- al registrar, editar o eliminar una ausencia (solo la sesión afectada), y
+- con el botón **Generar guardias de pasillo** (administración), que crea los puestos que
+  faltan de ese día y vuelve a cubrir los que han quedado libres. Los días pasados están
+  congelados y ya no se pueden generar.
+
+Todas las fechas («hoy», días pasados o futuros) se calculan en la zona horaria
+**Europe/Madrid**.
 
 La matriz de disponibilidad admite **7 sesiones diarias** de lunes a viernes. La página de
 **Estadísticas** permite descargar un **PDF** con las guardias y apoyos de cada docente por
@@ -273,20 +308,28 @@ opcionales:
 ```
 AppGema/
 ├── docker-compose.yml         # Orquesta db · api · web · sync
+├── docker-compose.ops.yml     # Servicio de un solo uso «migrate» (perfil ops)
+├── ops/roles/                 # Roles PostgreSQL, permisos y transferencia de propiedad
 ├── .env.example               # Plantilla de variables de entorno
 ├── backend/                   # API FastAPI
 │   ├── app/
-│   │   ├── main.py            # Rutas y middleware de autenticación
+│   │   ├── main.py            # Crea la app, middleware de autenticación y monta los routers
+│   │   ├── core/              # clock.py (zona horaria Europe/Madrid, UTC) · deps.py (permisos)
+│   │   ├── routers/           # Endpoints por área: absences, hallway, teachers, catalog,
+│   │   │                      #   statistics (resumen), reports (PDF), admin, auth
+│   │   ├── services/          # assignment (reparto y contadores) · hallway (pasillos)
+│   │   │                      #   notifications (email) · locking (bloqueo por sesión)
 │   │   ├── models.py          # Modelos SQLAlchemy
 │   │   ├── schemas.py         # Esquemas Pydantic
-│   │   ├── services.py        # Política de asignación + envío de email
 │   │   ├── auth.py            # Hash PBKDF2 + JWT
 │   │   ├── backup.py          # Exportar / importar base de datos
-│   │   └── seed.py            # Datos de ejemplo
-│   ├── alembic/               # Migraciones (001 … 006)
-│   └── tests/                 # pytest
+│   │   ├── core/              # clock · idempotency · startup_checks (autocomprobación al arrancar)
+│   │   └── devtools/seed_demo.py  # Datos de demostración (nunca se ejecuta solo)
+│   ├── alembic/               # Migraciones (001 … 012)
+│   └── tests/                 # pytest (SQLite) · integration/ (PostgreSQL real)
 ├── frontend/                  # SPA React 18 + MUI (Vite)
-│   ├── src/main.tsx
+│   ├── src/                   # main.tsx (arranque) · App.tsx (navegación) · pages/ · components/
+│   │                          #   layouts/ · services/api.ts · types/ · utils/dates.ts · theme.ts
 │   └── nginx.conf             # Proxy /api → api:8000
 ├── sync/                      # Servicio de sincronización con EducaMadrid
 │   ├── educamadrid_sync/
@@ -304,8 +347,76 @@ AppGema/
 ```bash
 cd backend
 pip install -r requirements.txt
-pytest                     # ejecuta la batería de tests
+pytest                     # tests rápidos (SQLite en memoria, sin servicios externos)
 ```
+
+`backend/tests/conftest.py` fuerza en **toda** ejecución de pytest un SQLite temporal nuevo
+(`DATABASE_URL` apunta a un archivo dentro de un directorio temporal que se borra al
+terminar). Ignora cualquier `DATABASE_URL` del entorno y, al acabar la recolección, aborta
+con código 3 si el motor global de `app.database` apunta a otra base. Así ninguna prueba
+puede escribir en `backend/substitutions.db` ni en una base real. No uses `--noconftest`
+ni `--confcutdir`: se saltarían esa protección.
+
+#### Pruebas de integración PostgreSQL
+
+Los tests de `tests/integration` usan un **PostgreSQL 16 real y desechable** (migraciones
+Alembic, roles reales, permisos, restricciones, transacciones, bloqueos, concurrencia e
+idempotencia). Nunca uses la base de datos de producción: la batería borra y reconstruye el
+esquema. Sin `TEST_DATABASE_URL`, la carpeta se omite y `pytest` ejecuta solo la batería
+rápida.
+
+Variables que lee `tests/integration/conftest.py` (las elimina del entorno nada más leerlas,
+para que ningún subproceso las herede):
+
+| Variable | Obligatoria | Para qué |
+|----------|-------------|----------|
+| `TEST_DATABASE_URL` | Sí | URL `postgresql+psycopg://` del **superusuario de arranque** del clúster de pruebas. Solo prepara y limpia: crea los roles de `ops/roles/create_roles.sql` con contraseñas aleatorias por ejecución, reconstruye el esquema y vacía tablas. La base debe terminar en `_test` (nunca `substitutions` ni el host `db`). |
+| `TEST_DATABASE_PASSWORD_FILE` | No | Archivo con la contraseña de ese superusuario. Así la URL puede ir sin contraseña y la contraseña no viaja en el entorno. |
+| `TEST_EXPECTED_SYSTEM_IDENTIFIER` | Sí | `system_identifier` del clúster esperado. |
+| `TEST_EXPECTED_DATA_DIRECTORY` | Sí | `data_directory` del clúster esperado. |
+
+Cada conexión de superusuario comprueba antes de ejecutar nada que llega al clúster esperado:
+`system_identifier`, `data_directory`, puerto y dirección del servidor (`inet_server_addr()`
+debe coincidir con el host de la URL, por ejemplo `127.0.0.1`). Si algo no coincide, no se
+ejecuta nada. Para obtener los dos valores esperados:
+
+```bash
+pg_controldata -D <directorio de datos>      # línea "Database system identifier"
+# o, conectado como superusuario a ese clúster:
+#   SELECT system_identifier FROM pg_control_system();
+#   SHOW data_directory;
+```
+
+Con `PG_BIN_DIR` apuntando a los binarios de PostgreSQL se ejecuta también la prueba de
+`pg_dump`/`pg_restore` con el rol de copias.
+
+**Procedimiento validado (Fase 1C.0a).** Clúster PostgreSQL 16 portátil (binarios sin
+instalar, `initdb` propio), sin Docker:
+
+- El clúster escucha solo en `127.0.0.1`, en un puerto propio. Solo admite autenticación
+  `scram-sha-256` (sin reglas `trust`) y sin registro de sentencias.
+- Un script de ejecución (`run_pg_tests.sh`, fuera del repositorio) hace, por orden:
+  1. Verifica un **manifiesto** SHA-256 de los archivos revisados (pruebas de integración,
+     `tests/conftest.py`, `app/models.py`, `ops/roles/*`). Cualquier cambio en ellos obliga
+     a regenerarlo y a revisarlo de nuevo.
+  2. Arranca el clúster si estaba parado. Comprueba que el proceso que escucha es el
+     `postgres` de ese directorio y verifica por SQL su identidad y su configuración.
+  3. Lanza `pytest tests/integration` con un entorno mínimo: las cuatro variables
+     anteriores, la contraseña en archivo y temporales propios.
+  4. Pasa un **escáner de secretos** por el log de pytest, los temporales y el log del
+     servidor. Falla del lado seguro: ante cualquier coincidencia o error del escáner no
+     muestra el log.
+  5. Al terminar, detiene el clúster solo si lo arrancó él.
+- Cada ejecución requiere autorización expresa.
+
+**Alternativa con Docker (no validada en 1C.0a).** `docker-compose.test.yml` levanta un
+PostgreSQL en `127.0.0.1:55432` con datos en RAM. Usar Docker en este proyecto requiere
+autorización expresa. Además de `TEST_DATABASE_URL`, también necesita
+`TEST_EXPECTED_SYSTEM_IDENTIFIER` y `TEST_EXPECTED_DATA_DIRECTORY`
+(`/var/lib/postgresql/data` dentro del contenedor; el identificador cambia en cada
+arranque). Con puertos publicados, `inet_server_addr()` es la dirección del contenedor, no
+`127.0.0.1`, así que la comprobación de dirección fallará. Esta vía no se ha adaptado ni
+probado.
 
 ### Frontend
 

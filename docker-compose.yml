@@ -5,7 +5,10 @@ services:
     environment:
       POSTGRES_DB: substitutions
       POSTGRES_USER: substitutions
-      POSTGRES_PASSWORD: substitutions
+      # Bootstrap superuser: only used by the image to initialise an EMPTY volume (an
+      # existing volume keeps its password). Give it from the operator's shell at that
+      # moment, never in .env, which api and sync receive (design 1C, 6.5).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U substitutions -d substitutions"]
       interval: 5s
@@ -17,7 +20,12 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+psycopg://substitutions:substitutions@db:5432/substitutions
+      # Phase 1C.0a: the API connects with the unprivileged application role
+      # (sustituye_app, see ops/roles). No default: without it the API refuses to start.
+      # At startup it checks the Alembic revision and the role; it never migrates nor
+      # seeds (migrations: docker-compose.ops.yml).
+      DATABASE_URL: ${APP_DATABASE_URL}
+      SUSTITUYE_ENV: production
       JWT_SECRET: ${JWT_SECRET:-change-this-secret-in-production}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@school.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
