@@ -1,6 +1,8 @@
 """Alembic migrations run on a real PostgreSQL and match the ORM models."""
+import subprocess
 from datetime import datetime, timezone
 
+import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import inspect, text
@@ -9,6 +11,7 @@ from app.core.startup_checks import EXPECTED_ALEMBIC_REVISION
 from app.database import Base
 from app import models  # noqa: F401  (registers the tables on Base.metadata)
 from .conftest import reset_schema, run_alembic
+from .test_history_backfill import build_school, snapshot
 
 
 def test_upgrade_from_empty_reaches_head_and_matches_the_models(pg_engine):
@@ -53,3 +56,99 @@ def test_utc_migration_keeps_existing_instants_and_is_reversible(pg_engine):
     run_alembic('upgrade', 'head')
     with pg_engine.connect() as connection:
         assert connection.execute(text('SELECT created_at FROM absences')).scalar() == datetime(2026, 3, 29, 0, 30, tzinfo=timezone.utc)
+
+
+# ------------------------------------------------------------------ 013_guard_hardening
+
+IN_PUBLIC = "= (SELECT oid FROM pg_namespace WHERE nspname = 'public')"
+NOT_IN_EXTENSION = "NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = '{c}'::regclass AND e.objid = {o} AND e.deptype = 'e')"
+
+
+@pytest.fixture()
+def disposable_schema(pg_engine):
+    """These tests stop at fixed revisions, without grants: the schema is rebuilt at the end."""
+    yield pg_engine
+    reset_schema(pg_engine)
+    run_alembic('upgrade', 'head')
+
+
+def definitions(connection):
+    """Every function (text, settings, owner and privileges), constraint, trigger and column
+    of schema public, as PostgreSQL stores them. Extensions left out."""
+    rows = lambda sql: {tuple(r)[0]: tuple(r)[1:] for r in connection.execute(text(sql))}
+    return {
+        'functions': rows("SELECT p.oid::regprocedure::text, pg_get_functiondef(p.oid), p.proconfig::text, pg_get_userbyid(p.proowner), p.proacl::text "
+                          f"FROM pg_proc p WHERE p.pronamespace {IN_PUBLIC} AND p.prokind = 'f' AND " + NOT_IN_EXTENSION.format(c='pg_proc', o='p.oid')),
+        'constraints': rows("SELECT conrelid::regclass::text || '.' || conname, pg_get_constraintdef(oid), convalidated "
+                            f"FROM pg_constraint WHERE connamespace {IN_PUBLIC} AND contype <> 't'"),
+        'triggers': rows("SELECT t.tgrelid::regclass::text || '.' || t.tgname, pg_get_triggerdef(t.oid), t.tgenabled::text FROM pg_trigger t "
+                         f"JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace {IN_PUBLIC} AND NOT t.tgisinternal"),
+        'columns': rows("SELECT table_name || '.' || column_name, data_type, character_maximum_length, is_nullable, column_default "
+                        "FROM information_schema.columns WHERE table_schema = 'public'"),
+    }
+
+
+def state(engine):
+    with engine.connect() as connection:
+        history = {t: connection.execute(text(f'SELECT * FROM {t} ORDER BY id')).all()
+                   for t in ('timeslots', 'academic_years', 'operations', 'duty_assignments', 'load_adjustments')}
+        return (connection.execute(text('SELECT version_num FROM alembic_version')).scalar(), definitions(connection),
+                (snapshot(connection), history))
+
+
+def database_at_012(engine):
+    """Real data of the old schema, migrated with its history to 012."""
+    reset_schema(engine)
+    run_alembic('upgrade', '008_utc_timestamps')
+    with engine.begin() as connection: build_school(connection)
+    run_alembic('upgrade', '012_idempotency_keys')
+
+
+def test_013_is_reversible_and_its_downgrade_restores_012_exactly(disposable_schema):
+    database_at_012(disposable_schema)
+    version, at_012, data = state(disposable_schema)
+    assert version == '012_idempotency_keys'
+    assert data[1]['duty_assignments'] and data[1]['load_adjustments']  # there is history to preserve
+
+    run_alembic('upgrade', '013_guard_hardening')
+    version, at_013, after = state(disposable_schema)
+    assert version == '013_guard_hardening' and after == data
+    added = {kind: set(at_013[kind]) - set(at_012[kind]) for kind in at_012}
+    assert added == {'functions': {'timeslots_lock_references()', 'timeslots_protect_referenced()'},
+                     'constraints': {'timeslots.ck_timeslots_weekday'},
+                     'triggers': {'timeslots.trg_timeslots_lock_references', 'timeslots.trg_timeslots_protect_referenced'}, 'columns': set()}
+    assert all(set(at_012[kind]) <= set(at_013[kind]) for kind in at_012)
+    for kind in ('constraints', 'triggers', 'columns'):  # what existed is untouched
+        assert {k: v for k, v in at_013[kind].items() if k in at_012[kind]} == at_012[kind]
+
+    run_alembic('downgrade', '012_idempotency_keys')
+    version, back, after = state(disposable_schema)
+    assert version == '012_idempotency_keys' and after == data
+    for kind in at_012: assert back[kind] == at_012[kind], kind
+
+    run_alembic('upgrade', '013_guard_hardening')
+    version, again, after = state(disposable_schema)
+    assert version == '013_guard_hardening' and after == data
+    for kind in at_013: assert again[kind] == at_013[kind], kind
+
+
+def test_013_changes_the_text_of_two_functions_only(disposable_schema):
+    """The others only gain the search_path setting: same source text as in 012."""
+    source = f"SELECT p.oid::regprocedure::text, p.prosrc FROM pg_proc p WHERE p.pronamespace {IN_PUBLIC} AND " + NOT_IN_EXTENSION.format(c='pg_proc', o='p.oid')
+    database_at_012(disposable_schema)
+    with disposable_schema.connect() as connection: before = dict(tuple(r) for r in connection.execute(text(source)))
+    run_alembic('upgrade', '013_guard_hardening')
+    with disposable_schema.connect() as connection: after = dict(tuple(r) for r in connection.execute(text(source)))
+    assert {name for name in before if before[name] != after[name]} == {'history_guard_assignment()', 'temporal_lock_date(date)'}
+
+
+@pytest.mark.parametrize('weekday', ['monday', 'Lunes', 'Saturday', ''])
+def test_013_aborts_with_a_clear_message_when_a_weekday_is_not_valid(disposable_schema, weekday):
+    database_at_012(disposable_schema)
+    with disposable_schema.begin() as connection:
+        bad = connection.execute(text("INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES (:w,1,'08:25','09:20') RETURNING id"), {'w': weekday}).scalar()
+    before = state(disposable_schema)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        run_alembic('upgrade', '013_guard_hardening')
+    assert '013_guard_hardening refused' in error.value.stderr and f'id {bad} = {weekday!r}' in error.value.stderr, error.value.stderr
+    assert state(disposable_schema) == before  # still at 012, with the same data and definitions

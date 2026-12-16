@@ -327,7 +327,7 @@ AppGema/
 │   │   ├── backup.py          # Exportar / importar base de datos
 │   │   ├── core/              # clock · idempotency · startup_checks (autocomprobación al arrancar)
 │   │   └── devtools/seed_demo.py  # Datos de demostración (nunca se ejecuta solo)
-│   ├── alembic/               # Migraciones (001 … 012)
+│   ├── alembic/               # Migraciones (001 … 013)
 │   └── tests/                 # pytest (SQLite) · integration/ (PostgreSQL real)
 ├── frontend/                  # SPA React 18 + MUI (Vite)
 │   ├── src/                   # main.tsx (arranque) · App.tsx (navegación) · pages/ · components/

@@ -33,7 +33,8 @@ def test_revision_chain_is_linear_and_012_follows_011():
     script = ScriptDirectory.from_config(config)
     revision = script.get_revision('012_idempotency_keys')
     assert revision.down_revision == '011_temporal_guards'
-    assert len(list(script.walk_revisions())) == 12
+    assert script.get_revision('013_guard_hardening').down_revision == '012_idempotency_keys'
+    assert len(list(script.walk_revisions())) == 13
 
 
 def test_sqlite_is_refused_in_production(monkeypatch):

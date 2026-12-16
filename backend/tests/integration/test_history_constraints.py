@@ -3,6 +3,7 @@
 Every guarantee here is enforced by the database itself, not by Python code: each test
 writes raw SQL and expects PostgreSQL to refuse (IntegrityError) or accept it.
 """
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -10,9 +11,12 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from .history_helpers import absence, assign, close, one, operation, post, seed_people, year
+from .test_history_backfill import FUTURE
 
-DAY = '2026-10-05'
-OTHER_DAY = '2026-10-12'  # Mondays: the sessions of seed_people are Monday ones
+# Mondays (the sessions of seed_people are Monday ones) still to come: since 013 (D-14) an
+# assignment can only be released or cancelled before its session ends.
+DAY = str(FUTURE)
+OTHER_DAY = str(FUTURE + timedelta(days=7))
 
 
 @pytest.fixture()
