@@ -15,11 +15,12 @@ def check(code, status='DETECTADO'):
     return {'code': code, 'status': status}
 
 
-def test_the_28_codes_and_their_phases():
+def test_the_29_codes_and_their_phases():
     phases = {c.code: c.phases for c in preflight.CHECKS}
-    assert list(phases) == [*(f'E-{i:02}' for i in range(1, 17)), *(f'W-{i:02}' for i in range(1, 6)),
+    assert list(phases) == [*(f'E-{i:02}' for i in range(1, 18)), *(f'W-{i:02}' for i in range(1, 6)),
                             *(f'L-{i:02}' for i in range(1, 5)), *(f'M-{i:02}' for i in range(1, 4))]
     assert {code for code, p in phases.items() if 'POST' in p} == {'E-01', 'E-02', 'E-03', 'E-12', 'E-14', 'E-16'}
+    assert phases['E-17'] == ('PRE',) and preflight.SEVERITY['E'] == ('Bloqueante', 2)
     assert {code for code, p in phases.items() if p == ('PROD',)} == {'E-13', 'W-01'}
     assert {code for code, p in phases.items() if p == ('HOST',)} == {'E-15', 'W-05'}
 
@@ -203,7 +204,7 @@ def test_markdown_of_the_preflight_lists_every_code_and_keeps_its_table_whole():
     checks = [{'code': c.code, 'severity': 'x', 'phases': list(c.phases), 'title': 'a|b\nc', 'query_id': 'q', 'status': 'CORRECTO', 'count': 0, 'ids': [], 'data': {}}
               for c in preflight.CHECKS]
     lines = [line for line in preflight.report_markdown(preflight.build_report(ctx, checks)).splitlines() if line.startswith('| ') and line[2:6] in {c.code for c in preflight.CHECKS}]
-    assert len(lines) == 28 and {line.count('|') for line in lines} == {10}
+    assert len(lines) == 29 and {line.count('|') for line in lines} == {10}
 
 
 def test_reports_are_never_overwritten(tmp_path):

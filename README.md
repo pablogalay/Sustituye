@@ -389,8 +389,13 @@ pg_controldata -D <directorio de datos>      # línea "Database system identifie
 #   SHOW data_directory;
 ```
 
-Con `PG_BIN_DIR` apuntando a los binarios de PostgreSQL se ejecuta también la prueba de
-`pg_dump`/`pg_restore` con el rol de copias.
+Con `PG_BIN_DIR` apuntando a los binarios de PostgreSQL se ejecutan también las pruebas de
+`pg_dump`/`pg_restore` con el rol de copias. Sin esa variable se omite la de restauración.
+
+**Bases adicionales.** Además de la base de `TEST_DATABASE_URL`, dos pruebas crean y borran otra
+en el mismo clúster, con nombre fijo: `sustituye_xfer_test` (transferencia de propiedad) y
+`sustituye_restore_test` (restauración de una copia, B-05). Si ya existen, se borran al empezar;
+no uses esos nombres para nada más.
 
 **Procedimiento validado (Fase 1C.0a).** Clúster PostgreSQL 16 portátil (binarios sin
 instalar, `initdb` propio), sin Docker:

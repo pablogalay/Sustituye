@@ -5,6 +5,7 @@ POST on the migrated schema with the real roles. Every person is invented and re
 (MARKS), so that a name or an address in any output is found.
 """
 import json
+import subprocess
 from datetime import date
 
 import pytest
@@ -21,6 +22,7 @@ from .test_history_backfill import FUTURE
 DAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday')
 MARKS = ('Zutanita', 'Perengánez', 'ficticio.test', 'Aula Inventada', 'Grupo Inventado', 'TAREA-PRIVADA')
 MONDAY = date(2026, 10, 5)
+LAST_LEGACY_DAY = date(2026, 8, 31)  # also a Monday
 PRE_CODES = [c.code for c in preflight.CHECKS if 'PRE' in c.phases]
 POST_CODES = [c.code for c in preflight.CHECKS if 'POST' in c.phases]
 INSERT_SLOT = 'INSERT INTO timeslots (weekday, period_number, start_time, end_time) VALUES (:d, :p, :s, :e) RETURNING id'
@@ -146,7 +148,7 @@ def test_a_clean_copy_gives_0_and_evaluates_every_pre_code(school, run):
     report = run('PRE', *EMPTY, code=0)
     assert {c: report['by_code'][c]['status'] for c in PRE_CODES} == dict.fromkeys(PRE_CODES, 'CORRECTO')
     others = {c['status'] for c in report['checks'] if c['code'] not in PRE_CODES}
-    assert len(report['checks']) == 28 and others == {'NO_EVALUADO'}
+    assert len(report['checks']) == 29 and others == {'NO_EVALUADO'}
     mark = report['database_fingerprint']
     assert mark['revision'] == ['008_utc_timestamps'] and mark['rows']['teachers'] == 14 and len(mark['schema_sha256']) == 64
     assert set(report['observations'].values()) == {0}
@@ -212,6 +214,7 @@ def e06(conn, s): s.absence(conn, date(2027, 9, 6), 'Monday', 1, 4)
 def e07(conn, s): s.absence(conn, MONDAY, 'Monday', 2, 4, 4); s.counter(conn, 4, 'Monday', 2, 1)
 def e08(conn, s): s.post(conn, MONDAY, 'Monday', 2, 'GROUND', 4, 0)
 def e09(conn, s): s.post(conn, MONDAY, 'Monday', 1, 'FIRST', 2)
+def e17(conn, s): s.absence(conn, LAST_LEGACY_DAY, 'Monday', 1, 4); s.post(conn, LAST_LEGACY_DAY, 'Monday', 1, 'GROUND')
 def w02(conn, s): s.counter(conn, 4, 'Monday', 1, 0)
 def w03(conn, s): s.post(conn, FUTURE, 'Monday', 1, 'GROUND', 4)
 def w04(conn, s): conn.execute(text(INSERT_TEACHER), {'f': 'Teacher7', 'l': 'Example07', 'm': 'teacher7@school.local'})
@@ -226,7 +229,7 @@ def m03(conn, s): s.post(conn, FUTURE, 'Monday', 1, 'GROUND', 4); s.absence(conn
 
 
 CASES = [(e04, 2, 'E-04'), (e04_hours, 2, 'E-04'), (e05, 2, 'E-05'), (e06, 2, 'E-06'), (e07, 2, 'E-07 L-03 M-01'), (e08, 2, 'E-08'),
-         (e09, 2, 'E-09 L-02 M-01'), (w02, 1, 'W-02'), (w03, 1, 'W-03'), (w04, 1, 'W-04'), (l01, 3, 'L-01 M-01'), (l02, 3, 'L-01 L-02 M-01'),
+         (e09, 2, 'E-09 L-02 M-01'), (e17, 2, 'E-17'), (w02, 1, 'W-02'), (w03, 1, 'W-03'), (w04, 1, 'W-04'), (l01, 3, 'L-01 M-01'), (l02, 3, 'L-01 L-02 M-01'),
          (l03, 3, 'L-03 M-01'), (l03_twice, 3, 'L-03 M-01'), (l04, 3, 'L-04 M-02'), (m02_below, 3, 'M-02'), (m02_nan, 3, 'M-02'),
          (m03, 3, 'W-03 L-03 M-01 M-03')]
 
@@ -274,6 +277,19 @@ def test_e11_orphans_and_unvalidated_foreign_keys(school, pg_engine, run):
     ids = report['by_code']['E-11']['ids']
     assert report['detected'] == {'E-11'} and len(ids) == 2 and 'foreign key fk_unchecked' in ids
     assert any(i.startswith('availability ') and i.endswith(' (timeslot_id)') for i in ids)
+
+
+def test_e17_is_exactly_the_condition_that_makes_010_abort(school, pg_engine, run):
+    """Compared with the real migration, on the same copy, on both sides of the condition."""
+    with pg_engine.begin() as conn: e17(conn, school)
+    report = run('PRE', *EMPTY, code=2)
+    assert report['by_code']['E-17']['count'] == 2 and '| E-17 | Bloqueante |' in report['markdown']
+    with pytest.raises(subprocess.CalledProcessError) as error: run_alembic('upgrade', '010_history_backfill')
+    assert 'the only legacy records are dated 2026-08-31' in error.value.stderr and current_revision() == '008_utc_timestamps'
+    # One earlier record makes the year representable: nothing to report, and 010 runs.
+    with pg_engine.begin() as conn: school.post(conn, date(2026, 8, 24), 'Monday', 1, 'GROUND')
+    assert run('PRE', *EMPTY, code=0)['by_code']['E-17']['status'] == 'CORRECTO'
+    run_alembic('upgrade', '010_history_backfill')
 
 
 def database_create(grant):

@@ -1,6 +1,6 @@
 """Preflight of the history migrations (design v3.1, 9.5; step b09). Read-only.
 
-28 codes in four phases. Each run evaluates ONE phase; the codes of the other phases are
+29 codes in four phases. Each run evaluates ONE phase; the codes of the other phases are
 reported as not evaluated, never as correct:
 
 * PRE   the restored copy before migrating (revision 007 or 008), with its owner's URL.
@@ -48,7 +48,7 @@ from scripts.diagnose_seed_traces import (DETECTED as INDICATOR_DETECTED, EXIT_B
                                           diagnosis_exit_code, file_stamp, has_table, make_engine, markdown_table,
                                           read_only_transaction, require_rehearsal_target, rows, run_tool, write_reports)
 
-TOOL_VERSION = '1.0'
+TOOL_VERSION = '1.1'
 PRE, POST, HOST, PROD = PHASES = ('PRE', 'POST', 'HOST', 'PROD')
 URL_VARIABLE, APP_URL_VARIABLE = 'PREFLIGHT_DATABASE_URL', 'PREFLIGHT_APP_DATABASE_URL'
 MIGRATOR, APPLICATION = 'sustituye_migrator', 'sustituye_app'
@@ -266,6 +266,14 @@ SQL_NULL_SOURCE = """
 SELECT 'absence ' || id AS what FROM absences WHERE source IS NULL
 UNION ALL SELECT 'hallway_post ' || id FROM hallway_posts WHERE source IS NULL ORDER BY 1"""
 
+# 010 refuses it: the LEGACY year would start and end on the same day. The condition is the one
+# of its _preflight(): the EARLIEST record before 2026-09-01 is dated 2026-08-31 (records of the
+# active year do not matter).
+ONE_DAY_HISTORY = 'Histórico LEGACY de un único día (2026-08-31): no representable'
+SQL_LAST_LEGACY_DAY = """
+SELECT 'absence ' || id AS what FROM absences WHERE date = DATE '2026-08-31'
+UNION ALL SELECT 'hallway_post ' || id FROM {hallway} WHERE date = DATE '2026-08-31' ORDER BY 1"""
+
 SQL_ZERO_COUNTERS = 'SELECT teacher_id, timeslot_id FROM assignment_statistics WHERE assignment_count = 0 ORDER BY 1, 2'
 
 # 010 marks COMPLETED what has ended in Madrid when it runs, ASSIGNED everything else.
@@ -384,6 +392,11 @@ def check_source(ctx: Context) -> Finding:
     return ids_finding(row.what for row in ctx.rows(SQL_NULL_SOURCE))
 
 
+def check_one_day_history(ctx: Context) -> Finding:
+    if not ctx.rows(BLOCKING[ONE_DAY_HISTORY]): return Finding(False)
+    return ids_finding((row.what for row in ctx.rows(SQL_LAST_LEGACY_DAY)), fecha='2026-08-31')
+
+
 def check_time_zone(ctx: Context) -> Finding:
     zone = ctx.rows("SELECT current_setting('TimeZone')")[0][0]
     wrong = zone.upper() not in ('UTC', 'ETC/UTC')
@@ -488,6 +501,7 @@ CHECKS = (
     Check('E-14', (POST,), 'El rol de la aplicación no pasa la autocomprobación de arranque', 'startup_checks.collect_problems', check_application_role, True),
     Check('E-15', (HOST,), 'Secretos por defecto en el entorno del proceso', 'secret_states', check_secrets),
     Check('E-16', (POST,), 'Procedencia nula después de 010', 'SQL_NULL_SOURCE', check_source),
+    Check('E-17', (PRE,), 'Histórico anterior al curso en un único día (2026-08-31): 010 abortaría', 'history_rehearsal.BLOCKING + SQL_LAST_LEGACY_DAY', check_one_day_history),
     Check('W-01', (PROD,), 'Zona horaria del servidor distinta de UTC', 'TimeZone', check_time_zone),
     Check('W-02', (PRE,), 'Contadores a cero', 'SQL_ZERO_COUNTERS', check_zero_counters),
     Check('W-03', (PRE,), 'Asignaciones que quedarán LEGACY ASSIGNED, por día', 'SQL_STILL_ASSIGNED', check_still_assigned),
@@ -505,7 +519,7 @@ CHECKS = (
 # Conditions of the rehearsal without a code of their own (preflight-codigos.md, section 7):
 # counted for the reader, with no effect on the exit code.
 OBSERVATIONS = {title: {**BLOCKING, **WARNINGS}[title] for title in (
-    'Histórico LEGACY de un único día (2026-08-31): no representable', 'Saldos no finitos en assignment_statistics',
+    'Saldos no finitos en assignment_statistics',
     'Profesores con duty_weight <= 0', 'Contadores negativos en assignment_statistics',
     'Datos muy antiguos (anteriores a 2020): ¿datos de prueba? Determinarán el inicio del curso LEGACY')}
 
