@@ -19,8 +19,11 @@ class Availability(Base):
     # History (Phase 1B). Deferred so the current code never loads or serialises them.
     # valid_from NULL = start unknown (row already existed when the history migration ran);
     # it never means "valid since the beginning". valid_to NULL = still in force.
-    academic_year_id: Mapped[int|None]=mapped_column(ForeignKey('academic_years.id',ondelete='RESTRICT'),nullable=True,deferred=True)
-    valid_from: Mapped[date|None]=mapped_column(Date,nullable=True,deferred=True); valid_to: Mapped[date|None]=mapped_column(Date,nullable=True,deferred=True)
+    # FetchedValue(): the ORM must leave these columns OUT of its INSERT, as on Absence (R-05;
+    # see the comment there). Omitted, they take the same value as the NULL sent before: no
+    # DEFAULT in the database, the trigger fills academic_year_id and valid_from. No DDL.
+    academic_year_id: Mapped[int|None]=mapped_column(ForeignKey('academic_years.id',ondelete='RESTRICT'),nullable=True,server_default=FetchedValue(),deferred=True)
+    valid_from: Mapped[date|None]=mapped_column(Date,nullable=True,server_default=FetchedValue(),deferred=True); valid_to: Mapped[date|None]=mapped_column(Date,nullable=True,server_default=FetchedValue(),deferred=True)
 class ClassGroup(Base):
     __tablename__='class_groups'; id: Mapped[int]=mapped_column(primary_key=True); name: Mapped[str]=mapped_column(String(80),unique=True)
 class Classroom(Base):

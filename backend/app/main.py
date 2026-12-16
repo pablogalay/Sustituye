@@ -1,6 +1,7 @@
 """Application entry point: builds the FastAPI app, installs authentication and CORS,
 and mounts the routers. Endpoint code lives in app/routers, business logic in
 app/services and time handling in app/core/clock.py."""
+import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,6 +13,8 @@ from .core import startup_checks
 from .core.idempotency import IdempotencyError
 from .database import engine
 from .routers import absences, admin, auth, catalog, hallway, reports, statistics, teachers
+
+log=logging.getLogger('sustituye.api')
 
 
 @asynccontextmanager
@@ -38,8 +41,9 @@ async def administrator_only(request:Request,call_next):
 
 
 # Phase 1B.1 database guards (migration 011). They fire at flush, or at COMMIT for the
-# deferred real-time check, so they are mapped here once for every endpoint. The detail
-# carries only internal ids (teacher, record, session), never personal data.
+# deferred real-time check, so they are mapped here once for every endpoint. PostgreSQL's
+# own message (internal ids of teachers, records and sessions, never personal data) goes to
+# the server log only, not to the response (AUD-05).
 TEMPORAL_GUARDS = {
     'ex_teacher_real_time': (409, 'La operación dejaría a un profesor con dos actividades (o una actividad y una ausencia) '
                                   'que se solapan en el tiempo el mismo día. No se ha guardado ningún cambio.'),
@@ -54,8 +58,9 @@ async def temporal_guard_violation(request:Request, error:IntegrityError):
     guard = TEMPORAL_GUARDS.get(getattr(diag, 'constraint_name', None))
     if guard is None: raise error  # any other constraint keeps its previous behaviour (500)
     status, message = guard
-    return JSONResponse(status_code=status, content={'detail': message, 'code': diag.constraint_name,
-                                                     'reason': getattr(diag, 'message_primary', None)})
+    log.warning('%s %s refused by %s: %s', request.method, request.url.path, diag.constraint_name,
+                getattr(diag, 'message_primary', None))
+    return JSONResponse(status_code=status, content={'detail': message, 'code': diag.constraint_name})
 
 
 @app.exception_handler(IdempotencyError)

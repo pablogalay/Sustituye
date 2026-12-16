@@ -17,6 +17,7 @@ from app.services import assign_substitute
 from app.services.hallway import _free_teachers
 from .conftest import admin_engine
 from .helpers import seed_school
+from .history_helpers import operation
 
 MONDAY = date(2099, 9, 7)
 TUESDAY = date(2099, 9, 8)
@@ -245,6 +246,30 @@ def test_api_answers_409_when_the_database_finds_a_real_time_conflict(pg_client,
     forced = pg_client.patch(f"/absences/{created['id']}/force-assign", headers=admin_headers, json={'substitute_id': teachers[2]})
     assert forced.status_code == 409 and 'se solapa' in forced.json()['detail']
     assert pg_client.patch(f"/absences/{created['id']}/force-assign", headers=admin_headers, json={'substitute_id': teachers[1]}).status_code == 200
+
+
+@pytest.mark.parametrize('role, refusal', [('absent', 422), ('substitute', 409), ('post', 409)])
+def test_a_cancelled_need_no_longer_occupies_the_teacher(pg_client, admin_headers, pg_sessionmaker, clean_db, role, refusal):
+    """AUD-04: the same teacher is refused while the need is ACTIVE and accepted, by the API
+    and by the triggers at COMMIT, once the migrations role cancels it. The activities of
+    another overlapping session can only exist as records prior to migration 011."""
+    slots, teachers = seed_school(pg_sessionmaker, teachers=3)
+    p2, odd = monday_p2_and_odd_tuesday_slot(clean_db)  # no availability: the absence stays pending
+    if role == 'absent': accepted(clean_db, [absence_row(MONDAY, p2, teachers[2], task='need')])
+    elif role == 'substitute': insert_legacy(clean_db, [absence_row(MONDAY, odd, teachers[1], substitute=teachers[2], task='need')])
+    else: insert_legacy(clean_db, [post_row(MONDAY, odd, teachers[2])])
+    created = pg_client.post('/absences', headers=admin_headers, json=absence_payload(MONDAY, p2, teachers[0])).json()
+    assert created['substitute_teacher_id'] is None
+    url, body = f"/absences/{created['id']}/force-assign", {'substitute_id': teachers[2]}
+    assert pg_client.patch(url, headers=admin_headers, json=body).status_code == refusal
+    with clean_db.begin() as conn:
+        if role == 'post':
+            done = conn.execute(text("UPDATE hallway_posts SET status = 'CANCELLED' WHERE timeslot_id = :s"), {'s': odd})
+        else:
+            done = conn.execute(text("UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :op WHERE task_left = 'need'"), {'op': operation(conn)})
+        assert done.rowcount == 1
+    forced = pg_client.patch(url, headers=admin_headers, json=body)
+    assert forced.status_code == 200 and forced.json()['substitute_teacher_id'] == teachers[2], forced.text
 
 
 # ------------------------------------------------------------------ C. concurrency

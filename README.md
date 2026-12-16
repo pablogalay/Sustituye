@@ -126,7 +126,9 @@ credenciales. Las migraciones se ejecutan a mano con el servicio de un solo uso 
 ```bash
 # 1. Configura las variables de entorno
 cp .env.example .env
-#    edita .env y define un JWT_SECRET largo y aleatorio
+#    edita .env y define JWT_SECRET: obligatorio, aleatorio y de 32 caracteres o más
+#    (con el valor de ejemplo la API no arranca). Para generarlo:
+#      python -c "import secrets; print(secrets.token_urlsafe(48))"
 #    (y ADMIN_EMAIL / ADMIN_PASSWORD si no quieres los valores por defecto)
 
 #    y APP_DATABASE_URL con la contraseña de sustituye_app (paso 4)
@@ -347,7 +349,7 @@ AppGema/
 ```bash
 cd backend
 pip install -r requirements.txt
-pytest                     # tests rápidos (SQLite en memoria, sin servicios externos)
+pytest                     # tests rápidos (SQLite temporal en archivo, sin servicios externos)
 ```
 
 `backend/tests/conftest.py` fuerza en **toda** ejecución de pytest un SQLite temporal nuevo
@@ -441,8 +443,13 @@ pytest sync/tests          # cubre mapping.py y state_store.py sin red ni creden
   plantilla.
 - `sync/data/` contiene datos de profesorado y sustituciones (PII) y también está excluido
   del control de versiones.
-- Cambia `JWT_SECRET`, `ADMIN_PASSWORD` y `SYNC_TRIGGER_TOKEN` por valores largos y
-  aleatorios antes de cualquier despliegue real.
+- `JWT_SECRET` es **obligatorio en producción** (`SUSTITUYE_ENV=production`, el valor que
+  fija `docker-compose.yml`): un valor propio, aleatorio y de **32 caracteres o más**. Si
+  falta, es más corto o es uno de los valores de ejemplo del repositorio, la API no arranca.
+  Para generarlo: `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Al
+  cambiarlo se cierran todas las sesiones abiertas.
+- Cambia también `ADMIN_PASSWORD` y `SYNC_TRIGGER_TOKEN` por valores largos y aleatorios
+  antes de cualquier despliegue real.
 - Las contraseñas del profesorado se almacenan con **PBKDF2-SHA256** (310 000 iteraciones);
   los tokens JWT caducan a las 12 horas.
 - Confirma que el uso de automatización del servicio `sync` cumple los términos de uso de

@@ -5,7 +5,8 @@ app.history_rehearsal (and the JSON rehearsal script). No database access at imp
 # Built per schema: before migration 009 (rehearsal diagnosis) there is no status/source
 # column and every record will become LEGACY; afterwards a record is LEGACY when the
 # backfill marked it so (source = 'LEGACY'), and CANCELLED needs are ignored.
-# The weekday comes from extract(isodow), independent of lc_time (to_char 'Day' is not).
+# The weekday comes from extract(isodow), a plain number. to_char(d, 'Day') would not depend
+# on lc_time either (only its TM prefix does), but it pads the name with blanks.
 _WEEKDAY = "(ARRAY['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'])[extract(isodow FROM {d})::int]"
 
 

@@ -1,11 +1,12 @@
 """Corridor duty roster: a read-only query and an explicit generation operation."""
 from datetime import date
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from ..core.clock import today_local
 from ..core.deps import require_admin
 from ..database import get_db
-from ..services.sessions import DAY_NAMES_ES, weekday_name
+from ..services.sessions import DAY_NAMES_ES, WEEKDAYS, weekday_name
 from ..services import HALLWAY_POST_LABELS, HALLWAY_POSTS, ensure_hallway_duties_for_date, lock_sessions, read_hallway_roster, school_slots_for
 
 router=APIRouter()
@@ -36,7 +37,14 @@ def generate_hallway_duties(request:Request,day:date|None=None,db:Session=Depend
     target=day or today_local()
     if target<today_local(): raise HTTPException(409,'No se pueden generar guardias de pasillo de fechas pasadas')
     if not school_slots_for(db,target):
-        raise HTTPException(422,f'La fecha {target.isoformat()} es {DAY_NAMES_ES[weekday_name(target)]}: no hay sesiones lectivas en fin de semana')
+        # AUD-06: a weekend and a school day without timeslots are different problems (the
+        # second one is missing configuration), told apart by message and ``code``.
+        day_name=DAY_NAMES_ES[weekday_name(target)]
+        if target.weekday()>=len(WEEKDAYS):
+            detail,code=f'La fecha {target.isoformat()} es {day_name}: no hay sesiones lectivas en fin de semana','weekend_no_sessions'
+        else:
+            detail,code=f'La fecha {target.isoformat()} es {day_name}, pero no hay ninguna sesión configurada para ese día de la semana','no_sessions_configured'
+        return JSONResponse(status_code=422,content={'detail':detail,'code':code})
     lock_sessions(db,*[(target,slot.id) for slot in school_slots_for(db,target)])
     ensure_hallway_duties_for_date(db,target)
     db.commit()

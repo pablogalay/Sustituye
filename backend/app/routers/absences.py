@@ -28,12 +28,28 @@ HISTORY_DELETE_CONFLICT=('Esta ausencia forma parte del historial y no se puede 
 HISTORY_SESSION_CONFLICT=('No se puede cambiar la fecha o la sesión de esta ausencia: tiene una sustitución registrada en el historial '
                           'o el cambio la sacaría de un curso cerrado. Modifica solo la tarea, el aula, el grupo o el sustituto.')
 
+# AUD-03: the date and session to lock are read before holding any lock, so another request
+# may move the absence in between; the lock held would then not protect the row.
+ABSENCE_MOVED_CODE='absence_moved_concurrently'
+ABSENCE_MOVED_CONFLICT=('La ausencia ha cambiado de fecha o de sesión mientras se procesaba la petición. No se ha guardado ningún cambio: '
+                        'actualiza la página y vuelve a intentarlo.')
+
+def _lock_absence_session(db:Session,absence:Absence,*also:tuple[date,int])->JSONResponse|None:
+    """Locks the absence's session (and ``also``) and reloads the row. None when the row is
+    still in the locked session; otherwise the 409 to return, with the transaction ended."""
+    locked=(absence.date,absence.timeslot_id)
+    lock_sessions(db,locked,*also); db.refresh(absence)
+    if (absence.date,absence.timeslot_id)==locked: return None
+    db.rollback()
+    return JSONResponse(status_code=409,content={'detail':ABSENCE_MOVED_CONFLICT,'code':ABSENCE_MOVED_CODE})
+
 @router.delete('/absences/{absence_id}',status_code=204)
 def delete_absence(absence_id:int,request:Request,db:Session=Depends(get_db)):
     require_admin(request)
     item=db.get(Absence,absence_id)
     if not item: raise HTTPException(404,'Absence not found')
-    lock_sessions(db,(item.date,item.timeslot_id)); db.refresh(item)
+    moved=_lock_absence_session(db,item)
+    if moved is not None: return moved
     day,timeslot_id,substitute_teacher_id=item.date,item.timeslot_id,item.substitute_teacher_id
     # Snapshot the details the cancellation email needs before the row is gone.
     group=db.get(ClassGroup,item.class_group_id); classroom=db.get(Classroom,item.classroom_id)
@@ -146,7 +162,8 @@ def force_assign_absence(absence_id:int,payload:AbsenceManualAssignIn,request:Re
     require_admin(request)
     absence=db.get(Absence,absence_id)
     if not absence: raise HTTPException(404,'Absence not found')
-    lock_sessions(db,(absence.date,absence.timeslot_id)); db.refresh(absence)
+    moved=_lock_absence_session(db,absence)
+    if moved is not None: return moved
     if absence.substitute_teacher_id is not None: raise HTTPException(400,'Esta ausencia ya tiene una sustitución asignada')
     # An absence stored with an incompatible date/session (before Phase 1B.1) keeps it
     # untouched, but no new assignment is created on a session that does not exist.
@@ -279,7 +296,8 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     absence=db.get(Absence,absence_id)
     if not absence: raise HTTPException(404,'Absence not found')
     if not db.get(TimeSlot,payload.timeslot_id): raise HTTPException(404,'Session not found')
-    lock_sessions(db,(absence.date,absence.timeslot_id),(payload.date,payload.timeslot_id)); db.refresh(absence)
+    moved=_lock_absence_session(db,absence,(payload.date,payload.timeslot_id))
+    if moved is not None: return moved
 
     group_name=payload.class_group.strip(); classroom_name=payload.classroom.strip(); task_left=payload.task_left.strip()
     if not group_name or not classroom_name or not task_left: raise HTTPException(422,'Group, classroom and task are required')

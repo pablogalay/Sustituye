@@ -200,6 +200,27 @@ def test_orm_inserts_only_columns_the_application_role_may_insert():
         if privilege != 'INSERT': continue
         sent = orm_insert_columns(models[table])
         assert sent <= granted, (table, sorted(sent - granted))
+    # availability has INSERT on the whole table, so no grant would reveal it: its history
+    # columns are filled by the trigger and the ORM must leave them out as well.
+    history = {'academic_year_id', 'valid_from', 'valid_to'}
+    assert not history & orm_insert_columns(models['availability']), sorted(history & orm_insert_columns(models['availability']))
+
+
+def test_availability_written_by_the_orm_gets_its_history_from_the_trigger(school, app_sessionmaker, clean_db):
+    """Leaving the columns out stores the same values as the NULLs sent before: start on the
+    Madrid date of the insertion, the year containing it and no end."""
+    from app.models import Availability
+    slot, teachers = school
+    with clean_db.begin() as conn:  # a year that contains today, whatever the date of the run
+        year = conn.execute(text("INSERT INTO academic_years (code, name, starts_on, ends_on, status) VALUES ('orm-probe', 'ORM probe', "
+                                 "(now() AT TIME ZONE 'Europe/Madrid')::date - 30, (now() AT TIME ZONE 'Europe/Madrid')::date + 30, 'PLANNED') RETURNING id")).scalar()
+    with app_sessionmaker() as db:
+        row = Availability(teacher_id=teachers[0], timeslot_id=slot, duty_type='GUARD')
+        db.add(row); db.flush()
+        stored = db.execute(text("SELECT academic_year_id, valid_from = (now() AT TIME ZONE 'Europe/Madrid')::date, valid_to FROM availability WHERE id = :id"),
+                            {'id': row.id}).one()
+        db.commit()
+    assert tuple(stored) == (year, True, None)
 
 
 def test_application_role_has_exactly_the_transitional_privileges(clean_db, app_engine):

@@ -8,7 +8,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 
 from app.models import Absence, HallwayDuty
-from app.services import assign_substitute, ensure_hallway_duties_for_date
+from app.services import assign_substitute, ensure_hallway_duties_for_date, lock_sessions
 from .helpers import seed_school
 
 DAY = date(2099, 9, 7)  # a Monday
@@ -79,3 +79,50 @@ def test_concurrent_roster_generation_creates_each_post_once(clean_db, pg_sessio
     assert len(posts) == 3 and all(count == 1 for *_, count in posts)
     assert len(staffed) == len(set(staffed)), 'a teacher holds two corridor posts in the same session'
     print(f'\nconcurrent generation errors: {errors}')
+
+
+@pytest.mark.parametrize('moved', ['date', 'session'])
+@pytest.mark.parametrize('flow', ['delete', 'force-assign', 'put'])
+def test_an_absence_moved_before_the_lock_is_obtained_answers_409(pg_client, admin_headers, pg_sessionmaker, app_sessionmaker, clean_db, monkeypatch, flow, moved):
+    """AUD-03. Deterministic, without waiting on time: the test holds the locks of the old
+    and new sessions with the move still uncommitted; the request reads the old date (it
+    signals it right before asking for the lock) and only then is the move committed."""
+    slots, teachers = seed_school(pg_sessionmaker, teachers=3)
+    with clean_db.begin() as conn:
+        second = conn.execute(text("INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Monday',2,'09:20','10:15') RETURNING id")).scalar()
+    with pg_sessionmaker() as db:
+        absence = Absence(date=DAY, timeslot_id=slots['Monday'], absent_teacher_id=teachers[0], class_group_id=1, classroom_id=1, task_left='original')
+        db.add(absence); db.commit(); absence_id = absence.id
+    old = (DAY, slots['Monday'])
+    new = (date(2099, 9, 14), slots['Monday']) if moved == 'date' else (DAY, second)
+
+    has_read = threading.Event()
+
+    def signalling_lock(db, *sessions):
+        has_read.set()
+        lock_sessions(db, *sessions)
+
+    monkeypatch.setattr('app.routers.absences.lock_sessions', signalling_lock)
+    url = f'/absences/{absence_id}'
+
+    def request():
+        if flow == 'delete': return pg_client.delete(url, headers=admin_headers)
+        if flow == 'force-assign': return pg_client.patch(f'{url}/force-assign', headers=admin_headers, json={'substitute_id': teachers[2]})
+        return pg_client.put(url, headers=admin_headers, json={'date': str(DAY), 'timeslot_id': slots['Monday'], 'class_group': 'PgG', 'classroom': 'PgR',
+                                                               'task_left': 'edited', 'observations': None, 'substitute_id': teachers[2]})
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with app_sessionmaker() as other:  # closed (rolled back) before the pool waits, so a failure cannot hang
+            lock_sessions(other, old, new)
+            other.execute(text('UPDATE absences SET date = :d, timeslot_id = :s WHERE id = :id'), {'d': new[0], 's': new[1], 'id': absence_id})
+            pending = pool.submit(request)
+            assert has_read.wait(timeout=30), 'the request never reached the lock'
+            other.commit()
+        response = pending.result(timeout=30)
+
+    assert response.status_code == 409, response.text
+    assert response.json()['code'] == 'absence_moved_concurrently'
+    with clean_db.connect() as conn:  # only the other transaction's change is stored
+        row = conn.execute(text('SELECT date, timeslot_id, substitute_teacher_id, task_left FROM absences WHERE id = :id'), {'id': absence_id}).one()
+        assert tuple(row) == (*new, None, 'original')
+        assert conn.execute(text('SELECT (SELECT count(*) FROM assignment_statistics) + (SELECT count(*) FROM hallway_posts)')).scalar() == 0

@@ -20,6 +20,8 @@ from app.core import startup_checks
 from .conftest import BACKEND_DIR, TEST_DATABASE_URL, _PASSWORDS, role_url, run_alembic
 
 STARTED = 'Application startup complete'
+# Not a real secret: only long enough for check 7, which start_api triggers (production).
+JWT_TEST_VALUE = 'startup-test-only-not-a-real-secret-0001'
 
 
 def free_port() -> int:
@@ -30,7 +32,7 @@ def free_port() -> int:
 def start_api(database_url: str, timeout: float = 60.0):
     """Returns (started, returncode, output). Stops the server if it started."""
     port = free_port()
-    env = {**os.environ, 'DATABASE_URL': database_url, 'SUSTITUYE_ENV': 'production', 'JWT_SECRET': 'startup-test-secret'}
+    env = {**os.environ, 'DATABASE_URL': database_url, 'SUSTITUYE_ENV': 'production', 'JWT_SECRET': JWT_TEST_VALUE}
     process = subprocess.Popen([sys.executable, '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', str(port)],
                                cwd=BACKEND_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
     output, started, deadline = [], False, time.monotonic() + timeout

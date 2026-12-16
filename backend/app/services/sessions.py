@@ -14,6 +14,9 @@ weekday never overlap (migration 011); it matters for records stored with an inc
 session, which are kept unchanged as history. PostgreSQL enforces the same rules with the
 triggers of migration 011; these helpers let the application avoid the conflict up front
 and answer with a clear message.
+
+A CANCELLED need occupies nobody (AUD-04), as in those triggers. IS DISTINCT FROM keeps the
+rows whose status is NULL, which count as active.
 """
 from datetime import date
 from fastapi import HTTPException
@@ -81,14 +84,15 @@ def overlapping_slot_ids(timeslot_id: int):
 
 def absent_teacher_ids(day: date, timeslot_id: int):
     """Teachers absent at any moment of the session's real interval on ``day``."""
-    return select(Absence.absent_teacher_id).where(Absence.date == day, Absence.timeslot_id.in_(overlapping_slot_ids(timeslot_id)))
+    return select(Absence.absent_teacher_id).where(Absence.date == day, Absence.timeslot_id.in_(overlapping_slot_ids(timeslot_id)),
+                                                   Absence.status.is_distinct_from('CANCELLED'))
 
 
 def substituting_teacher_ids(day: date, timeslot_id: int):
     """Teachers covering an absence whose real interval overlaps the session on ``day``
     (the session itself included)."""
     return select(Absence.substitute_teacher_id).where(Absence.date == day, Absence.timeslot_id.in_(overlapping_slot_ids(timeslot_id)),
-                                                       Absence.substitute_teacher_id.is_not(None))
+                                                       Absence.substitute_teacher_id.is_not(None), Absence.status.is_distinct_from('CANCELLED'))
 
 
 def other_session_hallway_teacher_ids(day: date, timeslot_id: int):
@@ -97,22 +101,23 @@ def other_session_hallway_teacher_ids(day: date, timeslot_id: int):
     (a substitution always wins over a corridor post of the same session)."""
     return select(HallwayDuty.teacher_id).where(HallwayDuty.date == day, HallwayDuty.timeslot_id != timeslot_id,
                                                 HallwayDuty.timeslot_id.in_(overlapping_slot_ids(timeslot_id)),
-                                                HallwayDuty.teacher_id.is_not(None))
+                                                HallwayDuty.teacher_id.is_not(None), HallwayDuty.status.is_distinct_from('CANCELLED'))
 
 
 def overlapping_commitments(db: Session, teacher_id: int, day: date, timeslot_id: int, exclude_absence_id: int | None = None) -> list[str]:
     """Activities of ``teacher_id`` on ``day`` in OTHER sessions overlapping this one, which
     no flow can release (descriptions with internal ids, for the error message)."""
     substitutions = select(Absence.id).where(Absence.date == day, Absence.substitute_teacher_id == teacher_id, Absence.timeslot_id != timeslot_id,
-                                             Absence.timeslot_id.in_(overlapping_slot_ids(timeslot_id)))
+                                             Absence.timeslot_id.in_(overlapping_slot_ids(timeslot_id)), Absence.status.is_distinct_from('CANCELLED'))
     if exclude_absence_id is not None: substitutions = substitutions.where(Absence.id != exclude_absence_id)
     found = [f'sustitución de la ausencia {absence_id}' for absence_id in db.scalars(substitutions)]
     found += [f'puesto de pasillo {post_id}' for post_id in db.scalars(
         select(HallwayDuty.id).where(HallwayDuty.date == day, HallwayDuty.teacher_id == teacher_id, HallwayDuty.timeslot_id != timeslot_id,
-                                     HallwayDuty.timeslot_id.in_(overlapping_slot_ids(timeslot_id))))]
+                                     HallwayDuty.timeslot_id.in_(overlapping_slot_ids(timeslot_id)), HallwayDuty.status.is_distinct_from('CANCELLED')))]
     return found
 
 
 def teacher_absent_in(db: Session, teacher_id: int, day: date, timeslot_id: int) -> bool:
     return db.scalar(select(Absence.id).where(Absence.absent_teacher_id == teacher_id, Absence.date == day,
-                                              Absence.timeslot_id.in_(overlapping_slot_ids(timeslot_id))).limit(1)) is not None
+                                              Absence.timeslot_id.in_(overlapping_slot_ids(timeslot_id)),
+                                              Absence.status.is_distinct_from('CANCELLED')).limit(1)) is not None

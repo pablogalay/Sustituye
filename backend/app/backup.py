@@ -1,4 +1,4 @@
-import io, json
+import io, json, logging
 from datetime import date, datetime, time
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
@@ -11,6 +11,7 @@ from .database import get_db
 from .models import Absence, AcademicYear, AssignmentStatistic, Availability, ClassGroup, Classroom, HallwayDuty, Teacher, TimeSlot
 
 router = APIRouter(prefix='/backup', tags=['backup'])
+log = logging.getLogger('sustituye.backup')
 
 # Parent -> child order (respects foreign keys for INSERT). Deletion during
 # import runs this list in reverse so children are cleared before the parents
@@ -115,7 +116,12 @@ async def import_database(request: Request, db: Session = Depends(get_db), file:
                     ))
     except (IntegrityError, DataError, KeyError, ValueError, TypeError, AttributeError) as error:
         db.rollback()
-        raise HTTPException(422, f'No se pudo restaurar la copia de seguridad: datos no válidos o incompletos ({error})')
+        # str(error) carries the SQL, its parameters and the rejected values (names, emails,
+        # password hashes): neither the response nor the log may include it (AUD-05).
+        orig = getattr(error, 'orig', None)
+        log.warning('Backup import refused at table %s: %s (SQLSTATE %s, constraint %s)', name, type(error).__name__,
+                    getattr(orig, 'sqlstate', None), getattr(getattr(orig, 'diag', None), 'constraint_name', None))
+        raise HTTPException(422, 'No se pudo restaurar la copia de seguridad: datos no válidos o incompletos. No se ha guardado ningún cambio.')
 
     db.commit()
     return {'ok': True, 'tables_restored': {name: len(tables.get(name) or []) for name, _ in TABLES}}

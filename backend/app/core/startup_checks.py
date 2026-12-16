@@ -12,18 +12,21 @@ the database it was given and REFUSES TO START (uvicorn exits with a non-zero co
 4. The role holds TRUNCATE, TRIGGER or REFERENCES on any table in ``public``, CREATE on
    the ``public`` schema, or CREATE / TEMPORARY on the database (design 6.3).
 6. ``session_replication_role`` is not ``origin`` (triggers would not fire).
+7. Only with SUSTITUYE_ENV=production: ``JWT_SECRET`` is missing, is one of the public
+   placeholders of this repository or is shorter than 32 characters (D-JWT): anyone could
+   sign administrator tokens.
 
 Check 5 of 6.7 (UPDATE privilege on the projected columns) belongs to the final 1C
 privilege model and is deferred to Phase 1C.2, together with the withdrawal of the
 transitional grants (ops/roles/grants_1c0.sql).
 
-These checks run for EVERY PostgreSQL connection, whatever SUSTITUYE_ENV says (stricter
+Checks 1 to 6 run for EVERY PostgreSQL connection, whatever SUSTITUYE_ENV says (stricter
 than 6.7, which only required them in production): a developer runs the API with the
 application role too. SQLite (unit tests, local experiments) has no roles and is only
 accepted outside production.
 
 Messages never contain the connection URL nor any credential: only the database and role
-names and the codes of what failed.
+names and the codes of what failed. Check 7 names the rule, never the value.
 """
 from __future__ import annotations
 
@@ -39,6 +42,13 @@ from sqlalchemy.exc import SQLAlchemyError
 EXPECTED_ALEMBIC_REVISION = '012_idempotency_keys'
 PRODUCTION = 'production'
 
+# Values published in this repository, so never secret: the fallback of app/auth.py, the
+# default of docker-compose.yml and the placeholder of .env.example. The last two are 32
+# characters or longer, so the length rule alone would accept them.
+KNOWN_JWT_SECRETS = frozenset({'unsafe-development-secret', 'change-this-secret-in-production',
+                               'replace-with-a-long-random-secret'})
+MIN_JWT_SECRET_LENGTH = 32
+
 log = logging.getLogger('sustituye.startup')
 
 
@@ -48,6 +58,22 @@ class StartupCheckError(RuntimeError):
 
 def _environment() -> str:
     return os.getenv('SUSTITUYE_ENV', '').strip().lower()
+
+
+def _secret_problems() -> list[str]:
+    """Check 7 (production only). Reports the first rule that fails, never the value."""
+    if _environment() != PRODUCTION: return []
+    secret = os.getenv('JWT_SECRET', '').strip()
+    if not secret:
+        rule = 'no está definido o está vacío'
+    elif secret.lower() in KNOWN_JWT_SECRETS:
+        rule = 'es un valor de ejemplo publicado en el repositorio'
+    elif len(secret) < MIN_JWT_SECRET_LENGTH:
+        rule = f'tiene menos de {MIN_JWT_SECRET_LENGTH} caracteres'
+    else:
+        return []
+    return [f'[7] JWT_SECRET {rule}. Con SUSTITUYE_ENV=production hace falta un secreto propio, aleatorio y de al menos '
+            f'{MIN_JWT_SECRET_LENGTH} caracteres (README, «Seguridad»).']
 
 
 def _revision_problems(connection) -> list[str]:
@@ -133,11 +159,11 @@ def _role_problems(connection) -> list[str]:
 
 def collect_problems(engine: Engine) -> list[str]:
     """Runs every check (read-only, rolled back) and returns the problems found."""
+    problems = _secret_problems()
     if engine.dialect.name != 'postgresql':
         if _environment() == PRODUCTION:
-            return [f'[0] SUSTITUYE_ENV=production exige PostgreSQL; la conexión configurada es {engine.dialect.name}.']
-        return []
-    problems: list[str] = []
+            problems.append(f'[0] SUSTITUYE_ENV=production exige PostgreSQL; la conexión configurada es {engine.dialect.name}.')
+        return problems
     try:
         # Separate connections: a failed statement (e.g. missing alembic_version) must not
         # abort the transaction the other checks run in.
@@ -157,8 +183,8 @@ def enforce(engine: Engine) -> None:
     """Called at API startup. Raises StartupCheckError (the API does not start)."""
     problems = collect_problems(engine)
     if problems:
-        raise StartupCheckError('La API no arranca: la base de datos o el rol de conexión no cumplen las condiciones '
-                                'de seguridad (diseño 1C, 6.7).\n  ' + '\n  '.join(problems))
+        raise StartupCheckError('La API no arranca: la configuración, la base de datos o el rol de conexión no cumplen '
+                                'las condiciones de seguridad (diseño 1C, 6.7).\n  ' + '\n  '.join(problems))
     if engine.dialect.name == 'postgresql':
         log.info('Startup checks passed (revision %s, application role).', EXPECTED_ALEMBIC_REVISION)
     else:
