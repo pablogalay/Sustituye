@@ -50,16 +50,25 @@ ORIGINAL = {
     'email_logs': 'id, recipient_email, subject, {sent_at}, status, error_message',
 }
 
-BLOCKING = {
-    'Registros con fecha posterior al curso activo (> 2027-08-31)': """
+# Shared with scripts/preflight_migration.py (codes E-06, E-07, E-09 and L-03), which needs each
+# query by name; '{hallway}' is a placeholder for the table (hallway_duties before 009).
+SQL_AFTER_ACTIVE_YEAR = """
         SELECT 'absence' AS kind, id, date FROM absences WHERE date > DATE '2027-08-31'
-        UNION ALL SELECT 'hallway_post', id, date FROM {hallway} WHERE date > DATE '2027-08-31' ORDER BY 3, 2""",
-    'Profesor con más de una actividad en la misma fecha y sesión': """
+        UNION ALL SELECT 'hallway_post', id, date FROM {hallway} WHERE date > DATE '2027-08-31' ORDER BY 3, 2"""
+SQL_DOUBLE_COMMITMENT = """
         WITH live AS (SELECT substitute_teacher_id AS teacher_id, date, timeslot_id, 'absence ' || id AS what FROM absences WHERE substitute_teacher_id IS NOT NULL
                       UNION ALL SELECT teacher_id, date, timeslot_id, 'hallway_post ' || id FROM {hallway} WHERE teacher_id IS NOT NULL)
         SELECT teacher_id, date, timeslot_id, string_agg(what, ', ' ORDER BY what) AS activities FROM live
-        GROUP BY teacher_id, date, timeslot_id HAVING count(*) > 1 ORDER BY date, timeslot_id, teacher_id""",
-    'Sustitución de un profesor por sí mismo': 'SELECT id, date, timeslot_id, absent_teacher_id FROM absences WHERE substitute_teacher_id = absent_teacher_id ORDER BY id',
+        GROUP BY teacher_id, date, timeslot_id HAVING count(*) > 1 ORDER BY date, timeslot_id, teacher_id"""
+SQL_SELF_SUBSTITUTION = 'SELECT id, date, timeslot_id, absent_teacher_id FROM absences WHERE substitute_teacher_id = absent_teacher_id ORDER BY id'
+SQL_DUPLICATED_ABSENCES = """
+        SELECT absent_teacher_id, date, timeslot_id, string_agg(id::text, ', ' ORDER BY id) AS absences FROM absences
+        GROUP BY absent_teacher_id, date, timeslot_id HAVING count(*) > 1 ORDER BY date, timeslot_id"""
+
+BLOCKING = {
+    'Registros con fecha posterior al curso activo (> 2027-08-31)': SQL_AFTER_ACTIVE_YEAR,
+    'Profesor con más de una actividad en la misma fecha y sesión': SQL_DOUBLE_COMMITMENT,
+    'Sustitución de un profesor por sí mismo': SQL_SELF_SUBSTITUTION,
     'Puesto de pasillo con profesor y peso no válido (<= 0 o nulo)': 'SELECT id, date, timeslot_id, post, teacher_id, weight FROM {hallway} WHERE teacher_id IS NOT NULL AND NOT (weight > 0) ORDER BY id',
     'Histórico LEGACY de un único día (2026-08-31): no representable': """
         SELECT min(date) FROM (SELECT date FROM absences UNION ALL SELECT date FROM {hallway}) d WHERE date < DATE '2026-09-01'
@@ -76,9 +85,7 @@ WARNINGS = {
         FROM absences a JOIN (SELECT substitute_teacher_id AS teacher_id, date, timeslot_id, 'absence ' || id AS what FROM absences WHERE substitute_teacher_id IS NOT NULL
                               UNION ALL SELECT teacher_id, date, timeslot_id, 'hallway_post ' || id FROM {hallway} WHERE teacher_id IS NOT NULL) w
           ON w.teacher_id = a.absent_teacher_id AND w.date = a.date AND w.timeslot_id = a.timeslot_id ORDER BY a.date, a.timeslot_id""",
-    'Ausencias duplicadas del mismo profesor en la misma sesión': """
-        SELECT absent_teacher_id, date, timeslot_id, string_agg(id::text, ', ' ORDER BY id) AS absences FROM absences
-        GROUP BY absent_teacher_id, date, timeslot_id HAVING count(*) > 1 ORDER BY date, timeslot_id""",
+    'Ausencias duplicadas del mismo profesor en la misma sesión': SQL_DUPLICATED_ABSENCES,
     # Phase 1B.1 (extract(isodow), independent of lc_time). Kept as LEGACY history: 011
     # only rejects new or changed records, so these never block the migration.
     'Fecha en fin de semana o cuyo día de la semana no coincide con el de la sesión': f"SELECT * FROM ({_PRE['sessions']}) t ORDER BY date, kind, id",
@@ -160,17 +167,24 @@ SUMMARY = {
 }
 
 
+def refuse_target(url: str) -> str | None:
+    """Reason to refuse ``url`` as a disposable rehearsal database, or None when it is one."""
+    parsed = make_url(url)
+    name = parsed.database or ''
+    if not parsed.get_backend_name().startswith('postgresql'): return 'Only PostgreSQL databases can be rehearsed'
+    if not (name.endswith('_rehearsal') or name.endswith('_test')) or name == 'substitutions' or parsed.host == 'db':
+        return f'Refusing to touch database {name!r} on {parsed.host!r}: use a disposable copy whose name ends in "_rehearsal" or "_test"'
+    # The rehearsal database always runs on this machine (docker-compose.rehearsal.yml
+    # publishes it on 127.0.0.1 only); any other host could be a real installation.
+    if parsed.host not in ('localhost', '127.0.0.1', '::1'):
+        return f'Refusing to connect to {parsed.host!r}: the rehearsal database must be local (localhost/127.0.0.1)'
+    return None
+
+
 class Rehearsal:
     def __init__(self, url: str):
-        parsed = make_url(url)
-        name = parsed.database or ''
-        if not parsed.get_backend_name().startswith('postgresql'): raise SystemExit('Only PostgreSQL databases can be rehearsed')
-        if not (name.endswith('_rehearsal') or name.endswith('_test')) or name == 'substitutions' or parsed.host == 'db':
-            raise SystemExit(f'Refusing to touch database {name!r} on {parsed.host!r}: use a disposable copy whose name ends in "_rehearsal" or "_test"')
-        # The rehearsal database always runs on this machine (docker-compose.rehearsal.yml
-        # publishes it on 127.0.0.1 only); any other host could be a real installation.
-        if parsed.host not in ('localhost', '127.0.0.1', '::1'):
-            raise SystemExit(f'Refusing to connect to {parsed.host!r}: the rehearsal database must be local (localhost/127.0.0.1)')
+        refusal = refuse_target(url)
+        if refusal: raise SystemExit(refusal)
         self.url = url
         self.engine = create_engine(url, future=True)
         self.lines: list[str] = []

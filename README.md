@@ -420,6 +420,39 @@ arranque). Con puertos publicados, `inet_server_addr()` es la dirección del con
 `127.0.0.1`, así que la comprobación de dirección fallará. Esta vía no se ha adaptado ni
 probado.
 
+#### Preflight y diagnóstico
+
+Dos herramientas de **solo lectura** para preparar la migración del historial. Trabajan sobre
+una **copia restaurada** en esta máquina (nombre terminado en `_rehearsal` o `_test`), nunca
+sobre producción, en una transacción `REPEATABLE READ READ ONLY`. La URL va en una variable de
+entorno para que no aparezca en la lista de procesos.
+
+```bash
+cd backend
+# Indicios de datos de ejemplo (DIAGNOSE_DATABASE_URL = propietario de la copia)
+python -m scripts.diagnose_seed_traces --output-dir <carpeta>
+# Preflight (PREFLIGHT_DATABASE_URL; en POST, también PREFLIGHT_APP_DATABASE_URL)
+python -m scripts.preflight_migration --phase PRE  --output-dir <carpeta>   # copia sin migrar (007 u 008)
+python -m scripts.preflight_migration --phase POST --output-dir <carpeta>   # la misma copia, ya migrada
+python -m scripts.preflight_migration --phase HOST --output-dir <carpeta>   # secretos del entorno y sync
+```
+
+La fase `PROD` (conexiones abiertas y zona horaria) exige `--allow-production` y solo se usa en
+la ventana de despliegue autorizada. En `PRE`, las anomalías se comparan con la línea base del
+centro; `--baseline vacia` es para una base que nunca las tuvo. Cada ejecución escribe un JSON y
+un Markdown con ids internos y recuentos, sin datos personales. Un indicio no demuestra la
+procedencia de un registro.
+
+| Código de salida | Significado |
+|---|---|
+| 0 | Sin nada que señalar en esa fase |
+| 1 | Advertencias o anomalías LEGACY conocidas: desplegable con firma |
+| 2 | Bloqueantes: no desplegable |
+| 3 | Intervención manual: no desplegable hasta decidir y documentar |
+| 4 | Error de ejecución: no hay resultado válido |
+
+El diagnóstico solo usa 0, 1 (hay indicios o no se pudo evaluar alguno) y 4.
+
 ### Frontend
 
 ```bash
