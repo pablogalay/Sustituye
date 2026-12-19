@@ -337,7 +337,7 @@ AppGema/
 │   ├── educamadrid_sync/
 │   ├── config/field_mapping.example.json
 │   └── README.md
-└── docs/screenshots/          # Imágenes de este README
+└── docs/                      # restauracion.md (restaurar una copia) · screenshots/ (imágenes)
 ```
 
 ---
@@ -396,6 +396,9 @@ Con `PG_BIN_DIR` apuntando a los binarios de PostgreSQL se ejecutan también las
 en el mismo clúster, con nombre fijo: `sustituye_xfer_test` (transferencia de propiedad) y
 `sustituye_restore_test` (restauración de una copia, B-05). Si ya existen, se borran al empezar;
 no uses esos nombres para nada más.
+
+El procedimiento de restauración de un volcado, paso a paso, está en
+[`docs/restauracion.md`](docs/restauracion.md); la segunda prueba lo sigue con los roles reales.
 
 **Procedimiento validado (Fase 1C.0a).** Clúster PostgreSQL 16 portátil (binarios sin
 instalar, `initdb` propio), sin Docker:

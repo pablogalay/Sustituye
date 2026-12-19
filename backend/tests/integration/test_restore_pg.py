@@ -1,17 +1,20 @@
 """Restoring a backup (design v3.1, 8.5; test B-05; step b12), on SYNTHETIC data only.
 
-Follows the documented procedure with the real programs and roles:
+Follows the procedure of docs/restauracion.md with the real programs and roles:
 
 1. ``pg_dump -Fc`` of the populated test database as sustituye_backup;
 2. a NEW database, created by the superuser and owned by sustituye_migrator, and
    ops/roles/create_roles.sql in it (its database-level part);
 3. ``pg_restore --no-owner --no-privileges --single-transaction --exit-on-error`` as
    sustituye_migrator;
-4. ops/roles/grants_1c0.sql as sustituye_migrator;
-5. the same rows, sequences, objects and privileges; app.history_check; the real API.
+4. ``ALTER SCHEMA public OWNER TO sustituye_migrator`` and ops/roles/grants_1c0.sql, as
+   sustituye_migrator;
+5. the same rows, sequences, objects and privileges; app.history_check; the startup checks
+   and the real API; the preflight in its POST phase.
 
 The database is always dropped afterwards. The superuser only creates, prepares and drops it.
 """
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import NullPool
 
 from app.core import startup_checks
+from scripts import preflight_migration as preflight
 
 from .conftest import BACKEND_DIR, ROLES_DIR, admin_engine, reset_schema, role_url, run_alembic, run_sql_file, superuser_engine, truncate_all
 from .history_helpers import absence, assign, one, operation
@@ -33,6 +37,11 @@ from .test_ownership_transfer_pg import autocommit, url_for
 from .test_startup_checks_pg import no_secret_in, start_api
 
 RESTORE_DB = 'sustituye_restore_test'
+PROCEDURE = BACKEND_DIR.parent / 'docs' / 'restauracion.md'
+OWN_SCHEMA = 'ALTER SCHEMA public OWNER TO sustituye_migrator'
+# The command of step 6c of the procedure, word for word.
+STARTUP_COMMAND = ("from app.database import engine; from app.core.startup_checks import collect_problems; problems = collect_problems(engine); "
+                   "print(*problems, sep='\\n'); raise SystemExit(bool(problems))")
 PROGRAMS = {name: Path(os.getenv('PG_BIN_DIR') or '.') / (f'{name}.exe' if os.name == 'nt' else name) for name in ('pg_dump', 'pg_restore')}
 
 pytestmark = pytest.mark.skipif(not os.getenv('PG_BIN_DIR') or not all(p.is_file() for p in PROGRAMS.values()),
@@ -147,6 +156,27 @@ def application_problems() -> list[str]:
     finally: engine.dispose()
 
 
+def restore(dump: Path):
+    """Step 3 of the procedure. Returns an engine of the migrations role on the new database."""
+    done = program('pg_restore', url_for(RESTORE_DB, 'sustituye_migrator'), '--no-owner', '--no-privileges', '--single-transaction', '--exit-on-error', str(dump))
+    assert done.returncode == 0, done.stderr
+    return create_engine(url_for(RESTORE_DB, 'sustituye_migrator'), poolclass=NullPool, hide_parameters=True)
+
+
+def own_schema(migrator) -> None:
+    """Step 4, with the role the procedure names: the superuser is not needed."""
+    with migrator.begin() as conn: conn.execute(text(OWN_SCHEMA))
+
+
+def run_post_preflight(monkeypatch, folder: Path) -> dict:
+    monkeypatch.setenv(preflight.URL_VARIABLE, url_for(RESTORE_DB, 'sustituye_migrator'))
+    monkeypatch.setenv(preflight.APP_URL_VARIABLE, url_for(RESTORE_DB, 'sustituye_app'))
+    code = preflight.main(['--phase', 'POST', '--output-dir', str(folder)])
+    report = json.loads(next(folder.glob('*.json')).read_text(encoding='utf-8'))
+    assert report['exit_code'] == code
+    return {'code': code, 'checks': {c['code']: c for c in report['checks'] if c['status'] != 'NO_EVALUADO'}}
+
+
 # ------------------------------------------------------------------ B-05
 def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_database, tmp_path):
     original = examine(admin_engine())
@@ -155,13 +185,12 @@ def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_dat
     dump = tmp_path / 'backup.dump'
     done = program('pg_dump', role_url('sustituye_backup'), '-Fc', '-f', str(dump))
     assert done.returncode == 0, done.stderr
-    done = program('pg_restore', url_for(RESTORE_DB, 'sustituye_migrator'), '--no-owner', '--no-privileges', '--single-transaction', '--exit-on-error', str(dump))
-    assert done.returncode == 0, done.stderr
+    migrator = restore(dump)
+    own_schema(migrator)
 
-    # Without the grants the application cannot even read the revision: step 3 of 8.5 is needed.
+    # Without the grants the application cannot even read the revision: step 5 of the procedure is needed.
     before_grants = application_problems()
     assert any(problem.startswith('[1]') and '42501' in problem for problem in before_grants), before_grants
-    migrator = create_engine(url_for(RESTORE_DB, 'sustituye_migrator'), poolclass=NullPool, hide_parameters=True)
     run_sql_file(migrator, ROLES_DIR / 'grants_1c0.sql')
 
     restored = examine(new_database)
@@ -175,6 +204,7 @@ def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_dat
         assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == startup_checks.EXPECTED_ALEMBIC_REVISION == '013_guard_hardening'
         owners = conn.execute(text("""SELECT DISTINCT pg_get_userbyid(c.relowner) FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'S')""")).scalars().all()
         assert owners == ['sustituye_migrator']
+        assert conn.execute(text("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'")).scalar() == 'sustituye_migrator'
 
     history = subprocess.run([sys.executable, '-m', 'app.history_check'], cwd=BACKEND_DIR, capture_output=True, text=True, encoding='utf-8', timeout=120,
                              env={**os.environ, 'DATABASE_URL': url_for(RESTORE_DB, 'sustituye_diag'), 'PYTHONIOENCODING': 'utf-8'})
@@ -183,6 +213,12 @@ def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_dat
 
     problems = application_problems()
     assert problems == []
+    # The documented command, with the password outside the URL as the procedure asks.
+    assert STARTUP_COMMAND in PROCEDURE.read_text(encoding='utf-8')
+    app_url = make_url(url_for(RESTORE_DB, 'sustituye_app'))
+    checked = subprocess.run([sys.executable, '-c', STARTUP_COMMAND], cwd=BACKEND_DIR, capture_output=True, text=True, encoding='utf-8', timeout=120,
+                             env={**os.environ, 'DATABASE_URL': app_url.set(password=None).render_as_string(hide_password=False), 'PGPASSWORD': app_url.password, 'PYTHONIOENCODING': 'utf-8'})
+    assert (checked.returncode, checked.stdout.strip()) == (0, ''), checked.stdout + checked.stderr
     started, _, output = start_api(url_for(RESTORE_DB, 'sustituye_app'))
     assert started, output
     no_secret_in(output)
@@ -192,9 +228,8 @@ def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_dat
 def test_b05_the_restored_database_accepts_new_records_and_still_protects_the_history(populated, new_database, tmp_path):
     dump = tmp_path / 'backup.dump'
     assert program('pg_dump', role_url('sustituye_backup'), '-Fc', '-f', str(dump)).returncode == 0
-    done = program('pg_restore', url_for(RESTORE_DB, 'sustituye_migrator'), '--no-owner', '--no-privileges', '--single-transaction', '--exit-on-error', str(dump))
-    assert done.returncode == 0, done.stderr
-    migrator = create_engine(url_for(RESTORE_DB, 'sustituye_migrator'), poolclass=NullPool, hide_parameters=True)
+    migrator = restore(dump)
+    own_schema(migrator)
     run_sql_file(migrator, ROLES_DIR / 'grants_1c0.sql')
 
     app = create_engine(url_for(RESTORE_DB, 'sustituye_app'), poolclass=NullPool, hide_parameters=True)
@@ -206,3 +241,31 @@ def test_b05_the_restored_database_accepts_new_records_and_still_protects_the_hi
         conn.execute(text("UPDATE timeslots SET end_time = end_time + interval '1 minute' WHERE id = (SELECT min(timeslot_id) FROM absences)"))
     with migrator.connect() as conn, pytest.raises(IntegrityError):
         conn.execute(text('INSERT INTO hallway_posts (date, timeslot_id, post) SELECT :d, min(id), :p FROM timeslots'), {'d': date(2026, 10, 6), 'p': 'GROUND'})
+
+
+def test_b05_the_preflight_passes_on_the_restored_database_only_once_the_schema_has_its_owner(populated, new_database, tmp_path, monkeypatch):
+    """Why step 4 of the procedure exists. --no-owner leaves the schema to pg_database_owner:
+    E-03, and nothing else, blocks. With step 4 the result is 0, not 1: POST has no warnings nor
+    known LEGACY codes (they belong to PRE), the LEGACY anomaly of these data blocks nothing
+    (E-12 looks only at other records), and every record has its source (E-16)."""
+    dump = tmp_path / 'backup.dump'
+    assert program('pg_dump', role_url('sustituye_backup'), '-Fc', '-f', str(dump)).returncode == 0
+    migrator = restore(dump)
+    run_sql_file(migrator, ROLES_DIR / 'grants_1c0.sql')
+
+    without = run_post_preflight(monkeypatch, tmp_path / 'without')
+    assert without['code'] == 2 and {code for code, check in without['checks'].items() if check['status'] != 'CORRECTO'} == {'E-03'}
+    assert without['checks']['E-03']['ids'] == ['schema public']
+    # The query the procedure gives for a database where the preflight cannot run, word for word.
+    procedure = PROCEDURE.read_text(encoding='utf-8')
+    owners_query = text(procedure.split('```sql\n')[1].split('```')[0])
+    with new_database.connect() as conn:
+        assert conn.execute(text("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'")).scalar() == 'pg_database_owner'
+        assert conn.execute(owners_query).scalars().all() == ['schema public']
+
+    assert OWN_SCHEMA in procedure
+    own_schema(migrator)
+    with new_database.connect() as conn: assert conn.execute(owners_query).all() == []
+    complete = run_post_preflight(monkeypatch, tmp_path / 'complete')
+    assert complete['code'] == 0, complete['checks']
+    assert {code: check['status'] for code, check in complete['checks'].items()} == dict.fromkeys(('E-01', 'E-02', 'E-03', 'E-12', 'E-14', 'E-16'), 'CORRECTO')
