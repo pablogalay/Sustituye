@@ -5,6 +5,7 @@ import json
 import os
 from datetime import date, timedelta
 
+import pyrage
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -48,8 +49,10 @@ def history_state(engine):
         return snapshot(conn), counts, conn.execute(text('SELECT * FROM duty_assignments ORDER BY id')).all()
 
 
-def test_get_endpoints_keep_their_contract_and_write_nothing(migrated):
+def test_get_endpoints_keep_their_contract_and_write_nothing(migrated, monkeypatch):
     client, headers, ids, engine = migrated
+    key = pyrage.x25519.Identity.generate()
+    monkeypatch.setenv('BACKUP_RECIPIENT', str(key.to_public()))
     before = history_state(engine)
     absences = client.get('/absences', headers=headers)
     assert absences.status_code == 200 and len(absences.json()) == len(ids['abs'])
@@ -62,8 +65,14 @@ def test_get_endpoints_keep_their_contract_and_write_nothing(migrated):
     assert stats[ids['t'][1]]['total'] == 5.5 and stats[ids['t'][5]]['hallway_total'] == 1.5 and stats[ids['t'][4]]['hallway_total'] == 2.0
     roster = client.get('/hallway-duties', headers=headers, params={'day': str(FUTURE)}).json()
     assert {d['post']: d['teacher_id'] for d in roster['duties'] if d['timeslot_id'] == ids['slots'][0] and d['generated']} == {'GROUND': ids['t'][4], 'FIRST': None}
-    for path in ('/availability', '/teachers', '/timeslots', '/admin/email-logs', '/backup/export'):
+    for path in ('/availability', '/teachers', '/timeslots', '/admin/email-logs'):
         assert client.get(path, headers=headers).status_code == 200, path
+    # Step b10: format 1 is retired (410); the encrypted format 2 export is the GET that must
+    # still answer and write nothing, on the migrated database with history (as sustituye_app).
+    assert client.get('/backup/export', headers=headers).status_code == 410
+    export = client.get('/backup/export/v2', headers=headers)
+    assert export.status_code == 200, export.text
+    assert json.loads(pyrage.decrypt(export.content, [key]))['manifest']['tables']['absences']['row_count'] == len(ids['abs'])
     assert history_state(engine) == before
 
 
@@ -165,9 +174,12 @@ def test_reset_year_and_backup_restore_are_refused(migrated):
     before = history_state(engine)
     response = client.post('/admin/reset-year', headers=headers)
     assert response.status_code == 409 and 'deshabilitado' in response.json()['detail']
+    # Step b10: format 1 can no longer be exported (410), so the restore is attempted with a
+    # well-formed format 1 file built here; with the history present it must still be refused.
     export = client.get('/backup/export', headers=headers)
-    assert export.status_code == 200 and 'hallway_duties' in export.json()['tables']
-    restore = client.post('/backup/import', headers=headers, files={'file': ('b.json', io.BytesIO(json.dumps(export.json()).encode()), 'application/json')})
+    assert export.status_code == 410 and export.json()['code'] == 'BACKUP_FORMAT_V1_RETIRED'
+    file_v1 = {'version': 1, 'tables': {'teachers': [], 'hallway_duties': []}}
+    restore = client.post('/backup/import', headers=headers, files={'file': ('b.json', io.BytesIO(json.dumps(file_v1).encode()), 'application/json')})
     assert restore.status_code == 409
     assert history_state(engine) == before
 

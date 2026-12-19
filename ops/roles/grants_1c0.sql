@@ -107,6 +107,22 @@ BEGIN
     END LOOP;
 END $$;
 
+-- Sequences of the tables it does NOT insert into: solo lectura de last_value para la
+-- exportación v2 (T9); sin USAGE ni UPDATE: no puede nextval ni setval.
+-- (timeslots_id_seq, academic_years_id_seq, operations_id_seq, record_changes_id_seq,
+-- duty_assignments_id_seq, load_adjustments_id_seq; read through the pg_sequences view.)
+DO $$
+DECLARE t text; s text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['timeslots', 'academic_years', 'operations', 'record_changes',
+                             'duty_assignments', 'load_adjustments']
+    LOOP
+        s := pg_get_serial_sequence(format('public.%I', t), 'id');
+        IF s IS NULL THEN RAISE EXCEPTION 'grants_1c0: table % has no serial id sequence', t; END IF;
+        EXECUTE format('GRANT SELECT ON SEQUENCE %s TO sustituye_app', s);
+    END LOOP;
+END $$;
+
 -- 2. Diagnostics role: read everything except personal data -------------------------------
 DO $$
 DECLARE r record; hidden text[];

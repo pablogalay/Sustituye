@@ -1,7 +1,7 @@
 import React,{useState} from 'react';
 import {DownloadRounded,StorageRounded,UploadRounded} from '@mui/icons-material';
 import {Alert,Avatar,Box,Button,CircularProgress,Dialog,DialogActions,DialogContent,DialogContentText,DialogTitle,Paper,Stack,Typography} from '@mui/material';
-import {apiDownload,apiUpload} from '../services/api';
+import {ApiError,apiDownload,apiUpload} from '../services/api';
 import {todayIso} from '../utils/dates';
 
 export function DatabaseBackup(){
@@ -16,9 +16,14 @@ export function DatabaseBackup(){
   const download=async()=>{
     try{
       setError('');setNotice('');setDownloading(true);
-      await apiDownload('/backup/export',`backup-${todayIso()}.json`);
-      setNotice('Copia de seguridad descargada correctamente.');
-    }catch(e:any){setError(e.message)}finally{setDownloading(false)}
+      // Format 2, encrypted with the server's public key (BACKUP_RECIPIENT); format 1 is retired.
+      await apiDownload('/backup/export/v2',`sustituye-backup-v2-${todayIso()}.json.age`);
+      setNotice('Copia de seguridad cifrada descargada correctamente. Solo se puede abrir con la clave privada que guarda el custodio de las copias.');
+    }catch(e:any){
+      setError(e instanceof ApiError&&e.status===503
+        ?'No se puede descargar la copia: falta configurar en el servidor la clave pública de las copias (BACKUP_RECIPIENT). La copia nunca se entrega sin cifrar; avisa a quien administra el servidor.'
+        :e.message)
+    }finally{setDownloading(false)}
   };
 
   const pickFile=()=>fileInputRef.current?.click();
@@ -43,12 +48,12 @@ export function DatabaseBackup(){
   return <Paper sx={{p:{xs:2,sm:3},borderRadius:3,maxWidth:900}}>
     <Stack direction="row" spacing={1.5} alignItems="center">
       <Avatar variant="rounded" sx={{bgcolor:'#eef2ff',color:'primary.main'}}><StorageRounded/></Avatar>
-      <Box><Typography variant="h6">Gestión de base de datos</Typography><Typography variant="body2" color="text.secondary">Descarga una copia de seguridad completa o restaura los datos desde un archivo JSON.</Typography></Box>
+      <Box><Typography variant="h6">Gestión de base de datos</Typography><Typography variant="body2" color="text.secondary">Descarga una copia de seguridad completa y cifrada (formato 2, archivo .json.age) o restaura los datos desde un archivo JSON.</Typography></Box>
     </Stack>
     {(notice||error)&&<Alert severity={error?'error':'success'} sx={{mt:2}} onClose={()=>{setError('');setNotice('')}}>{error||notice}</Alert>}
     <Stack direction={{xs:'column',sm:'row'}} spacing={1.5} sx={{mt:2.5}}>
       <Button variant="contained" onClick={download} disabled={downloading} startIcon={downloading?<CircularProgress size={16} color="inherit"/>:<DownloadRounded/>}>
-        {downloading?'Descargando…':'Descargar copia de seguridad'}
+        {downloading?'Descargando…':'Descargar copia cifrada'}
       </Button>
       <Button variant="outlined" color="error" onClick={pickFile} disabled={restoring} startIcon={<UploadRounded/>}>
         Restaurar base de datos

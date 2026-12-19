@@ -1,12 +1,13 @@
-import io, json, logging
+import json, logging
 from datetime import date, datetime, time
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select, text
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
-from .core.clock import ensure_utc, now_utc
-from .core.deps import require_admin
+from . import backup_v2
+from .core.clock import ensure_utc
+from .core.deps import current_user, require_admin
 from .database import get_db
 from .models import Absence, AcademicYear, AssignmentStatistic, Availability, ClassGroup, Classroom, HallwayDuty, Teacher, TimeSlot
 
@@ -34,7 +35,7 @@ TABLES = [
 # tables are not in the file, are append-only, and point at the very absences, posts,
 # teachers and sessions it would delete. So a restore is refused as soon as the history
 # has been initialised; a versioned export and a restore onto an empty database arrive
-# in Phase 1E. Exporting keeps working (it only reads).
+# in Phase 1E. Exporting is format 2 (GET /backup/export/v2, encrypted; app/backup_v2.py).
 HISTORY_RESTORE_BLOCKED = ('La restauración de copias está deshabilitada desde que existe el historial permanente '
                            '(cursos, operaciones y asignaciones): borraría o desincronizaría datos históricos. '
                            'La nueva restauración sobre una base de datos vacía llegará en la Fase 1E.')
@@ -44,20 +45,12 @@ def history_initialised(db: Session) -> bool:
     return db.scalar(select(AcademicYear.id).limit(1)) is not None
 
 
-def _serialize_value(value):
-    return value.isoformat() if isinstance(value, (date, datetime, time)) else value
-
-
 def _columns(model):
-    """Columns of the version-1 backup format. The history columns added by migration 009
-    (deferred on the models) are left out: the format stays exactly as before, and history
-    is not restorable from it anyway (Phase 1E brings a versioned export)."""
+    """Columns of the version-1 backup format (still read by the import below). The history
+    columns added by migration 009 (deferred on the models) are left out: the format stays
+    exactly as before, and history is not restorable from it anyway."""
     deferred = {prop.columns[0].name for prop in model.__mapper__.column_attrs if prop.deferred}
     return [column for column in model.__table__.columns if column.name not in deferred]
-
-
-def _serialize_row(model, row):
-    return {column.name: _serialize_value(getattr(row, column.name)) for column in _columns(model)}
 
 
 def _deserialize_value(column, value):
@@ -71,17 +64,32 @@ def _deserialize_value(column, value):
     return value
 
 
+V1_RETIRED = ('La exportación en formato 1 se ha retirado: era parcial y entregaba en claro los datos personales y los hashes '
+              'de las contraseñas. Use la exportación cifrada (formato 2).')
+
+
 @router.get('/export')
-def export_database(request: Request, db: Session = Depends(get_db)):
+def export_database(request: Request):
+    """Format 1 is retired (Q10; Q1: every backup is encrypted). 410 with a stable code."""
     require_admin(request)
-    payload = {
-        'version': 1,
-        'exported_at': now_utc().isoformat(),
-        'tables': {name: [_serialize_row(model, row) for row in db.query(model).all()] for name, model in TABLES},
-    }
-    body = json.dumps(payload, indent=2, ensure_ascii=False).encode('utf-8')
-    filename = f"backup-{now_utc().strftime('%Y%m%d-%H%M%S')}.json"
-    return StreamingResponse(io.BytesIO(body), media_type='application/json', headers={'Content-Disposition': f'attachment; filename="{filename}"'})
+    return JSONResponse(status_code=410, content={'detail': V1_RETIRED, 'code': 'BACKUP_FORMAT_V1_RETIRED'})
+
+
+@router.get('/export/v2')
+def export_database_v2(request: Request, db: Session = Depends(get_db)):
+    """Encrypted backup, format 2 (design 8.3, D-22 a). Lives next to the retired /export in
+    this router (prefix /backup, admin only) so the two formats share one place and the
+    frontend only changes the path."""
+    require_admin(request)
+    try:
+        recipient = backup_v2.backup_recipient()  # before reading anything: never served in clear
+        export = backup_v2.build_export(db)
+        body = backup_v2.encrypt(export.plaintext, recipient)
+    except backup_v2.BackupExportError as error:
+        return JSONResponse(status_code=error.status, content={'detail': error.detail, 'code': error.code})
+    backup_v2.log_export(current_user(request), export.manifest, len(body))
+    filename = backup_v2.filename(export.manifest)
+    return Response(content=body, media_type=backup_v2.MEDIA_TYPE, headers={'Content-Disposition': f'attachment; filename="{filename}"'})
 
 
 @router.post('/import')

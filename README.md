@@ -69,7 +69,7 @@ PDF de guardias y apoyos.
 | **Portal del profesorado** | Cada docente entra con su email y contraseña y solo puede **comunicar su propia ausencia** y ver sus coberturas. |
 | **Dashboard del día** | Ausencias de hoy, cuántas están cubiertas y cuántas quedan pendientes de revisión. |
 | **Historial y estadísticas** | Filtro por fechas, docente y grupo; barras de carga acumulada por profesor/a; informe **PDF** de guardias/apoyos por sesión. |
-| **Copia de seguridad** | Exportación e importación completa de la base de datos en un archivo JSON desde la propia interfaz. |
+| **Copia de seguridad** | Exportación completa y **cifrada** (formato 2, archivo `.json.age`) desde la propia interfaz; solo la abre quien custodia la clave privada. |
 | **Inicio de nuevo curso** | Borra sustituciones y estadísticas conservando profesorado, disponibilidad, grupos y aulas. |
 | **Sincronización EducaMadrid** | Servicio opcional que inicia sesión en EducaMadrid, descarga las respuestas nuevas del formulario de sustituciones (LimeSurvey) y las importa por la API. |
 | **Aviso por email** | Notificación SMTP a la persona sustituta con todos los datos de la cobertura (opcional). |
@@ -130,6 +130,7 @@ cp .env.example .env
 #    (con el valor de ejemplo la API no arranca). Para generarlo:
 #      python -c "import secrets; print(secrets.token_urlsafe(48))"
 #    (y ADMIN_EMAIL / ADMIN_PASSWORD si no quieres los valores por defecto)
+#    y BACKUP_RECIPIENT: la clave PÚBLICA age de las copias (ver «Copias de seguridad cifradas»)
 
 #    y APP_DATABASE_URL con la contraseña de sustituye_app (paso 4)
 #    crea .env.migrator a partir de .env.migrator.example (fuera del control de versiones)
@@ -491,6 +492,22 @@ pytest sync/tests          # cubre mapping.py y state_store.py sin red ni creden
   cambiarlo se cierran todas las sesiones abiertas.
 - Cambia también `ADMIN_PASSWORD` y `SYNC_TRIGGER_TOKEN` por valores largos y aleatorios
   antes de cualquier despliegue real.
+- **Copias de seguridad cifradas** (`BACKUP_RECIPIENT`). La exportación (formato 2) incluye
+  todos los datos, también los hashes de las contraseñas, y la API **siempre** la cifra con
+  [age](https://age-encryption.org) para una clave pública. Sin `BACKUP_RECIPIENT` válido la
+  descarga responde 503 y nunca se entrega en claro. Para crear el par de claves, en el equipo
+  del custodio de las copias (no en el servidor):
+
+  ```bash
+  age-keygen -o sustituye-copias.key   # clave PRIVADA: la guarda el custodio, fuera del servidor
+  age-keygen -y sustituye-copias.key   # muestra la clave PÚBLICA (age1...): esa va en BACKUP_RECIPIENT
+  ```
+
+  La clave privada **no va nunca al servidor** ni al repositorio: la custodia una persona
+  distinta del administrador (Q2) y es la única forma de abrir las copias
+  (`age -d -i sustituye-copias.key copia.json.age > copia.json`). Para comprobar una copia sin
+  base de datos: `python -m scripts.verify_backup copia.json.age --identity sustituye-copias.key`
+  (desde `backend/`). La exportación en formato 1 (JSON en claro) está retirada (410).
 - Las contraseñas del profesorado se almacenan con **PBKDF2-SHA256** (310 000 iteraciones);
   los tokens JWT caducan a las 12 horas.
 - Confirma que el uso de automatización del servicio `sync` cumple los términos de uso de

@@ -17,6 +17,23 @@ from .routers import absences, admin, auth, catalog, hallway, reports, statistic
 log=logging.getLogger('sustituye.api')
 
 
+def configure_logging() -> None:
+    """The application loggers ('sustituye.*') write at INFO to their own handler, so lines
+    such as BACKUP_EXPORT (Q4) reach uvicorn's output: by default only WARNING and above
+    would. propagate=False keeps them from being written twice if the root logger has a
+    handler too. Idempotent: the handler is added only if the logger has none."""
+    logger=logging.getLogger('sustituye')
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        handler=logging.StreamHandler()
+        handler.setFormatter(logging.Formatter('%(levelname)s:     %(name)s: %(message)s'))
+        logger.addHandler(handler)
+    logger.propagate=False
+
+
+configure_logging()
+
+
 @asynccontextmanager
 async def lifespan(_app:FastAPI):
     # Phase 1C.0a: starting the API never migrates nor seeds. It only checks that the

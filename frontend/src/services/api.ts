@@ -3,9 +3,12 @@
 export const errorDetail=async(r:Response):Promise<string|undefined>=>{try{const body=await r.json();if(typeof body.detail==='string')return body.detail;if(Array.isArray(body.detail))return body.detail.map((x:any)=>x.msg).filter(Boolean).join('. ')||undefined}catch{}return undefined};
 export const api=async(path:string,opts:RequestInit={})=>{const r=await fetch('/api'+path,{headers:{'Content-Type':'application/json',...(localStorage.token?{Authorization:`Bearer ${localStorage.token}`}:{ }),...opts.headers},...opts});if(!r.ok){throw new Error(await errorDetail(r)||`No se ha podido completar la acción (HTTP ${r.status})`)}return r.status===204?null:r.json()};
 export const authHeaders=():Record<string,string>=>(localStorage.token?{Authorization:`Bearer ${localStorage.token}`}:{});
+// Error of a failed request that keeps its HTTP status, so a caller can react to a specific
+// answer (e.g. 503 from the encrypted backup export when the server has no public key).
+export class ApiError extends Error{constructor(message:string,public status:number){super(message);this.name='ApiError'}}
 export const apiDownload=async(path:string,fallbackName:string)=>{
   const r=await fetch('/api'+path,{headers:authHeaders()});
-  if(!r.ok){throw new Error(await errorDetail(r)||`No se ha podido completar la acción (HTTP ${r.status})`)}
+  if(!r.ok){throw new ApiError(await errorDetail(r)||`No se ha podido completar la acción (HTTP ${r.status})`,r.status)}
   const disposition=r.headers.get('content-disposition');
   const match=disposition&&/filename="?([^"]+)"?/.exec(disposition);
   const filename=match?match[1]:fallbackName;

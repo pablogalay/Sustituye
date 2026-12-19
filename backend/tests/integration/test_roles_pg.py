@@ -254,6 +254,40 @@ def test_application_role_has_exactly_the_transitional_privileges(clean_db, app_
         assert conn.execute(text("SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = current_user")).scalar() == 0
 
 
+# --- T9 (step 025): read-only access to the sequences of the tables the API does not insert
+# into, so the v2 export can read last_value through pg_sequences. SELECT only: no nextval
+# (USAGE) and no setval (UPDATE). The 8 sequences with USAGE keep exactly what they had.
+READ_ONLY_SEQUENCE_TABLES = ('timeslots', 'academic_years', 'operations', 'record_changes', 'duty_assignments', 'load_adjustments')
+NEXTVAL_SEQUENCE_TABLES = ('teachers', 'class_groups', 'classrooms', 'availability', 'absences', 'hallway_posts', 'email_logs', 'idempotency_keys')
+
+
+def _sequence_privileges(conn, table):
+    sequence = conn.execute(text("SELECT pg_get_serial_sequence(:t, 'id')"), {'t': f'public.{table}'}).scalar()
+    assert sequence, table
+    return sequence, {p: conn.execute(text('SELECT has_sequence_privilege(:s, :p)'), {'s': sequence, 'p': p}).scalar()
+                      for p in ('SELECT', 'USAGE', 'UPDATE')}
+
+
+def test_application_role_reads_but_cannot_use_the_history_sequences(clean_db, app_engine):
+    with app_engine.connect() as conn:
+        for table in READ_ONLY_SEQUENCE_TABLES:
+            sequence, held = _sequence_privileges(conn, table)
+            assert held == {'SELECT': True, 'USAGE': False, 'UPDATE': False}, sequence
+        for table in NEXTVAL_SEQUENCE_TABLES:
+            sequence, held = _sequence_privileges(conn, table)
+            assert held == {'SELECT': False, 'USAGE': True, 'UPDATE': False}, sequence
+        # pg_sequences shows last_value only with USAGE or SELECT: now every sequence is visible
+        # (NULL here only means "never called": clean_db restarted them all).
+        names = {r[0] for r in conn.execute(text("SELECT sequencename FROM pg_sequences WHERE schemaname = 'public'"))}
+        assert len(names) == len(READ_ONLY_SEQUENCE_TABLES) + len(NEXTVAL_SEQUENCE_TABLES)
+
+
+@pytest.mark.parametrize('call', ["SELECT nextval(pg_get_serial_sequence('public.operations', 'id'))",
+                                  "SELECT setval(pg_get_serial_sequence('public.operations', 'id'), 1000)"])
+def test_application_role_cannot_nextval_nor_setval_a_history_sequence(clean_db, app_engine, call):
+    denied(app_engine, call)
+
+
 def test_application_role_owns_nothing(clean_db, app_engine):
     with app_engine.connect() as conn:
         owned = conn.execute(text(

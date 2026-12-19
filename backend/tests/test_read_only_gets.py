@@ -9,6 +9,7 @@ os.environ.setdefault('JWT_SECRET', 'test-secret')
 
 from datetime import date, time, timedelta
 
+import pyrage
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
@@ -79,7 +80,7 @@ def _headers(role):
 def _get_paths():
     today = today_local()
     paths = ['/auth/me', '/teachers', '/timeslots', '/groups', '/classrooms', '/availability', '/absences', '/statistics', '/dashboard',
-             '/admin/email-logs', '/reports/guard-duty.pdf', '/backup/export', '/hallway-duties',
+             '/admin/email-logs', '/reports/guard-duty.pdf', '/backup/export', '/backup/export/v2', '/hallway-duties',
              f'/sessions/{PAST_MONDAY}/{MONDAY_SLOT}/teachers-status']
     for day in (PAST_MONDAY, today, today + timedelta(days=1), FUTURE_MONDAY, SATURDAY):
         paths.append(f'/hallway-duties?day={day}')
@@ -94,13 +95,19 @@ def test_every_get_route_of_the_app_is_covered():
     assert declared <= normalised, declared - normalised
 
 
+# Format 1 export is retired (step b10): 410 for an administrator. Format 2 is a real export
+# here (a recipient key is configured), so it is checked as a read like every other GET.
+EXPECTED_STATUS = {'/backup/export': (410, 403)}
+
+
 @pytest.mark.parametrize('role', ['admin', 'teacher'])
-def test_get_endpoints_never_modify_the_database(role):
+def test_get_endpoints_never_modify_the_database(role, monkeypatch):
+    monkeypatch.setenv('BACKUP_RECIPIENT', str(pyrage.x25519.Identity.generate().to_public()))
     headers = _headers(role)
     before = _snapshot()
     for path in _get_paths():
         response = client.get(path, headers=headers)
-        assert response.status_code in (200, 403), (path, response.status_code, response.text)
+        assert response.status_code in EXPECTED_STATUS.get(path, (200, 403)), (path, response.status_code, response.text)
         assert _snapshot() == before, f'GET {path} modified the database'
 
 

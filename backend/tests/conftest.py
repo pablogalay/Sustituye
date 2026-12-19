@@ -11,6 +11,7 @@ Nothing from app is imported here, so the order in which the app modules are fir
 imported (and what they read from the environment) stays with the test modules.
 """
 import atexit
+import logging
 import os
 import shutil
 import sys
@@ -18,6 +19,17 @@ import tempfile
 from pathlib import Path
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _capture_application_logs(caplog):
+    """app.main.configure_logging() gives the 'sustituye' logger its own handler with
+    propagate=False (step b10), so its records no longer reach the root logger, where caplog
+    listens. The caplog handler is hung on 'sustituye' as well for the duration of each test."""
+    logger = logging.getLogger('sustituye')
+    logger.addHandler(caplog.handler)
+    yield
+    logger.removeHandler(caplog.handler)
 
 _TMP_DIR = tempfile.mkdtemp(prefix='sustituye-tests-')
 _DB_PATH = Path(_TMP_DIR, 'tests.db')
