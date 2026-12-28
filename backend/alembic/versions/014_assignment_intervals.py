@@ -14,6 +14,12 @@ previous text, taken from the files of those migrations (never retyped), and the
    The timeslot of a referenced row cannot change (AUD-01, 013), so the copy stays true.
 3. D-14 (013): the closing rule reads the assignment's own session_end instead of looking
    the session up in timeslots, as 013 announced.
+4. ex_duty_assignments_real_time (design 1.5, 3.1 "new against new"): no teacher holds two
+   occupying (ASSIGNED/COMPLETED) assignments whose real intervals overlap,
+   tsrange(session_date + session_start, session_date + session_end, '[)'), so consecutive
+   sessions do not collide. LEGACY rows are left out of it on purpose: the double activities
+   kept as history overlap, and ADD CONSTRAINT validates the existing rows. Deferred to the
+   COMMIT, like ex_duty_assignments_teacher_session (009), which stays unchanged.
 
 Pending trigger events: the backfill UPDATE queues the deferred re-checks of
 ex_duty_assignments_teacher_session, and PostgreSQL refuses ALTER TABLE on a table with
@@ -126,6 +132,14 @@ SET CONSTRAINTS ex_duty_assignments_teacher_session DEFERRED;
 ALTER TABLE duty_assignments ALTER COLUMN session_start SET NOT NULL, ALTER COLUMN session_end SET NOT NULL;
 """
 
+REAL_TIME_SQL = r"""
+ALTER TABLE duty_assignments ADD CONSTRAINT ex_duty_assignments_real_time EXCLUDE USING gist
+    (teacher_id WITH =, tsrange(session_date + session_start, session_date + session_end, '[)') WITH &&)
+    WHERE (status IN ('ASSIGNED','COMPLETED') AND mode <> 'LEGACY') DEFERRABLE INITIALLY DEFERRED;
+"""
+
+DROP_REAL_TIME_SQL = 'ALTER TABLE duty_assignments DROP CONSTRAINT ex_duty_assignments_real_time;'
+
 DROP_SESSION_TIMES_SQL = r"""
 DROP TRIGGER trg_duty_assignments_session_times ON duty_assignments;
 DROP FUNCTION public.duty_assignment_session_times();
@@ -141,10 +155,12 @@ def upgrade():
     op.execute(GUARD_014)
     op.execute(f'ALTER FUNCTION public.history_guard_assignment() {PIN}')  # CREATE OR REPLACE drops the setting
     op.execute(FILL_SQL)
+    op.execute(REAL_TIME_SQL)
 
 
 def downgrade():
     if op.get_bind().dialect.name != 'postgresql': return
+    op.execute(DROP_REAL_TIME_SQL)
     op.execute(GUARD_013)
     op.execute(f'ALTER FUNCTION public.history_guard_assignment() {PIN}')
     op.execute(DROP_SESSION_TIMES_SQL)

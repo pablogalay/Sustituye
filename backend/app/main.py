@@ -67,17 +67,25 @@ TEMPORAL_GUARDS = {
     'ck_session_weekday': (422, 'La fecha no corresponde al día de la semana de la sesión, o es fin de semana. '
                                 'No se ha guardado ningún cambio.'),
 }
+# Migration 014 / D-06: the exclusion constraints of duty_assignments detect the same conflict
+# as ex_teacher_real_time (whichever fires first at COMMIT), so they answer with its code.
+GUARD_CODES = {
+    'ex_duty_assignments_real_time': 'ex_teacher_real_time',
+    'ex_duty_assignments_teacher_session': 'ex_teacher_real_time',
+}
 
 
 @app.exception_handler(IntegrityError)
 async def temporal_guard_violation(request:Request, error:IntegrityError):
     diag = getattr(getattr(error, 'orig', None), 'diag', None)
-    guard = TEMPORAL_GUARDS.get(getattr(diag, 'constraint_name', None))
+    constraint = getattr(diag, 'constraint_name', None)
+    code = GUARD_CODES.get(constraint, constraint)
+    guard = TEMPORAL_GUARDS.get(code)
     if guard is None: raise error  # any other constraint keeps its previous behaviour (500)
     status, message = guard
-    log.warning('%s %s refused by %s: %s', request.method, request.url.path, diag.constraint_name,
+    log.warning('%s %s refused by %s: %s', request.method, request.url.path, constraint,
                 getattr(diag, 'message_primary', None))
-    return JSONResponse(status_code=status, content={'detail': message, 'code': diag.constraint_name})
+    return JSONResponse(status_code=status, content={'detail': message, 'code': code})
 
 
 @app.exception_handler(IdempotencyError)

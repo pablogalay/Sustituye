@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
-from .history_helpers import absence, assign, one, operation, seed_people, year
+from .history_helpers import absence, assign, close, one, operation, seed_people, year
 
 MONDAY = date(2099, 9, 7)
 RESTRICT = '23001'  # restrict_violation, raised by the duty_assignments guard
@@ -149,3 +149,99 @@ def test_no_role_gains_a_write_privilege_and_the_readers_see_the_new_columns(cle
             "SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace "
             "AND p.proname IN ('duty_assignment_session_times') AND p.prosecdef"))]
     assert functions == []  # no SECURITY DEFINER function arrives with 1C.1
+
+
+# ------------------------------------------------------------------ Q-06: ex_duty_assignments_real_time
+
+REAL_TIME = 'ex_duty_assignments_real_time'
+SAME_SESSION = 'ex_duty_assignments_teacher_session'
+EXCLUSION = '23P01'
+
+
+def test_the_exclusion_constraint_is_the_one_of_the_design(clean_db):
+    with clean_db.connect() as conn:
+        definition = one(conn, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = :n", n=REAL_TIME)
+        deferred = conn.execute(text('SELECT condeferrable, condeferred FROM pg_constraint WHERE conname = :n'), {'n': REAL_TIME}).one()
+    assert definition == ("EXCLUDE USING gist (teacher_id WITH =, tsrange((session_date + session_start), (session_date + session_end), '[)'::text) WITH &&) "
+                          "WHERE ((((status)::text = ANY ((ARRAY['ASSIGNED'::character varying, 'COMPLETED'::character varying])::text[])) "
+                          "AND ((mode)::text <> 'LEGACY'::text))) DEFERRABLE INITIALLY DEFERRED")
+    assert tuple(deferred) == (True, True)
+
+
+def test_two_new_assignments_of_one_teacher_in_one_session_cannot_be_committed(clean_db):
+    (p1, _), t = school(clean_db)
+
+    def build(conn):
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[1]))  # accepted here: checked at COMMIT
+    with clean_db.connect() as conn:
+        with pytest.raises(DBAPIError) as error:
+            with conn.begin(): build(conn)
+    sqlstate, constraint = diag(error.value)
+    assert sqlstate == EXCLUSION and constraint in (REAL_TIME, SAME_SESSION), error.value  # either one, both answer 409 (D-06)
+    with clean_db.connect() as conn:
+        assert one(conn, 'SELECT count(*) FROM duty_assignments') == 0
+
+
+def test_the_real_time_exclusion_alone_detects_the_conflict_when_checked_immediately(clean_db):
+    """The same conflict with the GiST constraint checked at the statement: it is this
+    constraint, not the per-session one of 009, that refuses it."""
+    (p1, _), t = school(clean_db)
+    with clean_db.connect() as conn:
+        with pytest.raises(DBAPIError) as error:
+            with conn.begin():
+                conn.execute(text(f'SET CONSTRAINTS {REAL_TIME} IMMEDIATE'))
+                assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+                assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[1]))
+    assert diag(error.value) == (EXCLUSION, REAL_TIME)
+
+
+def overlapping_sessions_on_one_date(conn, teachers):
+    """Two needs of one date whose sessions are DIFFERENT and overlap in real time (09:00-09:20).
+    Consistent data cannot have them (sessions of a weekday do not overlap and a need's date
+    falls on its session's weekday), so the weekday check of 011 is disabled for this
+    transaction only: it is the shape of the LEGACY anomalies of copia.json."""
+    conn.execute(text('SET CONSTRAINTS ALL IMMEDIATE'))
+    conn.execute(text('ALTER TABLE absences DISABLE TRIGGER trg_absences_session_weekday'))
+    monday_p1 = one(conn, "SELECT id FROM timeslots WHERE weekday = 'Monday' AND period_number = 1")
+    tuesday = one(conn, "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Tuesday',1,'09:00','09:55') RETURNING id")
+    day = date(2099, 9, 8)  # a Tuesday
+    return absence(conn, day, monday_p1, teachers[0]), absence(conn, day, tuesday, teachers[1])
+
+
+def test_the_real_time_exclusion_compares_times_not_sessions(clean_db):
+    """Different sessions overlapping on one date: the per-session constraint of 009 does not
+    see it, the real-time one does (checked at the statement; everything is rolled back)."""
+    _, t = school(clean_db)
+    with clean_db.connect() as conn:
+        outer = conn.begin()
+        try:
+            first, second = overlapping_sessions_on_one_date(conn, t)
+            conn.execute(text(f'SET CONSTRAINTS {REAL_TIME} IMMEDIATE'))
+            assign(conn, operation(conn), t[2], absence_id=first)
+            with pytest.raises(DBAPIError) as error:
+                with conn.begin_nested():
+                    assign(conn, operation(conn), t[2], absence_id=second)
+            assert diag(error.value) == (EXCLUSION, REAL_TIME)
+        finally:
+            outer.rollback()
+
+
+def test_consecutive_sessions_and_other_dates_are_accepted(clean_db):
+    (p1, p2), t = school(clean_db)
+    with clean_db.begin() as conn:
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))  # 08:25-09:20
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p2, t[1]))  # 09:20-10:15: [) intervals
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, date(2099, 9, 14), p1, t[0]))  # same session, next Monday
+    with clean_db.connect() as conn:
+        assert one(conn, 'SELECT count(*) FROM duty_assignments WHERE teacher_id = :t', t=t[2]) == 3
+
+
+def test_a_released_assignment_no_longer_occupies(clean_db):
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        first = assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+        close(conn, first, 'RELEASED', operation(conn), end_reason='TEACHER_ABSENT')
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[1]))
+    with clean_db.connect() as conn:
+        assert one(conn, "SELECT count(*) FROM duty_assignments WHERE teacher_id = :t AND status = 'ASSIGNED'", t=t[2]) == 1

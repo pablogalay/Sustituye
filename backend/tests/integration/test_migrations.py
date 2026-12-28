@@ -10,7 +10,7 @@ from sqlalchemy import inspect, text
 from app.core.startup_checks import EXPECTED_ALEMBIC_REVISION
 from app.database import Base
 from app import models  # noqa: F401  (registers the tables on Base.metadata)
-from .conftest import BACKEND_DIR, reset_schema, run_alembic
+from .conftest import BACKEND_DIR, admin_engine, reset_schema, run_alembic
 from .test_history_backfill import build_school, snapshot
 
 
@@ -160,7 +160,7 @@ NEW_COLUMNS = ('session_start', 'session_end')
 # What 014 adds and the functions whose text it replaces (the rest of 013 stays as it was).
 ADDED_BY_014 = {
     'functions': {'duty_assignment_session_times()'},
-    'constraints': set(),
+    'constraints': {'duty_assignments.ex_duty_assignments_real_time'},
     'triggers': {'duty_assignments.trg_duty_assignments_session_times'},
     'columns': {'duty_assignments.session_start', 'duty_assignments.session_end'},
 }
@@ -219,3 +219,47 @@ def test_014_is_reversible_and_its_downgrade_restores_013_exactly(disposable_sch
     version, again, after = state_without_014_columns(disposable_schema)
     assert version == '014_assignment_intervals' and after == data
     for kind in at_014: assert again[kind] == at_014[kind], kind
+
+
+def overlapping_assignments_at_013(engine, mode):
+    """Two assignments of one teacher on one date, in DIFFERENT sessions that overlap in real
+    time (09:00-09:20), written as the history backfill writes them: without triggers, by the
+    bootstrap superuser (the shape of the 5 double activities of copia.json)."""
+    with engine.begin() as connection:
+        monday = connection.execute(text("SELECT id FROM timeslots WHERE weekday = 'Monday' ORDER BY start_time LIMIT 1")).scalar()
+        tuesday = connection.execute(text("INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Tuesday',1,'09:00','09:55') RETURNING id")).scalar()
+        teachers = connection.execute(text('SELECT id FROM teachers ORDER BY id')).scalars().all()
+        year_id = connection.execute(text("SELECT id FROM academic_years WHERE status = 'ACTIVE'")).scalar()
+        opened = connection.execute(text("SELECT id FROM operations WHERE kind = 'LEGACY_MIGRATION'")).scalar() if mode == 'LEGACY' else \
+            connection.execute(text("INSERT INTO operations (kind, actor_type) VALUES ('AUTO_ASSIGN', 'SYSTEM') RETURNING id")).scalar()
+    day = '2026-10-06'  # a Tuesday of the active year
+    with admin_engine().begin() as connection:
+        connection.execute(text('SET LOCAL session_replication_role = replica'))
+        for slot, absent in ((monday, teachers[0]), (tuesday, teachers[1])):
+            need = connection.execute(text("INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,academic_year_id,status,source) "
+                                           "VALUES (:d,:s,:a,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'x',:y,'ACTIVE','LEGACY') RETURNING id"),
+                                      {'d': day, 's': slot, 'a': absent, 'y': year_id}).scalar()
+            known = "'GUARD', 1, now()" if mode != 'LEGACY' else 'NULL, NULL, NULL'
+            connection.execute(text(f"INSERT INTO duty_assignments (academic_year_id,activity_type,absence_id,session_date,timeslot_id,teacher_id,mode,"
+                                    f"availability_type,weight,assigned_at,opened_operation_id) VALUES (:y,'SUBSTITUTION',:n,:d,:s,:t,:m,{known},:o)"),
+                               {'y': year_id, 'n': need, 'd': day, 's': slot, 't': teachers[5], 'm': mode, 'o': opened})
+
+
+def test_014_creates_the_real_time_exclusion_over_overlapping_legacy_rows(disposable_schema):
+    database_at_013(disposable_schema)
+    overlapping_assignments_at_013(disposable_schema, 'LEGACY')
+    before = state_without_014_columns(disposable_schema)[2]
+    run_alembic('upgrade', '014_assignment_intervals')
+    version, at_014, after = state_without_014_columns(disposable_schema)
+    assert version == '014_assignment_intervals' and after == before
+    assert 'duty_assignments.ex_duty_assignments_real_time' in at_014['constraints']
+
+
+def test_014_aborts_on_overlapping_rows_that_are_not_legacy(disposable_schema):
+    database_at_013(disposable_schema)
+    overlapping_assignments_at_013(disposable_schema, 'AUTO')
+    before = state_without_014_columns(disposable_schema)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        run_alembic('upgrade', '014_assignment_intervals')
+    assert 'ex_duty_assignments_real_time' in error.value.stderr, error.value.stderr
+    assert state_without_014_columns(disposable_schema) == before  # still at 013, nothing applied

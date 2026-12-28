@@ -57,8 +57,11 @@ class DatabaseRefusal(Exception):
         self.diag = SimpleNamespace(constraint_name=constraint, message_primary=INTERNAL)
 
 
-@pytest.mark.parametrize('constraint,status', [('ex_teacher_real_time', 409), ('ck_session_weekday', 422)])
-def test_temporal_guards_answer_a_stable_message_and_log_the_reason(monkeypatch, caplog, constraint, status):
+@pytest.mark.parametrize('constraint,status,code', [
+    ('ex_teacher_real_time', 409, 'ex_teacher_real_time'), ('ck_session_weekday', 422, 'ck_session_weekday'),
+    # 014 / D-06: the exclusion constraints of duty_assignments answer exactly like the trigger
+    ('ex_duty_assignments_real_time', 409, 'ex_teacher_real_time'), ('ex_duty_assignments_teacher_session', 409, 'ex_teacher_real_time')])
+def test_temporal_guards_answer_a_stable_message_and_log_the_reason(monkeypatch, caplog, constraint, status, code):
     headers = admin_headers()
 
     def refused_commit(self):
@@ -69,7 +72,7 @@ def test_temporal_guards_answer_a_stable_message_and_log_the_reason(monkeypatch,
         response = client.post('/teachers', headers=headers, json={
             'first_name': 'A', 'last_name': 'B', 'email': 'ab@x.test', 'active': True, 'password': 'validpassword123'})
     assert response.status_code == status
-    assert response.json() == {'detail': TEMPORAL_GUARDS[constraint][1], 'code': constraint}
+    assert response.json() == {'detail': TEMPORAL_GUARDS[code][1], 'code': code}
     logged = [r.getMessage() for r in caplog.records if r.name == 'sustituye.api']
     assert len(logged) == 1 and INTERNAL in logged[0] and constraint in logged[0]
     assert 'private-task' not in caplog.text
