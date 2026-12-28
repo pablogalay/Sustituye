@@ -34,6 +34,7 @@ disponible con menos guardias acumuladas en cada franja horaria semanal.**
 - [Notificaciones por email](#-notificaciones-por-email)
 - [Estructura del proyecto](#-estructura-del-proyecto)
 - [Desarrollo](#-desarrollo)
+- [Estado del desarrollo](#-estado-del-desarrollo)
 - [Seguridad](#-seguridad)
 - [Licencia](#-licencia)
 
@@ -487,6 +488,40 @@ npm run dev                # Vite en http://localhost:5173, proxy /api → :8000
 ```bash
 pytest sync/tests          # cubre mapping.py y state_store.py sin red ni credenciales
 ```
+
+---
+
+## 🗺️ Estado del desarrollo
+
+La Fase 1C (historial como fuente de verdad, exclusividad por intervalos reales, roles de
+PostgreSQL y copias verificables) se desarrolla por subfases que **no se despliegan por
+separado**: se integran entre sí y se despliegan juntas con las migraciones 009–011 del
+historial. Nada de la Fase 1C está en producción.
+
+**Subfase 1C.0b — preparación complementaria: cerrada** (migración `013_guard_hardening`).
+Queda listo y probado (batería SQLite con Python 3.13 y 3.12, batería PostgreSQL 16 con los
+roles reales) y aceptado con un ensayo sobre una copia real cargada en una base local de
+ensayo, del que solo se conservan recuentos:
+
+- refuerzo de los guards de la base: sesiones en uso inmutables, días de la semana válidos,
+  `search_path` fijado en las funciones, solo `READ COMMITTED`, cierre de asignaciones LEGACY
+  solo por corrección de un administrador y cierre por hora (no después del final de la sesión);
+- diagnóstico de procedencia (indicios de datos de ejemplo, sin declarar nada «demostrado»);
+- preflight de migración en fases PRE/POST/HOST/PROD (ver «Preflight y diagnóstico»);
+- exportación en formato 2, siempre cifrada con age, y verificador fuera de línea;
+- procedimiento de restauración de un `pg_dump` ([docs/restauracion.md](docs/restauracion.md));
+- kit de rollback sin ejecutar ([docs/rollback.md](docs/rollback.md)).
+
+**Antes de cualquier despliegue falta**, como mínimo:
+
+- comprobar en el servidor que producción define un `JWT_SECRET` propio y qué revisión de
+  Alembic tiene la base (D-JWT);
+- fijar las versiones de todas las dependencias transitivas del backend (D-LOCK);
+- identificar la imagen y el commit que hay hoy en producción, por etiqueta y *digest* (P-1);
+- decidir la estrategia de rollback tras reabrir el servicio y el rol que usaría la versión
+  anterior (D-18 y D-30, documentadas en [docs/rollback.md](docs/rollback.md));
+- probar el frontend en el navegador;
+- completar las subfases 1C.1 a 1C.6 y el ensayo integral con autorización expresa.
 
 ---
 
