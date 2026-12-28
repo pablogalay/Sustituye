@@ -190,12 +190,20 @@ def test_invariant_checker_passes_and_reports_post_migration_drift(migrated):
     with engine.connect() as conn:
         failures, drift = run(conn)
     assert failures == {} and drift == {}
-    # the pre-1C code reassigns a legacy future absence: the old column changes, the history does not yet
-    client.post('/absences', headers=headers, json={'date': str(FUTURE), 'timeslot_id': ids['slots'][0], 'absent_teacher_id': ids['t'][3],
-                                                   'class_group': 'LG', 'classroom': 'LR', 'task_left': 'cascada'})
+    # 1C.1 (design 3.1 and 3.6, D-02): the pre-1C cascade would move the legacy future substitution
+    # held by t3, but its LEGACY assignment is live and occupies: the absence is refused at COMMIT.
+    cascade = client.post('/absences', headers=headers, json={'date': str(FUTURE), 'timeslot_id': ids['slots'][0], 'absent_teacher_id': ids['t'][3],
+                                                             'class_group': 'LG', 'classroom': 'LR', 'task_left': 'cascada'})
+    assert cascade.status_code == 409 and cascade.json()['code'] == 'ex_teacher_real_time', cascade.text
+    with engine.connect() as conn:
+        assert run(conn) == ({}, {})
+    # the pre-1C code assigns a new absence in the old columns only: the history does not see it yet
+    new = client.post('/absences', headers=headers, json={'date': str(FUTURE), 'timeslot_id': ids['slots'][0], 'absent_teacher_id': ids['t'][2],
+                                                         'class_group': 'LG', 'classroom': 'LR', 'task_left': 'nueva'})
+    assert new.status_code == 201 and new.json()['substitute_teacher_id'] is not None, new.text
     with engine.connect() as conn:
         failures, drift = run(conn)
     assert failures == {}
     assert any(name.startswith('substitution counters differ') for name in drift)
     moved = drift['absences whose current substitute is not the live assignment (changed after the migration)']
-    assert ids['abs']['future_sub'] in {row.id for row in moved}
+    assert new.json()['id'] in {row.id for row in moved}

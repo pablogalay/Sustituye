@@ -159,12 +159,13 @@ def test_013_aborts_with_a_clear_message_when_a_weekday_is_not_valid(disposable_
 NEW_COLUMNS = ('session_start', 'session_end')
 # What 014 adds and the functions whose text it replaces (the rest of 013 stays as it was).
 ADDED_BY_014 = {
-    'functions': {'duty_assignment_session_times()'},
+    'functions': {'duty_assignment_session_times()', 'duty_assignment_real_time_check()',
+                  'temporal_assignment_conflicts(integer,date,time without time zone,time without time zone,integer,boolean)'},
     'constraints': {'duty_assignments.ex_duty_assignments_real_time'},
-    'triggers': {'duty_assignments.trg_duty_assignments_session_times'},
+    'triggers': {'duty_assignments.trg_duty_assignments_session_times', 'duty_assignments.trg_duty_assignments_real_time'},
     'columns': {'duty_assignments.session_start', 'duty_assignments.session_end'},
 }
-REPLACED_BY_014 = {'history_guard_assignment()'}
+REPLACED_BY_014 = {'history_guard_assignment()', 'temporal_check_absence()'}
 
 
 def state_without_014_columns(engine):

@@ -177,12 +177,17 @@ def test_a_need_has_at_most_one_live_assignment(world):
     refused(world.engine, build, 'uq_duty_assignments_absence_live')
 
 
+# Since 014 the same conflict is also seen by the real-time trigger (design 3.6), which runs
+# first at COMMIT, and by ex_duty_assignments_real_time: any of the three refuses it.
+SAME_TEACHER_AND_TIME = 'ex_duty_assignments_teacher_session|ex_duty_assignments_real_time|overlaps in real time'
+
+
 def test_a_teacher_cannot_hold_two_substitutions_in_the_same_session(world):
     def build(c):
         op_id = operation(c)
         assign(c, op_id, world.teachers[2], absence_id=absence(c, DAY, world.slots[0], world.teachers[0]))
         assign(c, op_id, world.teachers[2], absence_id=absence(c, DAY, world.slots[0], world.teachers[1]))
-    refused(world.engine, build, 'ex_duty_assignments_teacher_session')
+    refused(world.engine, build, SAME_TEACHER_AND_TIME)
 
 
 def test_a_teacher_cannot_substitute_and_guard_a_corridor_in_the_same_session(world):
@@ -190,7 +195,7 @@ def test_a_teacher_cannot_substitute_and_guard_a_corridor_in_the_same_session(wo
         op_id = operation(c)
         assign(c, op_id, world.teachers[2], absence_id=absence(c, DAY, world.slots[0], world.teachers[0]))
         assign(c, op_id, world.teachers[2], post_id=post(c, DAY, world.slots[0]))
-    refused(world.engine, build, 'ex_duty_assignments_teacher_session')
+    refused(world.engine, build, SAME_TEACHER_AND_TIME)
 
 
 def test_the_same_teacher_may_work_other_sessions_and_released_rows_do_not_block(world):

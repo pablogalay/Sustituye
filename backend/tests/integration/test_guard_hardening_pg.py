@@ -217,7 +217,8 @@ PINNED = (
     'temporal_lock_date(date)', 'temporal_raise_conflict(integer,date,text,integer,text,integer,integer)', 'temporal_check_absence()',
     'temporal_check_hallway_post()', 'idempotency_check_completed()', 'timeslots_lock_references()', 'timeslots_protect_referenced()',
     # 014_assignment_intervals
-    'duty_assignment_session_times()')
+    'duty_assignment_session_times()', 'duty_assignment_real_time_check()',
+    'temporal_assignment_conflicts(integer,date,time without time zone,time without time zone,integer,boolean)')
 
 
 @pytest.mark.parametrize('function', PINNED)

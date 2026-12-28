@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from .conftest import admin_engine, reset_schema, run_alembic, truncate_all
 from .history_helpers import absence, assign, close, one, operation, seed_people, year
 
 MONDAY = date(2099, 9, 7)
@@ -178,7 +179,8 @@ def test_two_new_assignments_of_one_teacher_in_one_session_cannot_be_committed(c
         with pytest.raises(DBAPIError) as error:
             with conn.begin(): build(conn)
     sqlstate, constraint = diag(error.value)
-    assert sqlstate == EXCLUSION and constraint in (REAL_TIME, SAME_SESSION), error.value  # either one, both answer 409 (D-06)
+    # 3.6 (ex_teacher_real_time) or either exclusion constraint, whichever runs first at COMMIT: all answer 409 (D-06)
+    assert sqlstate == EXCLUSION and constraint in ('ex_teacher_real_time', REAL_TIME, SAME_SESSION), error.value
     with clean_db.connect() as conn:
         assert one(conn, 'SELECT count(*) FROM duty_assignments') == 0
 
@@ -245,3 +247,152 @@ def test_a_released_assignment_no_longer_occupies(clean_db):
         assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[1]))
     with clean_db.connect() as conn:
         assert one(conn, "SELECT count(*) FROM duty_assignments WHERE teacher_id = :t AND status = 'ASSIGNED'", t=t[2]) == 1
+
+
+# ------------------------------------------------------------------ Q-08: trigger 3.6
+
+CONFLICT = ('23P01', 'ex_teacher_real_time')
+
+
+def test_the_new_trigger_is_a_deferred_constraint_trigger_on_insert_only(clean_db):
+    with clean_db.connect() as conn:
+        definition = one(conn, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'trg_duty_assignments_real_time'")
+    assert definition == ('CREATE CONSTRAINT TRIGGER trg_duty_assignments_real_time AFTER INSERT ON public.duty_assignments '
+                          'DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION duty_assignment_real_time_check()')
+
+
+def test_a_new_assignment_of_an_absent_teacher_cannot_be_committed(clean_db):
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        absence(conn, MONDAY, p1, t[2])  # t2 is absent at 08:25-09:20
+        need = absence(conn, MONDAY, p1, t[0])
+    error = refused(clean_db, lambda c: assign(c, operation(c), t[2], absence_id=need), *CONFLICT)
+    assert 'assignment' in str(error.orig) and 'ABSENT' in str(error.orig)
+
+
+def test_a_cancelled_absence_and_a_consecutive_one_do_not_block_an_assignment(clean_db):
+    (p1, p2), t = school(clean_db)
+    with clean_db.begin() as conn:
+        cancelled = absence(conn, MONDAY, p1, t[2])
+        conn.execute(text("UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i"),
+                     {'o': operation(conn, 'ABSENCE_CANCEL', 'ADMIN'), 'i': cancelled})
+        absence(conn, MONDAY, p2, t[2])  # 09:20-10:15, consecutive
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+    with clean_db.connect() as conn:
+        assert one(conn, "SELECT count(*) FROM duty_assignments WHERE teacher_id = :t", t=t[2]) == 1
+
+
+def test_an_assignment_that_is_released_in_the_same_transaction_is_not_checked(clean_db):
+    """D-01 against an absence: the trigger re-reads the row and it no longer occupies."""
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        absence(conn, MONDAY, p1, t[2])
+    with clean_db.begin() as conn:
+        released = assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+        close(conn, released, 'RELEASED', operation(conn), end_reason='TEACHER_ABSENT')
+    with clean_db.connect() as conn:
+        assert one(conn, 'SELECT status FROM duty_assignments WHERE id = :i', i=released) == 'RELEASED'
+
+
+# ------------------------------------------------------------------ Q-09: the ABSENT branch
+
+def test_an_absence_of_a_teacher_with_an_occupying_assignment_cannot_be_committed(clean_db):
+    """The teacher is NOT in the old columns (substitute_teacher_id stays NULL): only
+    duty_assignments knows it is busy."""
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+        assert one(conn, 'SELECT count(*) FROM absences WHERE substitute_teacher_id IS NOT NULL') == 0
+    error = refused(clean_db, lambda c: absence(c, MONDAY, p1, t[2]), *CONFLICT)
+    assert 'ASSIGNMENT' in str(error.orig)
+    with clean_db.begin() as conn:
+        absence(conn, date(2099, 9, 14), p1, t[2])  # another Monday: no conflict
+
+
+def test_reactivating_a_cancelled_absence_checks_it_against_the_assignments(clean_db):
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        mine = absence(conn, MONDAY, p1, t[2])
+        conn.execute(text("UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i"),
+                     {'o': operation(conn, 'ABSENCE_CANCEL', 'ADMIN'), 'i': mine})
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+    refused(clean_db, lambda c: c.execute(text("UPDATE absences SET status = 'ACTIVE' WHERE id = :i"), {'i': mine}), *CONFLICT)
+
+
+def test_a_completed_assignment_occupies_and_a_released_one_does_not(clean_db):
+    """Against the ABSENT branch, as for the new trigger: ASSIGNED and COMPLETED occupy."""
+    (p1, p2), t = school(clean_db)
+    with clean_db.begin() as conn:
+        completed = assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+        close(conn, completed, 'COMPLETED', operation(conn), evidence='SESSION_ENDED')
+        released = assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p2, t[0]))
+        close(conn, released, 'RELEASED', operation(conn), end_reason='TEACHER_ABSENT')
+        absence(conn, MONDAY, p2, t[2])  # its only assignment there was released
+    refused(clean_db, lambda c: absence(c, MONDAY, p1, t[2]), *CONFLICT)  # the COMPLETED one still occupies
+    with clean_db.connect() as conn:
+        assert one(conn, 'SELECT count(*) FROM absences WHERE absent_teacher_id = :t', t=t[2]) == 1
+
+
+# ------------------------------------------------------------------ C-05: new against LEGACY (backfill)
+
+@pytest.fixture()
+def legacy_school(pg_engine):
+    """Data of the old schema migrated by the real backfill (010) and then to head: among it,
+    a substitution recorded on a TUESDAY with a MONDAY session (08:25-09:20), the shape of the
+    LEGACY double activities of copia.json. The backfill turns it into a LEGACY assignment."""
+    from .test_history_backfill import build_school
+    reset_schema(admin_engine())
+    run_alembic('upgrade', '008_utc_timestamps')
+    with pg_engine.begin() as conn:
+        ids = build_school(conn)
+        ids['tuesday'] = date(2026, 10, 6)
+        ids['legacy'] = one(conn, "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,substitute_teacher_id) "
+                                  "VALUES (:d,:s,:a,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'x',:sub) RETURNING id",
+                            d=ids['tuesday'], s=ids['slots'][0], a=ids['t'][0], sub=ids['t'][5])
+    run_alembic('upgrade', 'head')  # 009-014 and the grants
+    yield ids
+    truncate_all()
+
+
+def test_c05_a_new_assignment_overlapping_a_legacy_one_cannot_be_committed(legacy_school, pg_engine):
+    ids = legacy_school
+    with pg_engine.connect() as conn:
+        legacy = conn.execute(text('SELECT id, mode, status, session_start::text, session_end::text FROM duty_assignments WHERE absence_id = :i'),
+                              {'i': ids['legacy']}).one()
+    assert legacy.mode == 'LEGACY' and legacy.status == 'COMPLETED' and (legacy.session_start, legacy.session_end) == ('08:25:00', '09:20:00')
+    with pg_engine.begin() as conn:  # a real Tuesday session 09:00-09:55: overlaps the LEGACY one 09:00-09:20
+        tuesday = one(conn, "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Tuesday',1,'09:00','09:55') RETURNING id")
+        need = absence(conn, ids['tuesday'], tuesday, ids['t'][1])
+
+    def build(conn):
+        assign(conn, operation(conn), ids['t'][5], absence_id=need)
+    error = refused(pg_engine, build, *CONFLICT)
+    assert f"ASSIGNMENT {legacy.id}" in str(error.orig)  # neither the GiST (LEGACY left out) nor 009 (another session) see it
+    with pg_engine.connect() as conn:
+        assert one(conn, "SELECT count(*) FROM duty_assignments WHERE mode <> 'LEGACY'") == 0
+
+
+# ------------------------------------------------------------------ D-06: one 409 with one code (API)
+
+def test_d06_the_api_answers_one_409_with_the_code_of_the_trigger(pg_client, admin_headers, pg_sessionmaker):
+    """T substitutes absence X in BOTH places (old column and live assignment). Registering T's
+    own absence in that session: the application releases the old column (current code), the
+    assignment still occupies, the database refuses at COMMIT and nothing is kept."""
+    from .helpers import seed_school
+    slots, teachers = seed_school(pg_sessionmaker, teachers=3)
+    with pg_sessionmaker() as db:
+        year(db.connection(), code='2099-2100', start='2099-09-01', end='2100-08-31')
+        x = absence(db.connection(), MONDAY, slots['Monday'], teachers[0])
+        assign(db.connection(), operation(db.connection()), teachers[1], absence_id=x)
+        db.execute(text('UPDATE absences SET substitute_teacher_id = :t WHERE id = :i'), {'t': teachers[1], 'i': x})
+        db.commit()
+    response = pg_client.post('/absences', headers=admin_headers, json={'date': str(MONDAY), 'timeslot_id': slots['Monday'],
+                                                                        'absent_teacher_id': teachers[1], 'class_group': 'PgG',
+                                                                        'classroom': 'PgR', 'task_left': 'synthetic'})
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body['code'] == 'ex_teacher_real_time' and set(body) == {'detail', 'code'}
+    assert 'ASSIGNMENT' not in body['detail'] and 'teacher ' not in body['detail']  # no PostgreSQL text (AUD-05)
+    with pg_sessionmaker() as db:
+        assert db.execute(text('SELECT count(*) FROM absences WHERE absent_teacher_id = :t'), {'t': teachers[1]}).scalar() == 0
+        assert db.execute(text('SELECT substitute_teacher_id FROM absences WHERE id = :i'), {'i': x}).scalar() == teachers[1]

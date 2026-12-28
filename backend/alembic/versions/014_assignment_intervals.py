@@ -20,6 +20,19 @@ previous text, taken from the files of those migrations (never retyped), and the
    sessions do not collide. LEGACY rows are left out of it on purpose: the double activities
    kept as history overlap, and ADD CONSTRAINT validates the existing rows. Deferred to the
    COMMIT, like ex_duty_assignments_teacher_session (009), which stays unchanged.
+5. duty_assignment_real_time_check() (design 3.6): deferred constraint trigger AFTER INSERT.
+   At COMMIT it re-reads the row by id (never NEW, 3.2); if it no longer occupies, nothing to
+   check. Otherwise it takes the date lock of 011 (temporal_lock_date, the key of
+   lock_sessions) and looks, with real overlap of [session_start, session_end), for (a) other
+   occupying assignments of the teacher, LEGACY included, and (b) absences of the teacher that
+   are not cancelled. A conflict raises temporal_raise_conflict: 23P01, constraint
+   ex_teacher_real_time, already answered as 409 by the API. INSERT only: no transition turns
+   a non-occupying row into an occupying one and the commitment columns are immutable (009).
+6. Branch ABSENT of temporal_check_absence (011, design 3.1): an absence that is new, moved
+   or reactivated is also checked against the occupying assignments of duty_assignments
+   (LEGACY included), after the check of 011 on the old columns, which is kept: until 1C.2
+   the application still writes only those columns (decision DT-03 of report 028).
+   temporal_assignment_conflicts() is the search shared by 5 and 6.
 
 Pending trigger events: the backfill UPDATE queues the deferred re-checks of
 ex_duty_assignments_teacher_session, and PostgreSQL refuses ALTER TABLE on a table with
@@ -65,6 +78,7 @@ def _replace_once(source: str, old: str, new: str) -> str:
     return source.replace(old, new)
 
 
+_M011 = _migration('011_temporal_guards.py')
 _M013 = _migration('013_guard_hardening.py')
 
 # ------------------------------------------------------------------ the transition guard
@@ -108,6 +122,78 @@ def _guard_014(guard_013: str) -> str:
 
 
 GUARD_014 = _guard_014(GUARD_013)
+
+# ------------------------------------------------------------------ branch ABSENT of 011
+def _function_of_011(name: str) -> str:
+    """The CREATE FUNCTION statement of 011 for ``name``, verbatim, as CREATE OR REPLACE."""
+    start = _M011.UPGRADE_SQL.index(f'CREATE FUNCTION public.{name}()')
+    end = _M011.UPGRADE_SQL.index('END $$;', start) + len('END $$;')
+    return 'CREATE OR REPLACE' + _M011.UPGRADE_SQL[start + len('CREATE'):end] + '\n'
+
+
+# 011's text, the downgrade target (013 only added the search_path setting, put back too).
+CHECK_ABSENCE_011 = _function_of_011('temporal_check_absence')
+
+ABSENT_011 = """        IF FOUND THEN PERFORM public.temporal_raise_conflict(cur.absent_teacher_id, cur.date, 'absence', cur.id, c.kind, c.record_id, c.timeslot_id); END IF;
+    END IF;
+    RETURN NULL;
+"""
+
+ABSENT_014 = """        IF FOUND THEN PERFORM public.temporal_raise_conflict(cur.absent_teacher_id, cur.date, 'absence', cur.id, c.kind, c.record_id, c.timeslot_id); END IF;
+        -- 014 (design 3.1): also the occupying assignments of duty_assignments, LEGACY included.
+        SELECT * INTO c FROM public.temporal_assignment_conflicts(cur.absent_teacher_id, cur.date,
+            (SELECT t.start_time FROM public.timeslots t WHERE t.id = cur.timeslot_id),
+            (SELECT t.end_time FROM public.timeslots t WHERE t.id = cur.timeslot_id), NULL, false) LIMIT 1;
+        IF FOUND THEN PERFORM public.temporal_raise_conflict(cur.absent_teacher_id, cur.date, 'absence', cur.id, c.kind, c.record_id, c.timeslot_id); END IF;
+    END IF;
+    RETURN NULL;
+"""
+
+CHECK_ABSENCE_014 = _replace_once(CHECK_ABSENCE_011, ABSENT_011, ABSENT_014)
+
+# ------------------------------------------------------------------ real-time search and trigger 3.6
+REAL_TIME_CHECK_SQL = r"""
+-- Occupying assignments (LEGACY included) of a teacher on a date whose real interval overlaps
+-- [p_start, p_end), except p_assignment; with p_absences, also the teacher's absences that are
+-- not cancelled, by the real interval of their session. STABLE: it sees the snapshot of the
+-- statement that calls it, taken after the date lock by the plpgsql callers (3.2).
+CREATE FUNCTION public.temporal_assignment_conflicts(p_teacher integer, p_date date, p_start time, p_end time,
+                                                     p_assignment integer, p_absences boolean)
+RETURNS TABLE (kind text, record_id integer, timeslot_id integer)
+    LANGUAGE sql STABLE SET search_path = pg_catalog, public AS $$
+    SELECT 'ASSIGNMENT', d.id, d.timeslot_id FROM public.duty_assignments d
+     WHERE d.teacher_id = p_teacher AND d.session_date = p_date AND d.status IN ('ASSIGNED','COMPLETED')
+       AND d.session_start < p_end AND p_start < d.session_end AND d.id IS DISTINCT FROM p_assignment
+    UNION ALL
+    SELECT 'ABSENT', a.id, a.timeslot_id FROM public.absences a JOIN public.timeslots t ON t.id = a.timeslot_id
+     WHERE p_absences AND a.absent_teacher_id = p_teacher AND a.date = p_date AND a.status IS DISTINCT FROM 'CANCELLED'
+       AND t.start_time < p_end AND p_start < t.end_time
+$$;
+
+CREATE FUNCTION public.duty_assignment_real_time_check() RETURNS trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+DECLARE cur public.duty_assignments%ROWTYPE; c record;
+BEGIN
+    -- Deferred: decide on the row as it is now, never on NEW (design 3.2).
+    SELECT * INTO cur FROM public.duty_assignments WHERE id = NEW.id;
+    IF NOT FOUND OR cur.status NOT IN ('ASSIGNED','COMPLETED') THEN RETURN NULL; END IF;
+    PERFORM public.temporal_lock_date(cur.session_date);
+    SELECT * INTO c FROM public.temporal_assignment_conflicts(cur.teacher_id, cur.session_date, cur.session_start, cur.session_end, cur.id, true) LIMIT 1;
+    IF FOUND THEN
+        PERFORM public.temporal_raise_conflict(cur.teacher_id, cur.session_date, 'assignment', cur.id, c.kind, c.record_id, c.timeslot_id);
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE CONSTRAINT TRIGGER trg_duty_assignments_real_time AFTER INSERT ON duty_assignments
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.duty_assignment_real_time_check();
+"""
+
+DROP_REAL_TIME_CHECK_SQL = r"""
+DROP TRIGGER trg_duty_assignments_real_time ON duty_assignments;
+DROP FUNCTION public.duty_assignment_real_time_check();
+DROP FUNCTION public.temporal_assignment_conflicts(integer, date, time, time, integer, boolean);
+"""
 
 # ------------------------------------------------------------------ session times
 SESSION_TIMES_SQL = r"""
@@ -156,10 +242,16 @@ def upgrade():
     op.execute(f'ALTER FUNCTION public.history_guard_assignment() {PIN}')  # CREATE OR REPLACE drops the setting
     op.execute(FILL_SQL)
     op.execute(REAL_TIME_SQL)
+    op.execute(REAL_TIME_CHECK_SQL)
+    op.execute(CHECK_ABSENCE_014)
+    op.execute(f'ALTER FUNCTION public.temporal_check_absence() {PIN}')
 
 
 def downgrade():
     if op.get_bind().dialect.name != 'postgresql': return
+    op.execute(CHECK_ABSENCE_011)
+    op.execute(f'ALTER FUNCTION public.temporal_check_absence() {PIN}')
+    op.execute(DROP_REAL_TIME_CHECK_SQL)
     op.execute(DROP_REAL_TIME_SQL)
     op.execute(GUARD_013)
     op.execute(f'ALTER FUNCTION public.history_guard_assignment() {PIN}')
