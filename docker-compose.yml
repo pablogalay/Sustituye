@@ -17,6 +17,7 @@ services:
     volumes: [postgres_data:/var/lib/postgresql/data]
   api:
     build: ./backend
+    image: sustituye-api:${SUSTITUYE_TAG:-local}
     restart: unless-stopped
     env_file: .env
     environment:
@@ -36,11 +37,13 @@ services:
     ports: ["8000:8000"]
   web:
     build: ./frontend
+    image: sustituye-web:${SUSTITUYE_TAG:-local}
     restart: unless-stopped
     depends_on: [api]
     ports: ["3000:80"]
   sync:
     build: ./sync
+    image: sustituye-sync:${SUSTITUYE_TAG:-local}
     restart: unless-stopped
     env_file: .env
     environment:

@@ -168,6 +168,14 @@ Inicia sesión con las credenciales de administrador
 > la sincronización con EducaMadrid puedes levantar solo lo esencial:
 > `docker compose up --build db api web`.
 
+> **Imágenes con nombre propio.** `docker-compose.yml` nombra las imágenes que construye
+> `sustituye-api`, `sustituye-web` y `sustituye-sync`, con la etiqueta `${SUSTITUYE_TAG:-local}`
+> (por ejemplo `SUSTITUYE_TAG=1c-20270110 docker compose build`), para que una construcción
+> nueva no deje sin nombre la imagen anterior. Las imágenes construidas antes de este cambio
+> tienen el nombre por defecto de Compose (`<carpeta>-api`, ...): antes de la primera
+> construcción con el nombre nuevo hay que etiquetarlas para el rollback, como explica
+> [`docs/rollback.md`](docs/rollback.md).
+
 ### Reinicios y limpieza
 
 ```bash
@@ -312,6 +320,7 @@ opcionales:
 AppGema/
 ├── docker-compose.yml         # Orquesta db · api · web · sync
 ├── docker-compose.ops.yml     # Servicio de un solo uso «migrate» (perfil ops)
+├── docker-compose.rollback.yml  # Plantilla de vuelta a la versión anterior a 1C (docs/rollback.md)
 ├── ops/roles/                 # Roles PostgreSQL, permisos y transferencia de propiedad
 ├── .env.example               # Plantilla de variables de entorno
 ├── backend/                   # API FastAPI
@@ -338,7 +347,8 @@ AppGema/
 │   ├── educamadrid_sync/
 │   ├── config/field_mapping.example.json
 │   └── README.md
-└── docs/                      # restauracion.md (restaurar una copia) · screenshots/ (imágenes)
+└── docs/                      # restauracion.md (restaurar una copia) · rollback.md (volver a la
+                               #   versión anterior a 1C) · screenshots/ (imágenes)
 ```
 
 ---
@@ -400,6 +410,8 @@ no uses esos nombres para nada más.
 
 El procedimiento de restauración de un volcado, paso a paso, está en
 [`docs/restauracion.md`](docs/restauracion.md); la segunda prueba lo sigue con los roles reales.
+La vuelta a la versión anterior a la Fase 1C (casos A–D, kit, delta del caso D y condiciones de
+parada) está en [`docs/rollback.md`](docs/rollback.md).
 
 **Procedimiento validado (Fase 1C.0a).** Clúster PostgreSQL 16 portátil (binarios sin
 instalar, `initdb` propio), sin Docker:
