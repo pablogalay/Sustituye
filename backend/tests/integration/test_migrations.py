@@ -10,7 +10,7 @@ from sqlalchemy import inspect, text
 from app.core.startup_checks import EXPECTED_ALEMBIC_REVISION
 from app.database import Base
 from app import models  # noqa: F401  (registers the tables on Base.metadata)
-from .conftest import reset_schema, run_alembic
+from .conftest import BACKEND_DIR, reset_schema, run_alembic
 from .test_history_backfill import build_school, snapshot
 
 
@@ -152,3 +152,70 @@ def test_013_aborts_with_a_clear_message_when_a_weekday_is_not_valid(disposable_
         run_alembic('upgrade', '013_guard_hardening')
     assert '013_guard_hardening refused' in error.value.stderr and f'id {bad} = {weekday!r}' in error.value.stderr, error.value.stderr
     assert state(disposable_schema) == before  # still at 012, with the same data and definitions
+
+
+# ------------------------------------------------------------------ 014_assignment_intervals
+
+NEW_COLUMNS = ('session_start', 'session_end')
+# What 014 adds and the functions whose text it replaces (the rest of 013 stays as it was).
+ADDED_BY_014 = {
+    'functions': {'duty_assignment_session_times()'},
+    'constraints': set(),
+    'triggers': {'duty_assignments.trg_duty_assignments_session_times'},
+    'columns': {'duty_assignments.session_start', 'duty_assignments.session_end'},
+}
+REPLACED_BY_014 = {'history_guard_assignment()'}
+
+
+def state_without_014_columns(engine):
+    """state() with duty_assignments read without the columns 014 adds (they are compared
+    on their own), so the data of 013 and of 014 can be compared."""
+    with engine.connect() as connection:
+        columns = [c for c in connection.execute(text("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
+                                                      "AND table_name = 'duty_assignments' ORDER BY ordinal_position")).scalars() if c not in NEW_COLUMNS]
+        history = {t: connection.execute(text(f'SELECT * FROM {t} ORDER BY id')).all()
+                   for t in ('timeslots', 'academic_years', 'operations', 'load_adjustments')}
+        history['duty_assignments'] = connection.execute(text(f"SELECT {', '.join(columns)} FROM duty_assignments ORDER BY id")).all()
+        return (connection.execute(text('SELECT version_num FROM alembic_version')).scalar(), definitions(connection),
+                (snapshot(connection), history))
+
+
+def database_at_013(engine):
+    database_at_012(engine)
+    run_alembic('upgrade', '013_guard_hardening')
+
+
+def test_014_is_reversible_and_its_downgrade_restores_013_exactly(disposable_schema):
+    database_at_013(disposable_schema)
+    version, at_013, data = state_without_014_columns(disposable_schema)
+    assert version == '013_guard_hardening'
+    legacy = [row for row in data[1]['duty_assignments'] if row.mode == 'LEGACY']
+    assert legacy and len(legacy) == len(data[1]['duty_assignments'])  # LEGACY history from the backfill
+
+    run_alembic('upgrade', '014_assignment_intervals')
+    version, at_014, after = state_without_014_columns(disposable_schema)
+    assert version == '014_assignment_intervals' and after == data
+    with disposable_schema.connect() as connection:  # every row filled with its session's times, without disabling triggers
+        assert connection.execute(text('SELECT count(*) FROM duty_assignments d JOIN timeslots t ON t.id = d.timeslot_id '
+                                       'WHERE (d.session_start, d.session_end) IS DISTINCT FROM (t.start_time, t.end_time)')).scalar() == 0
+        assert connection.execute(text("SELECT tgenabled FROM pg_trigger WHERE tgname = 'trg_duty_assignments_guard'")).scalar() == 'O'
+    source = (BACKEND_DIR / 'alembic' / 'versions' / '014_assignment_intervals.py').read_text(encoding='utf-8')
+    assert 'DISABLE TRIGGER' not in source and 'session_replication_role' not in source
+    added = {kind: set(at_014[kind]) - set(at_013[kind]) for kind in at_013}
+    assert added == ADDED_BY_014
+    assert all(set(at_013[kind]) <= set(at_014[kind]) for kind in at_013)
+    for kind in ('constraints', 'triggers', 'columns'):  # what existed is untouched (ex_duty_assignments_teacher_session included)
+        assert {k: v for k, v in at_014[kind].items() if k in at_013[kind]} == at_013[kind], kind
+    assert {name for name in at_013['functions'] if at_014['functions'][name] != at_013['functions'][name]} == REPLACED_BY_014
+    for name in REPLACED_BY_014:  # replaced, still pinned (AUD-07)
+        assert at_014['functions'][name][1] == at_013['functions'][name][1] == '{"search_path=pg_catalog, public"}'
+
+    run_alembic('downgrade', '013_guard_hardening')
+    version, back, after = state_without_014_columns(disposable_schema)
+    assert version == '013_guard_hardening' and after == data
+    for kind in at_013: assert back[kind] == at_013[kind], kind  # pg_get_functiondef, settings, owner and ACL included
+
+    run_alembic('upgrade', '014_assignment_intervals')
+    version, again, after = state_without_014_columns(disposable_schema)
+    assert version == '014_assignment_intervals' and after == data
+    for kind in at_014: assert again[kind] == at_014[kind], kind

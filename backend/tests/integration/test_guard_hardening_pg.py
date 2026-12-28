@@ -215,7 +215,9 @@ PINNED = (
     'history_availability_defaults()', 'history_guard_academic_year()', 'history_reject_assignment_delete()', 'history_guard_assignment()',
     'temporal_weekday_name(date)', 'temporal_check_session()', 'temporal_teacher_conflicts(integer,date,integer,text,integer)',
     'temporal_lock_date(date)', 'temporal_raise_conflict(integer,date,text,integer,text,integer,integer)', 'temporal_check_absence()',
-    'temporal_check_hallway_post()', 'idempotency_check_completed()', 'timeslots_lock_references()', 'timeslots_protect_referenced()')
+    'temporal_check_hallway_post()', 'idempotency_check_completed()', 'timeslots_lock_references()', 'timeslots_protect_referenced()',
+    # 014_assignment_intervals
+    'duty_assignment_session_times()')
 
 
 @pytest.mark.parametrize('function', PINNED)
@@ -309,8 +311,10 @@ def place(engine, direction, mode='AUTO'):
         opened = operation(conn, 'LEGACY_MIGRATION', 'LEGACY', at=an_hour_ago)
     with admin_engine().begin() as conn:
         conn.execute(text('SET LOCAL session_replication_role = replica'))
-        assignment = one(conn, "INSERT INTO duty_assignments (academic_year_id,activity_type,absence_id,session_date,timeslot_id,teacher_id,mode,opened_operation_id) "
-                               "SELECT academic_year_id,'SUBSTITUTION',id,date,timeslot_id,:t,'LEGACY',:o FROM absences WHERE id = :n RETURNING id",
+        # Without triggers nothing copies the session times (014): written as the backfill does.
+        assignment = one(conn, "INSERT INTO duty_assignments (academic_year_id,activity_type,absence_id,session_date,timeslot_id,teacher_id,mode,opened_operation_id,"
+                               "session_start,session_end) SELECT a.academic_year_id,'SUBSTITUTION',a.id,a.date,a.timeslot_id,:t,'LEGACY',:o,s.start_time,s.end_time "
+                               "FROM absences a JOIN timeslots s ON s.id = a.timeslot_id WHERE a.id = :n RETURNING id",
                          t=teachers[1], o=opened, n=need)
     return SimpleNamespace(engine=engine, id=assignment)
 

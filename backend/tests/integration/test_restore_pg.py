@@ -201,7 +201,7 @@ def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_dat
     for name, (table, last, used, greatest) in restored['sequences'].items(): assert used and last >= greatest, (name, table)
 
     with new_database.connect() as conn:
-        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == startup_checks.EXPECTED_ALEMBIC_REVISION == '013_guard_hardening'
+        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == startup_checks.EXPECTED_ALEMBIC_REVISION == '014_assignment_intervals'
         owners = conn.execute(text("""SELECT DISTINCT pg_get_userbyid(c.relowner) FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'S')""")).scalars().all()
         assert owners == ['sustituye_migrator']
         assert conn.execute(text("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'")).scalar() == 'sustituye_migrator'

@@ -164,6 +164,10 @@ class DutyAssignment(Base):
     hallway_post_id: Mapped[int|None]=mapped_column(ForeignKey('hallway_posts.id',ondelete='RESTRICT'),nullable=True)
     session_date: Mapped[date]=mapped_column(Date)
     timeslot_id: Mapped[int]=mapped_column(ForeignKey('timeslots.id',ondelete='RESTRICT'))
+    # Migration 014: copied from the timeslot by a BEFORE INSERT trigger (whatever is sent is
+    # ignored), immutable. Never sent by the ORM, which would otherwise insert NULL.
+    session_start: Mapped[time]=mapped_column(Time,server_default=FetchedValue())
+    session_end: Mapped[time]=mapped_column(Time,server_default=FetchedValue())
     teacher_id: Mapped[int]=mapped_column(ForeignKey('teachers.id',ondelete='RESTRICT'))
     mode: Mapped[str]=mapped_column(String(12))
     availability_type: Mapped[str|None]=mapped_column(String(10),nullable=True)

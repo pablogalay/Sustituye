@@ -27,14 +27,16 @@ def test_expected_revision_is_the_alembic_head_shipped_with_the_code():
     assert heads == [startup_checks.EXPECTED_ALEMBIC_REVISION]
 
 
-def test_revision_chain_is_linear_and_012_follows_011():
+def test_revision_chain_is_linear_and_ends_at_014():
     config = Config(str(BACKEND_DIR / 'alembic.ini'))
     config.set_main_option('script_location', str(BACKEND_DIR / 'alembic'))
     script = ScriptDirectory.from_config(config)
     revision = script.get_revision('012_idempotency_keys')
     assert revision.down_revision == '011_temporal_guards'
     assert script.get_revision('013_guard_hardening').down_revision == '012_idempotency_keys'
-    assert len(list(script.walk_revisions())) == 13
+    assert script.get_revision('014_assignment_intervals').down_revision == '013_guard_hardening'
+    assert script.get_heads() == ['014_assignment_intervals']
+    assert len(list(script.walk_revisions())) == 14
 
 
 def test_sqlite_is_refused_in_production(monkeypatch):

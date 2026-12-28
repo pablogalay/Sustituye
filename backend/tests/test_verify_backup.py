@@ -52,6 +52,7 @@ with Session() as _db:
                              source='GENERATED', generated_operation_id=1)])
     _db.commit()
     _db.add_all([DutyAssignment(academic_year_id=1, activity_type='SUBSTITUTION', absence_id=1, session_date=date(2026, 10, 5), timeslot_id=1,
+                                session_start=time(8, 25), session_end=time(9, 20),
                                 teacher_id=2, mode='AUTO', availability_type='GUARD', weight=1.0, status='ASSIGNED', opened_operation_id=1, assigned_at=AT),
                  RecordChange(operation_id=1, entity_type='ABSENCE', entity_id=1, action='CREATE', before=None, after={'synthetic': True})])
     _db.commit()

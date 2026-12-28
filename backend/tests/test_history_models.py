@@ -2,7 +2,7 @@
 existing tables, mirror the simple CHECKs, and the guards that refuse destructive legacy
 operations only engage once the history has been initialised. The PostgreSQL-only
 guarantees (exclusion constraints, triggers, composite FKs) are covered in tests/integration."""
-from datetime import date
+from datetime import date, time
 
 import pytest
 from sqlalchemy import create_engine
@@ -43,6 +43,7 @@ def test_assignment_requires_the_need_matching_its_activity(db):
     db.add(Operation(kind='AUTO_ASSIGN', actor_type='SYSTEM'))
     db.flush()
     db.add(DutyAssignment(academic_year_id=1, activity_type='HALLWAY', absence_id=1, session_date=date(2026, 10, 5), timeslot_id=1,
+                          session_start=time(8, 25), session_end=time(9, 20),  # PostgreSQL copies them by trigger (014); SQLite has none
                           teacher_id=1, mode='AUTO', status='ASSIGNED', opened_operation_id=1))
     with pytest.raises(IntegrityError, match='ck_duty_assignments_need'):
         db.flush()

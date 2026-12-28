@@ -39,7 +39,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 # The schema revision this code was written for. tests/test_startup_checks.py asserts it
 # equals the head of alembic/versions, so it cannot drift from the shipped migrations.
-EXPECTED_ALEMBIC_REVISION = '013_guard_hardening'
+EXPECTED_ALEMBIC_REVISION = '014_assignment_intervals'
 PRODUCTION = 'production'
 
 # Values published in this repository, so never secret: the fallback of app/auth.py, the
