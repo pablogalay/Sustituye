@@ -1,7 +1,7 @@
 // FastAPI sends `detail` as a string for the errors this API raises itself, but as a list
 // of validation objects on a 422; without unwrapping it the alert would read "[object Object]".
 export const errorDetail=async(r:Response):Promise<string|undefined>=>{try{return detailOf(await r.json())}catch{}return undefined};
-const detailOf=(body:any):string|undefined=>{if(typeof body.detail==='string')return body.detail;if(Array.isArray(body.detail))return body.detail.map((x:any)=>x.msg).filter(Boolean).join('. ')||undefined;return undefined};
+const detailOf=(body:any):string|undefined=>{if(typeof body?.detail==='string')return body.detail;if(Array.isArray(body?.detail))return body.detail.map((x:any)=>x.msg).filter(Boolean).join('. ')||undefined;return undefined};
 export const api=async(path:string,opts:RequestInit={})=>{const r=await fetch('/api'+path,{...opts,headers:{'Content-Type':'application/json',...authHeaders(),...opts.headers}});if(!r.ok){const body=await r.json().catch(()=>null);throw new ApiError(detailOf(body)||`No se ha podido completar la acción (HTTP ${r.status})`,r.status,body)}return r.status===204?null:r.json()};
 // One key per submission (Idempotency-Key): sending it again after a lost answer does not repeat
 // the operation. Not crypto.randomUUID(), which browsers only offer over HTTPS.
