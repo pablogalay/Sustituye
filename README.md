@@ -374,7 +374,7 @@ AppGema/
 │   ├── educamadrid_sync/
 │   ├── config/field_mapping.example.json
 │   └── README.md
-└── docs/                      # restauracion.md (restaurar una copia) · rollback.md (volver a la
+└── docs/                      # restauracion.md (restaurar una copia) · tareas-programadas.md · rollback.md (volver a la
                                #   versión anterior a 1C) · screenshots/ (imágenes)
 ```
 
@@ -595,6 +595,19 @@ probada con las mismas baterías:
 - `/statistics` y el reparto leen la misma vista, `v_teacher_load`; generar los pasillos de un día
   dos veces no cambia nada.
 
+**Subfase 1C.5 — tareas programadas y correcciones: implementada** (migración `016_scheduler_runs`,
+rama `fase-1c5`, sin publicar), probada con las mismas baterías:
+
+- `python -m app.jobs`: generación diaria de pasillos, cierre de sesiones terminadas, finalización
+  diaria y limpieza de claves. Cada ejecución queda en `scheduler_runs` y el resumen de la
+  administración avisa de las fallidas. Programarlas es un paso manual:
+  [docs/tareas-programadas.md](docs/tareas-programadas.md);
+- una guardia solo se completa cuando su sesión ha terminado, y quién anuló una ausencia no se
+  puede reescribir: lo impone la base;
+- el administrador puede liberar o anular las guardias importadas del registro anterior, con motivo;
+  confirmar que una guardia se hizo (no es obligatorio, D-07); y ajustar la carga de un profesor;
+- en un curso cerrado solo asigna una corrección de administrador con motivo.
+
 **Antes de cualquier despliegue falta**, como mínimo:
 
 - comprobar en el servidor que producción define un `JWT_SECRET` propio y qué revisión de
@@ -605,7 +618,8 @@ probada con las mismas baterías:
   anterior (D-18 y D-30, documentadas en [docs/rollback.md](docs/rollback.md));
 - probar el frontend en el navegador;
 - definir `SYNC_API_TOKEN` en el servidor (el preflight HOST lo comprueba, E-15);
-- completar las subfases 1C.5 y 1C.6 y el ensayo integral con autorización expresa.
+- registrar las tareas programadas en el servidor ([docs/tareas-programadas.md](docs/tareas-programadas.md));
+- completar la subfase 1C.6 y el ensayo integral con autorización expresa.
 
 ---
 
