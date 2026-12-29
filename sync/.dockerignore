@@ -6,3 +6,7 @@ tests/
 .pytest_cache/
 **/.env*
 **/*.log
+**/*.key
+**/*.age
+**/copia*.json
+**/informe-ensayo-*.md

@@ -8,3 +8,7 @@ tests/
 **/.env*
 **/*.dump*
 **/*.sqlite*
+**/*.key
+**/*.age
+**/copia*.json
+**/informe-ensayo-*.md

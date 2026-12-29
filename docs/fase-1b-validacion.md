@@ -363,6 +363,15 @@ y un clúster sin base `substitutions`. Después:
    - sondas de restricciones en una transacción deshecha.
 8. Escribe el informe Markdown sin datos personales y un resumen `.json`.
 
+**Limpieza, también si el ensayo falla.** El registro del servidor guarda las órdenes SQL y los valores de las filas
+rechazadas, así que puede contener datos de la copia. Todo ensayo con `copia.json` termina eliminándolo:
+
+- **Con `docker-compose.rehearsal.yml`:** el `down` del final borra el contenedor, con su registro y su base.
+- **En un clúster local sin Docker:** se borran la base y la carpeta del ensayo, se para el servidor y se borra su
+  archivo de registro (o se rota y se borra el rotado). No se copia ni se adjunta a ningún informe.
+
+El informe del ensayo deja constancia de ese borrado.
+
 Las pruebas de integración se ejecutan aparte, contra `docker-compose.test.yml`. Hacen `DROP SCHEMA` y nunca deben
 apuntar a la base de ensayo.
 

@@ -17,10 +17,12 @@ export function Closures(){
   useEffect(()=>{load()},[]);
   const send=async(action:()=>Promise<string>)=>{try{setSaving(true);setError('');setDone('');setDone(await action());await load()}catch(e:any){setError(e.message)}finally{setSaving(false)}};
   const mark=()=>send(async()=>{
+    const known=new Set((await api('/school-closures') as SchoolClosure[]).map(x=>x.id));
     const marked:SchoolClosure[]=await api('/school-closures',{method:'POST',body:JSON.stringify({starts_on:start,ends_on:end||null,reason})});
     // A day already marked keeps the reason it had: the new one is not saved. The API returns every
-    // day of the range; the reason also tells those marked by someone else after this list was read.
-    const known=new Set(rows?.map(x=>x.id)),kept=marked.filter(x=>known.has(x.id)||x.reason!==reason.trim()),added=marked.length-kept.length;
+    // day of the range, without saying which are new: the list is read again just before marking, as
+    // someone else may have marked some since the page was opened. The reason covers that last instant.
+    const kept=marked.filter(x=>known.has(x.id)||x.reason!==reason.trim()),added=marked.length-kept.length;
     setStart('');setEnd('');setReason('');
     return [added===1?'Día marcado como día sin clase.':added>1?`Marcados ${added} días sin clase.`:'',
       kept.length?`Ya estaban marcados y conservan su motivo: ${kept.map(x=>`${formatActivityDate(x.date)} (${x.reason})`).join(', ')}. Para cambiarlo, quítalos y vuelve a marcarlos.`:''].filter(Boolean).join(' ');

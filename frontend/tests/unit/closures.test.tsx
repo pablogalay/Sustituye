@@ -14,7 +14,7 @@ describe('the days without class (017)',()=>{
   const fill=async(label:RegExp,value:string)=>{await user.type(await screen.findByLabelText(label),value)};
 
   it('marks a range with its reason and shows it',async()=>{
-    const api=server({'GET /school-closures':[{body:[]},{body:[closure(),closure({id:6,date:'2099-09-08'})]}],'POST /school-closures':{status:201,body:[closure(),closure({id:6})]}});
+    const api=server({'GET /school-closures':[{body:[]},{body:[]},{body:[closure(),closure({id:6,date:'2099-09-08'})]}],'POST /school-closures':{status:201,body:[closure(),closure({id:6})]}});
     render(<Closures/>);
     expect(await screen.findByText('No hay días sin clase marcados.')).toBeInTheDocument();
     expect(screen.getByRole('button',{name:'Marcar'})).toBeDisabled();
@@ -44,6 +44,24 @@ describe('the days without class (017)',()=>{
     await fill(/^Desde/,FUTURE);await fill(/^Hasta/,'2099-09-08');await fill(/^Motivo/,'Festivo local');
     await user.click(screen.getByRole('button',{name:'Marcar'}));
     expect(await screen.findByText(/^Día marcado como día sin clase\. Ya estaban marcados/)).toBeInTheDocument();
+  });
+  it('does not count as marked a day someone else marked, with that same reason, after the page was opened',async()=>{
+    const api=server({'GET /school-closures':[{body:[]},{body:[closure()]}],'POST /school-closures':{status:201,body:[closure(),closure({id:6,date:'2099-09-08'})]}});
+    render(<Closures/>);
+    expect(await screen.findByText('No hay días sin clase marcados.')).toBeInTheDocument();
+    await fill(/^Desde/,FUTURE);await fill(/^Hasta/,'2099-09-08');await fill(/^Motivo/,'Festivo local');
+    await user.click(screen.getByRole('button',{name:'Marcar'}));
+    expect(await screen.findByText(/^Día marcado como día sin clase\. Ya estaban marcados y conservan su motivo: .*\(Festivo local\)/)).toBeInTheDocument();
+    expect(api.sent('POST')).toHaveLength(1);
+  });
+  it('does not mark anything if the list cannot be read again',async()=>{
+    const api=server({'GET /school-closures':[{body:[]},{status:500,body:{detail:'No disponible'}}]});
+    render(<Closures/>);
+    await fill(/^Desde/,FUTURE);await fill(/^Motivo/,'Festivo');
+    await user.click(screen.getByRole('button',{name:'Marcar'}));
+    expect(await screen.findByText(/No disponible/)).toBeInTheDocument();
+    expect(api.sent('POST')).toHaveLength(0);
+    expect(screen.getByLabelText(/^Motivo/)).toHaveValue('Festivo');
   });
   it('does not send a range that ends before it starts or is too long',async()=>{
     server({'GET /school-closures':{body:[]}});

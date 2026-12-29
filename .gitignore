@@ -55,4 +55,7 @@ Thumbs.db
 # ---------------------------------------------------------------------------
 *.dump
 *.dump.sha256
-informe-ensayo-*.md
+**/*.key
+**/*.age
+**/copia*.json
+**/informe-ensayo-*.md

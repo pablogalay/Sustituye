@@ -61,6 +61,10 @@ personas: no sirve como previsión de la duración del corte.
 | 10 | Anotar el **instante de reapertura** y, después, arrancar `api` y `web` nuevas | La autocomprobación pasa; consultas de comprobación | 1,8 s | | | | |
 | 11 | Copia v2 y verificador; estadísticas | Verificador 0; iguales a las del paso 6 | 1,0 s | | | | |
 | 12 | Reactivar `sync` y su tarea; activar las tareas de 1C | Primera sincronización correcta | 1,6 s (sin las tareas) | | | | |
+| 13 | Dejar `SUSTITUYE_TAG=1c-<fecha>` escrita en `.env` | En una terminal nueva, `docker compose config --images` muestra las tres imágenes `1c-<fecha>` | no ensayado | | | | |
+
+Sin el paso 13, la etiqueta se pierde al cerrar la terminal y el siguiente `docker compose up -d` pone en marcha las
+imágenes `:local`, o las construye con lo que haya en la carpeta ([rollback.md](rollback.md)).
 
 Instante de reapertura, con zona horaria: ______
 

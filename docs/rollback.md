@@ -81,8 +81,18 @@ almacén clásico una imagen local no tiene ninguno. Comprobado con Docker 29.6 
 
 Después del etiquetado, la versión nueva se construye con su propia etiqueta:
 `export SUSTITUYE_TAG=1c-<AAAAMMDD>` y `docker compose build`. La variable debe seguir definida al
-migrar y al arrancar: sin ella, Compose busca las imágenes `:local`. La imagen anterior conserva su
-nombre `pre-1c`.
+migrar y al arrancar. La imagen anterior conserva su nombre `pre-1c`.
+
+**Tras el despliegue, `SUSTITUYE_TAG=1c-<AAAAMMDD>` se deja escrita en `.env`.** El `export` se pierde al cerrar la
+terminal, y Compose lee `.env` para completar `docker-compose.yml`. Si falta la variable, Compose usa la etiqueta
+`:local`:
+
+- `docker compose up -d` sustituye la versión desplegada por la imagen `:local` que haya, aunque sea antigua. Si no
+  hay ninguna, la construye con lo que haya en ese momento en la carpeta.
+- `migrate` se detiene sin hacer nada si no existe `sustituye-api:local`. Si existe, migra con ella.
+
+`docker compose config --images` muestra qué imágenes se usarían, sin arrancar nada. En la siguiente actualización
+se cambia el valor de `.env`; si además hay un `export`, manda el `export`.
 
 ## Casos (10.3)
 
@@ -153,10 +163,10 @@ tablas de 1C, y la versión anterior usa el rol que decida D-30.
      - El delta completo se extrae con **`sustituye_backup`** (`pg_read_all_data`: lee todo y no
        escribe nada).
      - No hace falta ningún permiso nuevo.
-3. Restaurar como en el caso C.
-4. **Sync:** restaurar `sync/data/*.json` del paso 4 **antes** de reactivar el sync. Sin esa
-   copia se para (**P-7**). Las respuestas importadas después del despliegue se vuelven a
+3. **Sync:** restaurar `sync/data/*.json` del paso 4, con `sync` parado y **antes** del punto 4: la
+   plantilla arranca también `sync`. Sin esa copia se para (**P-7**). Las respuestas importadas después del despliegue se vuelven a
    importar en la siguiente ejecución, porque no están en `imported_ids`.
+4. Restaurar la base y arrancar la plantilla, como en el caso C.
 5. **Altas, anulaciones y correcciones posteriores:** las vuelve a registrar un administrador a
    partir del delta. En la versión anterior, anular es borrar.
 6. **Comunicación:** la versión anterior elegirá sustitutos con su algoritmo, y pueden no

@@ -178,7 +178,9 @@ Inicia sesión con las credenciales de administrador
 > `sustituye-api`, `sustituye-web` y `sustituye-sync`, con la etiqueta `${SUSTITUYE_TAG:-local}`
 > (por ejemplo `export SUSTITUYE_TAG=1c-20270110`, que debe seguir definida al construir, al
 > migrar y al arrancar), para que una construcción
-> nueva no deje sin nombre la imagen anterior. Las imágenes construidas antes de este cambio
+> nueva no deje sin nombre la imagen anterior. Tras el despliegue, deja `SUSTITUYE_TAG=1c-<fecha>` en
+> `.env`: si falta, un `docker compose up -d` posterior cambia la versión desplegada por las imágenes
+> `:local`, o las construye con lo que haya en la carpeta. Las imágenes construidas antes de este cambio
 > tienen el nombre por defecto de Compose (`<carpeta>-api`, ...): antes de la primera
 > construcción con el nombre nuevo hay que etiquetarlas para el rollback, como explica
 > [`docs/rollback.md`](docs/rollback.md).

@@ -3,3 +3,7 @@ dist/
 tests/
 *.tsbuildinfo
 **/.env*
+**/*.key
+**/*.age
+**/copia*.json
+**/informe-ensayo-*.md
