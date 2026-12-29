@@ -29,7 +29,7 @@ FIELD_MAPPING_NO_OBSERVATIONS = {
     "columns": {k: v for k, v in FIELD_MAPPING["columns"].items() if k != "observations"},
 }
 
-TEACHERS = [{"id": 1, "email": "ana.garcia@educa.madrid.org"}, {"id": 2, "email": "luis.perez@educa.madrid.org"}]
+TEACHERS = [{"id": 1, "email": "ana.garcia@x.test"}, {"id": 2, "email": "luis.perez@x.test"}]
 # 2026-03-05 is a Thursday.
 TIMESLOTS = [
     {"id": 10, "weekday": "Thursday", "period_number": 3, "start_time": "11:10:00", "end_time": "12:05:00"},
