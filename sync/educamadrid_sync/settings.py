@@ -24,8 +24,7 @@ class Settings:
         self.survey_url = _require("EDUCAMADRID_SURVEY_URL")
         self.survey_id = _require("EDUCAMADRID_SURVEY_ID")
         self.app_api_url = os.getenv("APP_API_URL", "http://localhost:8000").rstrip("/")
-        self.admin_email = os.getenv("ADMIN_EMAIL", "admin@school.local")
-        self.admin_password = os.getenv("ADMIN_PASSWORD", "admin123")
+        self.sync_api_token = _require("SYNC_API_TOKEN")
         self.headless = os.getenv("EDUCAMADRID_HEADLESS", "true").strip().lower() not in {"0", "false", "no"}
 
         self.data_dir = DATA_DIR

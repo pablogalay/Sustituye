@@ -83,7 +83,7 @@ def test_balances():
 
 
 # ------------------------------------------------------------------ HOST: E-15 and W-05
-GOOD = {'JWT_SECRET': LONG, 'SYNC_TRIGGER_TOKEN': LONG, 'ADMIN_PASSWORD': LONG}
+GOOD = {'JWT_SECRET': LONG, 'SYNC_TRIGGER_TOKEN': LONG, 'SYNC_API_TOKEN': LONG, 'ADMIN_PASSWORD': LONG}
 
 
 @pytest.fixture()
@@ -91,7 +91,7 @@ def host(monkeypatch, tmp_path, capsys):
     """Runs the HOST phase with a simulated environment and a sync folder of its own."""
     folder = tmp_path / 'data'; folder.mkdir()
     def call(environ, pending=None, path=folder / 'pending_responses.json'):
-        for name in ('JWT_SECRET', 'SYNC_TRIGGER_TOKEN', 'ADMIN_PASSWORD', preflight.URL_VARIABLE): monkeypatch.delenv(name, raising=False)
+        for name in (*GOOD, preflight.URL_VARIABLE): monkeypatch.delenv(name, raising=False)
         for name, value in environ.items(): monkeypatch.setenv(name, value)
         if pending is not None: path.write_text(pending, encoding='utf-8')
         output = tmp_path / f'out{len(list(tmp_path.iterdir()))}'
@@ -117,7 +117,7 @@ def test_host_with_its_own_secrets_and_nothing_pending_gives_0(host):
     ('JWT_SECRET', '', 'ausente'), ('JWT_SECRET', 'change-this-secret-in-production', 'por defecto'),
     ('JWT_SECRET', ' Replace-With-A-Long-Random-Secret ', 'por defecto'), ('JWT_SECRET', 'short-value', 'menos de 32 caracteres'),
     ('SYNC_TRIGGER_TOKEN', 'change-this-token-in-production', 'por defecto'), ('SYNC_TRIGGER_TOKEN', 'replace-with-a-long-random-secret', 'por defecto'),
-    ('SYNC_TRIGGER_TOKEN', '', 'ausente'), ('ADMIN_PASSWORD', 'admin123', 'por defecto'), ('ADMIN_PASSWORD', ' ', 'ausente')])
+    ('SYNC_TRIGGER_TOKEN', '', 'ausente'), ('SYNC_API_TOKEN', '', 'ausente'), ('SYNC_API_TOKEN', 'replace-with-a-long-random-secret', 'por defecto'), ('ADMIN_PASSWORD', 'admin123', 'por defecto'), ('ADMIN_PASSWORD', ' ', 'ausente')])
 def test_e15_default_or_missing_secrets_block_without_showing_the_value(host, name, value, state):
     code, checks, _ = host({**GOOD, name: value})
     assert code == 2 and checks['E-15']['ids'] == [name] and checks['E-15']['data'][name].startswith(state)

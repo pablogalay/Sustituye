@@ -4,7 +4,8 @@ A client that sends the optional ``Idempotency-Key`` header can retry a request 
 the same key with the same request returns the ORIGINAL response (``Idempotent-Replayed:
 true``) without running the operation again (no new absence, no emails); the same key
 with a different request is refused with 409 ``IDEMPOTENCY_KEY_REUSED``. Without the
-header nothing changes (the current frontend does not send it).
+header nothing changes. The sync service does not send the header: its key is always the
+``external_ref`` of the answer it imports (Phase 1C.3, section 5.6).
 
 Protocol, inside the business transaction (section 5.4):
 
@@ -103,6 +104,7 @@ def actor_scope(user: dict) -> str:
     role = user.get('role')
     if role == 'teacher' and user.get('teacher_id') is not None: return f"TEACHER:{int(user['teacher_id'])}"
     if role == 'admin': return 'ADMIN:' + hashlib.sha256(str(user.get('sub', '')).encode('utf-8')).hexdigest()[:32]
+    if role == 'sync': return 'SYNC'  # its key is the external reference, not the header (5.6)
     raise IdempotencyError(403, 'IDEMPOTENCY_ACTOR_UNKNOWN', 'No se puede identificar al autor de la petición.')
 
 

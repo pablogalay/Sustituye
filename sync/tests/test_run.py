@@ -21,7 +21,7 @@ FIELD_MAPPING = {
         "class_group": "Q04", "classroom": "Q05", "task_left": "Q06", "observations": "Q07",
     },
 }
-TEACHERS = [{"id": 1, "email": "ana.garcia@educa.madrid.org"}]
+TEACHERS = [{"id": 1, "email": "ana.garcia@school.local"}]
 TIMESLOTS = [{"id": 10, "weekday": "Thursday", "period_number": 3, "start_time": "11:10:00", "end_time": "12:05:00"}]
 
 
@@ -33,7 +33,7 @@ def _make_settings(tmp_path):
     settings = SimpleNamespace(
         survey_url="https://formularios.educa.madrid.org/survey",
         educamadrid_username="user", educamadrid_password="pass", survey_id="42",
-        app_api_url="https://app.example.test", admin_email="admin@school.local", admin_password="admin123",
+        app_api_url="https://app.example.test", sync_api_token="own-token",
         headless=True, data_dir=data_dir,
         pending_responses_path=data_dir / "pending_responses.json",
         imported_ids_path=data_dir / "imported_ids.json",
@@ -82,8 +82,8 @@ def test_run_happy_path_imports_complete_rows_and_persists_state(tmp_path):
     result, settings = _run_with(tmp_path, [_row()], client)
 
     assert result == {"fetched": 1, "complete": 1, "imported": 1, "pending": 0}
-    client.login.assert_called_once()
     client.create_absence.assert_called_once()
+    assert client.create_absence.call_args.args[0]["external_ref"] == "1"  # makes a repeated import harmless (5.6)
     client.close.assert_called_once()
 
     assert json.loads(settings.pending_responses_path.read_text(encoding="utf-8")) == {}
@@ -107,7 +107,6 @@ def test_run_with_zero_fetched_rows_does_not_crash(tmp_path):
 
     assert result == {"fetched": 0, "complete": 0, "imported": 0, "pending": 0}
     client.create_absence.assert_not_called()
-    client.login.assert_called_once()  # login still happens even with nothing to import
     client.close.assert_called_once()
 
 
@@ -246,12 +245,9 @@ def test_run_persists_pending_file_before_touching_the_app_api(tmp_path):
     settings = _make_settings(tmp_path)
 
     class OrderCheckingAppClient:
-        def __init__(self, base_url, admin_email, admin_password):
+        def __init__(self, base_url, token):
             on_disk = json.loads(settings.pending_responses_path.read_text(encoding="utf-8"))
             assert "1" in on_disk, "pending_responses.json must be written before the app API client is constructed"
-
-        def login(self):
-            pass
 
         def get_teachers(self):
             return TEACHERS

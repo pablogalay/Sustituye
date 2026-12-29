@@ -49,6 +49,10 @@ app=FastAPI(title='Teacher Substitution Manager',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:3000','http://localhost:5173'],allow_methods=['*'],allow_headers=['*'])
 
 
+# The whole API for the credential of the sync service (D-17): what importing an answer needs.
+SYNC_REQUESTS={('GET','/teachers'),('GET','/timeslots'),('POST','/absences')}
+
+
 @app.middleware('http')
 async def administrator_only(request:Request,call_next):
     if request.url.path in {'/auth/login','/docs','/openapi.json','/redoc'} or request.method=='OPTIONS': return await call_next(request)
@@ -56,6 +60,8 @@ async def administrator_only(request:Request,call_next):
     if not header.startswith('Bearer '): return JSONResponse(status_code=401,content={'detail':'Authentication required'})
     try: request.state.user=verify(header[7:])
     except HTTPException as error: return JSONResponse(status_code=error.status_code,content={'detail':error.detail})
+    if request.state.user.get('role')=='sync' and (request.method,request.url.path) not in SYNC_REQUESTS:
+        return JSONResponse(status_code=403,content={'detail':'La credencial del sync no permite esta operación','code':'sync_not_allowed'})
     return await call_next(request)
 
 

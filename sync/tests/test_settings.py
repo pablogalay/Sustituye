@@ -11,6 +11,7 @@ REQUIRED_VARS = {
     "EDUCAMADRID_PASSWORD": "pass123",
     "EDUCAMADRID_SURVEY_URL": "https://formularios.educa.madrid.org/survey",
     "EDUCAMADRID_SURVEY_ID": "42",
+    "SYNC_API_TOKEN": "own-token",
 }
 
 
@@ -18,7 +19,7 @@ REQUIRED_VARS = {
 def valid_env(monkeypatch):
     for name, value in REQUIRED_VARS.items():
         monkeypatch.setenv(name, value)
-    for optional in ["APP_API_URL", "ADMIN_EMAIL", "ADMIN_PASSWORD", "EDUCAMADRID_HEADLESS"]:
+    for optional in ["APP_API_URL", "EDUCAMADRID_HEADLESS"]:
         monkeypatch.delenv(optional, raising=False)
 
 
@@ -27,8 +28,8 @@ def test_settings_happy_path_uses_defaults_for_optional_vars(valid_env):
     assert settings.educamadrid_username == "user123"
     assert settings.survey_id == "42"
     assert settings.app_api_url == "http://localhost:8000"
-    assert settings.admin_email == "admin@school.local"
-    assert settings.admin_password == "admin123"
+    assert settings.sync_api_token == "own-token"
+    assert not [name for name in vars(settings) if "admin" in name]  # D-17
     assert settings.headless is True
 
 

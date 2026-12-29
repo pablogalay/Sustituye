@@ -35,12 +35,14 @@ class Actor:
 
 
 SYSTEM = Actor('SYSTEM')
+SYNC = Actor('SYNC')
 
 
 def actor_of(user: dict) -> Actor:
     """The authenticated user. An administrator has no row in ``teachers``: the label tells
     one from another without storing the address (same rule as idempotency.actor_scope)."""
     if user.get('role') == 'teacher': return Actor('TEACHER', user['teacher_id'])
+    if user.get('role') == 'sync': return SYNC
     return Actor('ADMIN', label='ADMIN:' + hashlib.sha256(str(user.get('sub') or '').encode('utf-8')).hexdigest()[:32])
 
 

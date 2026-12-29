@@ -271,3 +271,40 @@ def test_a_failure_at_commit_leaves_neither_absence_nor_key(pg_client, admin_hea
     assert error.value.orig.diag.constraint_name == 'trg_idempotency_completed'
     assert counts(app_engine) == (0, 0)
     assert emails == []
+
+
+# Phase 1C.3: the sync service (5.6, I-08) ---------------------------------------------------
+@pytest.fixture()
+def sync_headers(monkeypatch):
+    token = 'synthetic-sync-credential-0123456789'
+    monkeypatch.setenv('SYNC_API_TOKEN', token)
+    return {'Authorization': f'Bearer {token}'}
+
+
+def test_i08_an_answer_is_imported_once_even_after_its_key_expired(pg_client, admin_headers, sync_headers, pg_sessionmaker, app_engine, emails):
+    slots, teachers = seed_school(pg_sessionmaker)
+    body = {**payload(slots, teachers[0]), 'external_ref': '4711'}
+    first = pg_client.post('/absences', headers=sync_headers, json=body)
+    assert first.status_code == 201, first.text
+    assert pg_client.post('/absences', headers=sync_headers, json=body).headers['Idempotent-Replayed'] == 'true'
+    for cancel in (False, True):  # D-29: not even once cancelled
+        if cancel: assert pg_client.delete(f"/absences/{first.json()['id']}", headers=admin_headers).status_code == 204
+        with app_engine.begin() as conn: conn.execute(text('DELETE FROM idempotency_keys'))
+        again = pg_client.post('/absences', headers=sync_headers, json=body)
+        assert (again.status_code, again.json()['id']) == (200, first.json()['id']), again.text
+    assert counts(app_engine)[0] == 1
+    with app_engine.connect() as conn:
+        assert conn.execute(text('SELECT source, external_ref, status FROM absences')).all() == [('SYNC', '4711', 'CANCELLED')]
+        assert conn.execute(text("SELECT actor_type FROM operations WHERE kind = 'ABSENCE_CREATE'")).scalars().all() == ['SYNC']
+
+
+def test_simultaneous_imports_of_one_answer_are_one_absence(pg_client, sync_headers, pg_sessionmaker, app_engine, gate, emails):
+    slots, teachers = seed_school(pg_sessionmaker)
+    body, results = {**payload(slots, teachers[0]), 'external_ref': '4712'}, {}
+    first = post_in_thread(sync_headers, body, results, 'first')
+    assert gate['entered'].wait(30)
+    second = post_in_thread(sync_headers, body, results, 'second')
+    assert wait_for(lambda: lock_waiters(app_engine) >= 1), 'the second import never waited on the first one'
+    gate['release'].set(); first.join(30); second.join(30)
+    assert [results[n].status_code for n in ('first', 'second')] == [201, 201]
+    assert results['first'].json() == results['second'].json() and counts(app_engine) == (1, 1)

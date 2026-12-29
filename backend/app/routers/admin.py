@@ -1,8 +1,10 @@
 """Administrative operations: EducaMadrid sync trigger, email audit log and
 academic-year reset."""
+import logging
 import os
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from ..core.deps import require_admin
@@ -12,6 +14,7 @@ from ..models import Absence, AssignmentStatistic, EmailLog, HallwayDuty
 from ..schemas import EmailLogOut
 
 router=APIRouter()
+log=logging.getLogger('sustituye.admin')
 
 @router.post('/admin/sync-educamadrid')
 def sync_educamadrid(request:Request):
@@ -25,8 +28,11 @@ def sync_educamadrid(request:Request):
         response=httpx.post(f'{url}/run',headers={'X-Sync-Token':token},timeout=230.0)
     except httpx.RequestError:
         raise HTTPException(503,'El servicio de sincronización con EducaMadrid no está disponible ahora mismo.')
+    if response.status_code==409:
+        return JSONResponse(status_code=409,content={'detail':'Ya hay una sincronización en curso. Espera a que termine.','code':'sync_in_progress'})
     if response.status_code!=200:
-        raise HTTPException(502,f'El servicio de sincronización devolvió un error: {response.text}')
+        log.error('The sync service answered %s',response.status_code)  # its own log has the cause
+        raise HTTPException(502,'La sincronización ha fallado. El motivo está en el registro del servicio de sincronización.')
     return response.json()
 @router.get('/admin/email-logs',response_model=list[EmailLogOut])
 def email_logs(request:Request,db:Session=Depends(get_db)):

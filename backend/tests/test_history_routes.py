@@ -15,7 +15,7 @@ from sqlalchemy.pool import StaticPool
 from app.auth import hash_password
 from app.database import Base, get_db
 from app.main import app
-from app.models import Absence, Availability, DutyAssignment, HallwayDuty, Operation, RecordChange, Teacher, TimeSlot
+from app.models import Absence, Availability, DutyAssignment, HallwayDuty, IdempotencyKey, Operation, RecordChange, Teacher, TimeSlot
 from app.services.load import all_loads
 from sqlite_school import cover, open_year, recorder
 
@@ -411,3 +411,68 @@ def test_moving_an_absence_checks_the_kept_substitute_in_the_new_session(client,
     before = stored(sessions)
     assert client.put(f'/absences/{moving}', headers=admin, json=edited(date='2099-09-14', substitute_id=2)).status_code == 409
     assert stored(sessions) == before
+
+
+# ------------------------------------------------------------------ the sync service (5.6, D-17, D-29)
+SYNC_TOKEN = 'synthetic-sync-credential-0123456789'
+
+
+@pytest.fixture()
+def sync(monkeypatch):
+    monkeypatch.setenv('SYNC_API_TOKEN', SYNC_TOKEN)
+    return {'Authorization': f'Bearer {SYNC_TOKEN}'}
+
+
+def imported(client, sync, ref='101', **changes):
+    return client.post('/absences', headers=sync, json={'date': DAY, 'timeslot_id': 1, 'absent_teacher_id': 1, 'class_group': 'G', 'classroom': 'R',
+                                                        'task_left': 'x', 'external_ref': ref, **changes})
+
+
+def test_the_sync_credential_only_does_what_an_import_needs(client, admin, sync, sessions):
+    assert client.get('/teachers', headers=sync).status_code == client.get('/timeslots', headers=sync).status_code == 200
+    refused = [client.get('/absences', headers=sync), client.get('/dashboard', headers=sync), client.get('/statistics', headers=sync),
+               client.post('/admin/sync-educamadrid', headers=sync), client.delete('/absences/1', headers=sync), client.get('/me', headers=sync),
+               client.patch('/absences/1/force-assign', headers=sync, json={'substitute_id': 2})]
+    assert [r.status_code for r in refused] == [403] * len(refused)
+    assert refused[0].json()['code'] == 'sync_not_allowed'
+
+
+@pytest.mark.parametrize('configured', ['', '   ', 'short', 'replace-with-a-long-random-secret'])
+def test_without_a_real_token_there_is_no_sync_credential(client, monkeypatch, configured):
+    monkeypatch.setenv('SYNC_API_TOKEN', configured)
+    for sent in (configured, configured.strip(), 'x' * 40):
+        assert client.get('/teachers', headers={'Authorization': f'Bearer {sent}'}).status_code == 401
+
+
+def test_an_import_is_recorded_as_the_sync_service_and_repeated_without_a_second_absence(client, admin, sync, sessions):
+    first = imported(client, sync)
+    assert first.status_code == 201, first.text
+    with sessions() as db:
+        absence = db.scalars(select(Absence)).one()
+        assert (absence.source, absence.external_ref) == ('SYNC', '101')
+        assert [(o.kind, o.actor_type, o.actor_teacher_id) for o in db.scalars(select(Operation))] == [('ABSENCE_CREATE', 'SYNC', None)]
+    before = stored(sessions)
+    again = imported(client, sync)
+    assert (again.status_code, again.json()) == (201, first.json()) and again.headers['Idempotent-Replayed'] == 'true'
+    with sessions() as db: db.query(IdempotencyKey).delete(); db.commit()  # the key expires (I-08)
+    later = imported(client, sync, task_left='changed meanwhile')
+    assert (later.status_code, later.json()['id']) == (200, first.json()['id'])
+    assert stored(sessions) == before
+    assert imported(client, sync, ref='102', class_group='Other').status_code == 201
+
+
+def test_a_cancelled_import_never_comes_back(client, admin, sync, sessions):
+    absence_id = imported(client, sync).json()['id']
+    assert client.delete(f'/absences/{absence_id}', headers=admin).status_code == 204
+    for expire in (False, True):
+        if expire:
+            with sessions() as db: db.query(IdempotencyKey).delete(); db.commit()
+        assert imported(client, sync).json()['id'] == absence_id
+    with sessions() as db: assert [a.status for a in db.scalars(select(Absence))] == ['CANCELLED']
+
+
+def test_the_external_reference_belongs_to_the_sync_service(client, admin, sync, sessions):
+    assert imported(client, admin).status_code == 422
+    assert register(client, sync).status_code == 422
+    assert imported(client, sync, ref='with space').status_code == 422
+    assert stored(sessions)[0] == 0

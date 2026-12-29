@@ -9,48 +9,17 @@ from educamadrid_sync.app_client import AppClient, AppClientError
 
 
 def _client(handler) -> AppClient:
-    client = AppClient("https://app.example.test", "admin@school.local", "admin123")
+    client = AppClient("https://app.example.test", "own-token")
     client._client = httpx.Client(base_url="https://app.example.test", transport=httpx.MockTransport(handler))
     return client
 
 
-# --- login() -------------------------------------------------------------------
+# --- credential (D-17) ------------------------------------------------------------
 
 
-def test_login_success_sets_authorization_header():
-    def handler(request):
-        assert request.url.path == "/auth/login"
-        return httpx.Response(200, json={"access_token": "tok123", "token_type": "bearer"})
-
-    client = _client(handler)
-    client.login()
-    assert client._client.headers["Authorization"] == "Bearer tok123"
-
-
-@pytest.mark.parametrize("status_code", [401, 403, 500])
-def test_login_failure_raises_app_client_error(status_code):
-    def handler(request):
-        return httpx.Response(status_code, text="nope")
-
-    client = _client(handler)
-    with pytest.raises(AppClientError, match=str(status_code)):
-        client.login()
-
-
-def test_login_propagates_connection_refused():
-    def handler(request):
-        raise httpx.ConnectError("connection refused", request=request)
-
-    with pytest.raises(httpx.ConnectError):
-        _client(handler).login()
-
-
-def test_login_propagates_timeout():
-    def handler(request):
-        raise httpx.ConnectTimeout("timed out", request=request)
-
-    with pytest.raises(httpx.ConnectTimeout):
-        _client(handler).login()
+def test_every_request_carries_the_own_token_of_the_service():
+    client = AppClient("https://app.example.test", "own-token")
+    assert client._client.headers["Authorization"] == "Bearer own-token"
 
 
 # --- get_teachers() / get_timeslots() -------------------------------------------
@@ -116,10 +85,21 @@ def test_create_absence_success_returns_body():
 @pytest.mark.parametrize("status_code", [409, 422, 500, 502])
 def test_create_absence_failure_raises_app_client_error(status_code):
     def handler(request):
-        return httpx.Response(status_code, text="rejected")
+        return httpx.Response(status_code, json={"detail": "rejected", "code": "SOME_CODE"})
 
-    with pytest.raises(AppClientError, match="rejected"):
+    with pytest.raises(AppClientError, match="rejected") as error:
         _client(handler).create_absence({})
+    assert (error.value.status, error.value.code) == (status_code, "SOME_CODE")
+
+
+def test_create_absence_failure_without_json_does_not_quote_the_body():
+    with pytest.raises(AppClientError) as error:
+        _client(lambda request: httpx.Response(502, text="<html>secret</html>")).create_absence({})
+    assert error.value.status == 502 and error.value.code is None and "secret" not in str(error.value)
+
+
+def test_create_absence_accepts_one_already_imported():
+    assert _client(lambda request: httpx.Response(200, json={"id": 7})).create_absence({}) == {"id": 7}
 
 
 def test_create_absence_propagates_dropped_connection_mid_transfer():

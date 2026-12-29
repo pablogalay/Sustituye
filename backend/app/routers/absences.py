@@ -1,6 +1,7 @@
 """Absences and their substitutes: registration, automatic and manual assignment,
 cascading reassignment, edits, cancellation and listing. Every change is one operation of
 the permanent history (Phase 1C.2), written by services.operations and services.commitments."""
+import logging
 from datetime import date
 from types import SimpleNamespace
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -20,6 +21,7 @@ from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlappin
 from ..services import assign_hallway_duties, assign_manually, assign_substitute, lock_candidates, lock_sessions, refill, send_absence_updated_email, send_substitution_cancelled_email, send_substitution_email
 
 router=APIRouter()
+log=logging.getLogger('sustituye.absences')
 
 # AUD-03: the date and session to lock are read before holding any lock, so another request
 # may move the absence in between; the lock held would then not protect the row.
@@ -108,19 +110,32 @@ def delete_absence(absence_id:int,request:Request,db:Session=Depends(get_db)):
 def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db)):
     user=request.state.user
     if user.get('role') == 'teacher' and payload.absent_teacher_id != user.get('teacher_id'): raise HTTPException(403,'Teachers can only register their own absence')
+    from_sync=user.get('role')=='sync'
+    if from_sync!=(payload.external_ref is not None):
+        raise HTTPException(422,'external_ref is required from the sync service, and only accepted from it')
     group_name=payload.class_group.strip(); classroom_name=payload.classroom.strip()
     if not group_name or not classroom_name: raise HTTPException(422,'Group and classroom are required')
     # Phase 1C.0a: optional Idempotency-Key. The claim is the first statement of the
     # transaction, before any lock (design v3, 5.4). A repeated request answers the
     # original response here, without writing anything nor sending any email.
     owned=None
-    key=idempotency.parse_key(request.headers.get(idempotency.HEADER))
+    key=payload.external_ref if from_sync else idempotency.parse_key(request.headers.get(idempotency.HEADER))
     if key is not None:
         scope=idempotency.actor_scope(user)
-        request_hash=idempotency.fingerprint('POST',idempotency.ROUTE_CREATE_ABSENCE,{},payload.model_dump(mode='json'),scope)
+        request_hash=idempotency.fingerprint('POST',idempotency.ROUTE_CREATE_ABSENCE,{},payload.model_dump(mode='json',exclude={'external_ref'}),scope)
         outcome=idempotency.claim(db,scope=scope,route=idempotency.ROUTE_CREATE_ABSENCE,key=key,request_hash=request_hash)
         if isinstance(outcome,idempotency.Replay): return idempotency.replay_response(outcome)
         owned=outcome
+    if from_sync:
+        # The key is deleted after a while; the absence keeps its reference for ever, cancelled
+        # or not (D-29). Every import claims the key first, so nobody else is importing this one.
+        imported=db.scalar(select(Absence).where(Absence.source=='SYNC',Absence.external_ref==payload.external_ref))
+        if imported is not None:
+            body=AbsenceOut.model_validate(imported).model_dump(mode='json')
+            idempotency.complete(db,owned,200,body,operation_id=imported.created_operation_id)
+            db.commit()
+            log.info('SYNC_ALREADY_IMPORTED external_ref=%s absence=%s',payload.external_ref,imported.id)
+            return JSONResponse(status_code=200,content=body)
     # Phase 1B.1: the date must fall on the session's weekday and never at a weekend.
     require_session(db,payload.date,payload.timeslot_id)
     lock_sessions(db,(payload.date,payload.timeslot_id))
@@ -144,7 +159,7 @@ def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db))
     recorder=Recorder(db,'ABSENCE_CREATE',actor_of(user))
     released=make_teacher_available_for(db,recorder,payload.absent_teacher_id,payload.date,payload.timeslot_id,'TEACHER_ABSENT')
     absence=Absence(date=payload.date,timeslot_id=payload.timeslot_id,absent_teacher_id=payload.absent_teacher_id,class_group_id=group.id,classroom_id=classroom.id,task_left=payload.task_left,observations=payload.observations,
-                    status='ACTIVE',source='MANUAL',created_operation_id=recorder.id)
+                    status='ACTIVE',source='SYNC' if from_sync else 'MANUAL',external_ref=payload.external_ref,created_operation_id=recorder.id)
     db.add(absence); db.flush()
     recorder.created(absence)
     # Resolved before picking a substitute for the new absence itself so it doesn't

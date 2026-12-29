@@ -17,11 +17,15 @@ de EducaMadrid, y expone un pequeño endpoint HTTP (`POST /run`) para dispararlo
    EDUCAMADRID_SURVEY_URL=https://formularios.educa.madrid.org/index.php/admin/survey/sa/view/surveyid/266389
    EDUCAMADRID_SURVEY_ID=266389
    SYNC_TRIGGER_TOKEN=un-secreto-largo-y-aleatorio
+   SYNC_API_TOKEN=otro-secreto-distinto-de-32-caracteres-o-mas
    ```
 
    `SYNC_TRIGGER_TOKEN` es un secreto compartido entre `api` y `sync`: solo la propia
-   aplicación (autenticada como administrador) puede disparar una ejecución. La API propia
-   se autentica reutilizando `ADMIN_EMAIL`/`ADMIN_PASSWORD`, ya presentes en el `.env` raíz.
+   aplicación (autenticada como administrador) puede disparar una ejecución.
+   `SYNC_API_TOKEN` es la credencial con la que `sync` entra en la API: solo permite leer el
+   profesorado y las sesiones y registrar ausencias. Debe tener al menos 32 caracteres; sin
+   ella la API rechaza las importaciones. El contenedor ya no recibe la contraseña del
+   administrador ni el resto del `.env`: `docker-compose.yml` le pasa solo estas variables.
    `APP_API_URL` no hace falta tocarlo: `docker-compose.yml` lo apunta automáticamente a
    `http://api:8000` (la red interna de Docker).
 
@@ -107,6 +111,14 @@ pytest sync/tests
 
 Cubren `mapping.py` y `state_store.py` con datos de ejemplo, sin necesidad de red ni
 credenciales.
+
+## Repeticiones y ejecuciones simultáneas
+
+- Cada respuesta se envía con su identificador de LimeSurvey (`external_ref`). Si una ejecución
+  cae después de que la API la registre, la siguiente recibe la misma ausencia y no crea otra.
+- Una ausencia importada y después anulada en la aplicación no se vuelve a importar (D-29).
+- Solo hay una ejecución a la vez: si el botón y la tarea programada coinciden, la segunda
+  recibe un 409 y no hace nada.
 
 ## Seguridad
 

@@ -52,8 +52,7 @@ def run() -> dict:
     pending = state_store.drop_malformed_rows(pending)
     state_store.save_pending(settings.pending_responses_path, pending)
 
-    client = AppClient(settings.app_api_url, settings.admin_email, settings.admin_password)
-    client.login()
+    client = AppClient(settings.app_api_url, settings.sync_api_token)
     teacher_lookup = mapping.build_teacher_lookup(client.get_teachers())
     timeslot_lookup = mapping.build_timeslot_lookup(client.get_timeslots())
 
@@ -62,7 +61,9 @@ def run() -> dict:
     for response_id, row in list(pending.items()):
         try:
             payload = mapping.map_response_to_absence(row, field_mapping, teacher_lookup, timeslot_lookup)
-            client.create_absence(payload)
+            # The API uses it as the idempotency key: if this run dies between its answer and the
+            # ledger below, the next one gets the same absence instead of a second one (5.6).
+            client.create_absence({**payload, "external_ref": response_id})
         except (mapping.MappingError, AppClientError) as exc:
             logger.warning("Leaving response %s pending: %s", response_id, exc)
             error_count += 1

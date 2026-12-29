@@ -1,34 +1,23 @@
-import logging
-
 import httpx
-
-logger = logging.getLogger(__name__)
 
 
 class AppClientError(RuntimeError):
-    pass
+    """The API answered and refused. ``status`` and ``code`` classify it; the message is the
+    one the API wrote for people."""
+
+    def __init__(self, message: str, status: int | None = None, code: str | None = None) -> None:
+        super().__init__(message)
+        self.status, self.code = status, code
 
 
 class AppClient:
     """Thin client for the Teacher Substitution Manager API (backend/app/main.py).
-    Authenticates once as the configured administrator and reuses the same
-    workflow (POST /absences) the frontend uses, so substitute assignment and
-    email notification logic in backend/app/services.py is not duplicated here."""
+    Uses the sync service's own credential (D-17), which only reads teachers and sessions and
+    registers absences, and the same workflow (POST /absences) the frontend uses, so
+    substitute assignment and email notification logic is not duplicated here."""
 
-    def __init__(self, base_url: str, admin_email: str, admin_password: str, timeout: float = 15.0) -> None:
-        self._client = httpx.Client(base_url=base_url, timeout=timeout)
-        self._admin_email = admin_email
-        self._admin_password = admin_password
-
-    def login(self) -> None:
-        response = self._client.post(
-            "/auth/login", json={"email": self._admin_email, "password": self._admin_password}
-        )
-        if response.status_code != 200:
-            raise AppClientError(f"Could not authenticate against the app API: {response.status_code} {response.text}")
-        token = response.json()["access_token"]
-        self._client.headers["Authorization"] = f"Bearer {token}"
-        logger.info("Authenticated against the app API as %s", self._admin_email)
+    def __init__(self, base_url: str, token: str, timeout: float = 15.0) -> None:
+        self._client = httpx.Client(base_url=base_url, timeout=timeout, headers={"Authorization": f"Bearer {token}"})
 
     def get_teachers(self) -> list[dict]:
         response = self._client.get("/teachers")
@@ -41,9 +30,18 @@ class AppClient:
         return response.json()
 
     def create_absence(self, payload: dict) -> dict:
+        """201: registered. 200: it already was, by an earlier attempt with the same
+        ``external_ref`` (maybe cancelled since: it is not registered again, D-29)."""
         response = self._client.post("/absences", json=payload)
-        if response.status_code != 201:
-            raise AppClientError(f"Could not create absence: {response.status_code} {response.text}")
+        if response.status_code not in (200, 201):
+            try:
+                body = response.json()
+            except ValueError:
+                body = {}
+            detail = body.get("detail") if isinstance(body, dict) else None
+            code = body.get("code") if isinstance(body, dict) else None
+            raise AppClientError(f"Could not create absence: {response.status_code} {detail if isinstance(detail, str) else ''}".rstrip(),
+                                 response.status_code, code)
         return response.json()
 
     def close(self) -> None:

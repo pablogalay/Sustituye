@@ -378,7 +378,13 @@ def test_sync_educamadrid_relays_non_200_as_502(monkeypatch):
     monkeypatch.setattr('app.routers.admin.httpx.post', lambda url, headers=None, timeout=None: FakeResponse())
     response = client.post('/admin/sync-educamadrid', headers=admin_headers())
     assert response.status_code == 502
-    assert 'upstream sync service exploded' in response.json()['detail']
+    assert 'exploded' not in response.text  # it may quote answers or addresses: only in the log of the service
+
+
+def test_sync_educamadrid_says_that_another_run_is_in_progress(monkeypatch):
+    monkeypatch.setattr('app.routers.admin.httpx.post', lambda url, headers=None, timeout=None: httpx.Response(409, json={'detail': 'x'}))
+    response = client.post('/admin/sync-educamadrid', headers=admin_headers())
+    assert (response.status_code, response.json()['code']) == (409, 'sync_in_progress')
 
 
 @pytest.mark.parametrize('exception', [httpx.ConnectTimeout('timed out'), httpx.ConnectError('refused'), httpx.ReadTimeout('read timed out')])

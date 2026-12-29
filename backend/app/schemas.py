@@ -33,7 +33,10 @@ class AvailabilityEntryIn(BaseModel):
 class AvailabilityIn(BaseModel):
     teacher_id: int
     entries: list[AvailabilityEntryIn]
-class AbsenceIn(BaseModel): date:date; timeslot_id:int; absent_teacher_id:int; class_group:str; classroom:str; task_left:str; observations:str|None=None
+class AbsenceIn(BaseModel):
+    date:date; timeslot_id:int; absent_teacher_id:int; class_group:str; classroom:str; task_left:str; observations:str|None=None
+    # Only the sync service sends it, and always: the id of the LimeSurvey answer (design 5.6).
+    external_ref: Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9._:-]{1,64}$')] | None = None
 # Why an administrator corrects something already past: kept with the operation.
 Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 class AbsenceManualAssignIn(BaseModel): substitute_id: int; reason: Reason | None = None

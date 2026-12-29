@@ -61,6 +61,7 @@ LOWER = 'posible corrección manual; revisar'
 # Values published in this repository (docker-compose.yml, .env.example, sync/README.md).
 PUBLIC_VALUES = {
     'SYNC_TRIGGER_TOKEN': frozenset({'change-this-token-in-production', 'replace-with-a-long-random-secret', 'un-secreto-largo-y-aleatorio'}),
+    'SYNC_API_TOKEN': frozenset({'replace-with-a-long-random-secret'}),  # Phase 1C.3 (D-17)
     'ADMIN_PASSWORD': frozenset({'admin123'}),
 }
 
