@@ -76,10 +76,7 @@ def populated(pg_engine):
         need = absence(conn, day, slot, ids['t'][0], source='MANUAL')
         opened = operation(conn)
         assign(conn, opened, ids['t'][1], absence_id=need)
-        conn.execute(text('UPDATE absences SET substitute_teacher_id = :t WHERE id = :i'), {'t': ids['t'][1], 'i': need})
         conn.execute(text('UPDATE assignment_statistics SET assignment_count = assignment_count + 1 WHERE teacher_id = :t AND timeslot_id = :s'), {'t': ids['t'][1], 's': slot})
-        conn.execute(text("INSERT INTO record_changes (operation_id, entity_type, entity_id, action, \"after\") VALUES (:o, 'ABSENCE', :i, 'CREATE', '{\"synthetic\": true}')"),
-                     {'o': opened, 'i': need})
         conn.execute(text("INSERT INTO idempotency_keys (actor_scope, route, key, request_hash, operation_id, response_status, response_body, completed_at) "
                           "VALUES ('admin', 'POST /absences', 'synthetic', repeat('a', 64), :o, 201, '{\"id\": 1}', now())"), {'o': opened})
     yield pg_engine

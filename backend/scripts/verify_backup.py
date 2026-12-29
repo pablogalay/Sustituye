@@ -161,11 +161,13 @@ CHECKS = {
     },
     'hallway_posts': {
         'ck_hallway_posts_status': lambda r: _in(r['status'], 'ACTIVE', 'CANCELLED'),
+        'ck_hallway_posts_source_present': lambda r: r['source'] is not None,  # 015
         'ck_hallway_posts_source': lambda r: _in(r['source'], 'GENERATED', 'LEGACY'),
     },
     'absences': {
         'ck_absences_status': lambda r: _in(r['status'], 'ACTIVE', 'CANCELLED'),
         'ck_absences_source': lambda r: _in(r['source'], 'MANUAL', 'SYNC', 'LEGACY'),
+        'ck_absences_source_present': lambda r: r['source'] is not None,  # 015
         'ck_absences_cancellation': lambda r: r['status'] != 'CANCELLED' or r['cancelled_operation_id'] is not None,
         'ck_absences_not_self_replacing': lambda r: r.get('replaces_absence_id') is None or r['replaces_absence_id'] != r['id'],  # 015: absent before it
     },

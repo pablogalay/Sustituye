@@ -1,5 +1,5 @@
 """Migration 015_projection_and_ledgers on a real PostgreSQL 16 (Phase 1C.2): the rules of the
-needs and of the ledgers (design 1.6, 1.8, 3.5, 7.3, 7.5). Synthetic data only.
+needs and of the ledgers (design 1.6, 1.8, 3.5, 6.4, 7.3, 7.5). Synthetic data only.
 
 The projection is in test_projection_pg.py; the reversibility of 015 in test_migrations.py.
 """
@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from sqlalchemy import text
 
-from .history_helpers import absence, assign, close, one, operation, post
+from .history_helpers import absence, assign, cancel_post, change_absence, close, one, operation, post, record
 from .test_guard_hardening_pg import in_background, wait_until_blocked
 from .test_intervals_pg import MONDAY, RESTRICT, refused, school
 
@@ -22,6 +22,7 @@ def run(conn, sql, **params):
 
 def cancel_absence(conn, need, op):
     run(conn, "UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i", o=op, i=need)
+    record(conn, op, 'ABSENCE', need, 'CANCEL')
 
 
 # ------------------------------------------------------------------ 7.3: operations.txid
@@ -78,7 +79,7 @@ def test_d08_a_cancelled_need_cannot_keep_a_live_assignment(clean_db):
         assign(conn, operation(conn), t[1], absence_id=need)
         assign(conn, operation(conn), t[2], post_id=corridor)
     refused(clean_db, lambda c: cancel_absence(c, need, operation(c, 'ABSENCE_CANCEL', 'ADMIN')), *CANCELLED_LIVE)
-    refused(clean_db, lambda c: run(c, "UPDATE hallway_posts SET status = 'CANCELLED' WHERE id = :i", i=corridor), *CANCELLED_LIVE)
+    refused(clean_db, lambda c: cancel_post(c, corridor), *CANCELLED_LIVE)
 
 
 @pytest.mark.parametrize('first', ['cancellation', 'assignment'])
@@ -106,7 +107,7 @@ def test_a_cancelled_need_is_never_reactivated(clean_db):
     with clean_db.begin() as conn:
         need, corridor = absence(conn, MONDAY, p1, t[0]), post(conn, MONDAY, p1)
         cancel_absence(conn, need, operation(conn, 'ABSENCE_CANCEL', 'ADMIN'))
-        run(conn, "UPDATE hallway_posts SET status = 'CANCELLED' WHERE id = :i", i=corridor)
+        cancel_post(conn, corridor)
     for table, row in (('absences', need), ('hallway_posts', corridor)):
         for status in ('ACTIVE', None):
             refused(clean_db, lambda c: run(c, f'UPDATE {table} SET status = :s WHERE id = :i', s=status, i=row), RESTRICT, 'ck_need_reactivation')
@@ -170,3 +171,86 @@ def test_the_view_of_the_models_is_the_view_of_the_migration(clean_db):
 def test_the_application_and_diagnostics_roles_read_the_view(clean_db, app_engine):
     with app_engine.connect() as conn: assert loads(conn) == {}
     with clean_db.connect() as conn: assert one(conn, "SELECT has_table_privilege('sustituye_diag', 'v_teacher_load', 'SELECT')") is True
+
+
+# ------------------------------------------------------------------ the old columns are never written directly
+
+PROJECTED = (RESTRICT, 'ck_need_projected_columns')
+UNRECORDED = (CHECK, 'ck_need_recorded')
+
+
+@pytest.mark.parametrize('sql', [
+    'UPDATE absences SET substitute_teacher_id = :t', 'UPDATE hallway_posts SET teacher_id = :t', 'UPDATE hallway_posts SET weight = 2',
+    "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,source,substitute_teacher_id) "
+    "SELECT date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,'y','MANUAL',:t FROM absences",
+    "INSERT INTO hallway_posts (date,timeslot_id,post,source,teacher_id) SELECT date,timeslot_id,'FIRST','GENERATED',:t FROM hallway_posts",
+])
+def test_not_even_the_owner_writes_a_projected_column(clean_db, sql):
+    """The application has no privilege on them (6.3); this stops a script run as the owner."""
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn: absence(conn, MONDAY, p1, t[0]); post(conn, MONDAY, p1)
+    refused(clean_db, lambda c: run(c, sql, **({'t': t[1]} if ':t' in sql else {})), *PROJECTED)
+
+
+def test_a_write_that_leaves_them_as_they_are_is_accepted(clean_db):
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        need = absence(conn, MONDAY, p1, t[0]); assign(conn, operation(conn), t[1], absence_id=need)
+    with clean_db.begin() as conn: change_absence(conn, need, task_left='y', substitute_teacher_id=t[1])
+    with clean_db.connect() as conn: assert one(conn, 'SELECT substitute_teacher_id FROM absences WHERE id = :i', i=need) == t[1]
+
+
+# ------------------------------------------------------------------ 7.3: every change of a need is recorded
+
+INSERT_ABSENCE = ("INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,source,created_operation_id) "
+                  "VALUES (:d,:s,:t,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'x','MANUAL',:o) RETURNING id")
+
+
+def test_a_new_absence_needs_its_operation_and_its_record(clean_db):
+    (p1, _), t = school(clean_db)
+    values = {'d': MONDAY, 's': p1, 't': t[0]}
+    refused(clean_db, lambda c: run(c, INSERT_ABSENCE, o=None, **values), *UNRECORDED)
+    refused(clean_db, lambda c: run(c, INSERT_ABSENCE, o=operation(c), **values), *UNRECORDED)  # the operation alone
+    def of_another_operation(c): record(c, operation(c), 'ABSENCE', one(c, INSERT_ABSENCE, o=operation(c), **values))
+    refused(clean_db, of_another_operation, *UNRECORDED)
+    with clean_db.begin() as conn: earlier = operation(conn)
+    def of_an_earlier_transaction(c): record(c, earlier, 'ABSENCE', one(c, INSERT_ABSENCE, o=earlier, **values))
+    refused(clean_db, of_an_earlier_transaction, *UNRECORDED)
+    with clean_db.begin() as conn: absence(conn, MONDAY, p1, t[0])
+
+
+def test_a_new_corridor_post_needs_the_operation_that_generated_it(clean_db):
+    (p1, _), _ = school(clean_db)
+    insert = "INSERT INTO hallway_posts (date,timeslot_id,post,source,generated_operation_id) VALUES (:d,:s,'GROUND','GENERATED',:o)"
+    with clean_db.begin() as conn: earlier = operation(conn, 'HALLWAY_GENERATE')
+    for op in (None, earlier): refused(clean_db, lambda c: run(c, insert, d=MONDAY, s=p1, o=op), *UNRECORDED)
+    with clean_db.begin() as conn: post(conn, MONDAY, p1)
+
+
+@pytest.mark.parametrize('change', ["task_left = 'y'", "observations = 'y'", 'timeslot_id = :other', 'absent_teacher_id = :who'])
+def test_a_change_of_an_absence_without_its_record_is_refused(clean_db, change):
+    (p1, p2), t = school(clean_db)
+    with clean_db.begin() as conn: need = absence(conn, MONDAY, p1, t[0])
+    values = {'i': need, **({'other': p2} if ':other' in change else {}), **({'who': t[3]} if ':who' in change else {})}
+    refused(clean_db, lambda c: run(c, f'UPDATE absences SET {change} WHERE id = :i', **values), *UNRECORDED)
+    with clean_db.begin() as conn:
+        run(conn, f'UPDATE absences SET {change} WHERE id = :i', **values)
+        record(conn, operation(conn, 'ABSENCE_UPDATE', 'ADMIN'), 'ABSENCE', need, 'UPDATE')
+
+
+def test_a_cancellation_without_its_record_is_refused(clean_db):
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn: need, corridor = absence(conn, MONDAY, p1, t[0]), post(conn, MONDAY, p1)
+    refused(clean_db, lambda c: run(c, "UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i",
+                                    o=operation(c, 'ABSENCE_CANCEL', 'ADMIN'), i=need), *UNRECORDED)
+    refused(clean_db, lambda c: run(c, "UPDATE hallway_posts SET status = 'CANCELLED' WHERE id = :i", i=corridor), *UNRECORDED)
+
+
+@pytest.mark.parametrize('table', ['absences', 'hallway_posts'])
+def test_a_need_always_has_a_source(clean_db, table):
+    (p1, _), t = school(clean_db)
+    def without(c):
+        need = absence(c, MONDAY, p1, t[0], source=None) if table == 'absences' else run(
+            c, "INSERT INTO hallway_posts (date,timeslot_id,post) VALUES (:d,:s,'GROUND')", d=MONDAY, s=p1)
+        return need
+    refused(clean_db, without, CHECK, f'ck_{table}_source_present')

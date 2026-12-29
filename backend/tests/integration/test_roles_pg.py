@@ -15,6 +15,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
+from . import history_helpers as need_helpers
 from .conftest import BACKEND_DIR, role_url, run_alembic
 
 DENIED = '42501'  # insufficient_privilege
@@ -137,11 +138,8 @@ def test_columns_set_by_before_triggers_need_no_privilege(school, app_engine):
     application role has no privilege on them."""
     slot, teachers = school
     with app_engine.begin() as conn:
-        absence = conn.execute(text(
-            "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,created_at) "
-            "VALUES (:d,:s,:t,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'x',now()) RETURNING id"),
-            {'d': MONDAY, 's': slot, 't': teachers[0]}).scalar()
-        conn.execute(text("UPDATE absences SET task_left = 'y' WHERE id = :id"), {'id': absence})
+        absence = need_helpers.absence(conn, MONDAY, slot, teachers[0])
+        need_helpers.change_absence(conn, absence, task_left='y')
         updated_at = conn.execute(text('SELECT updated_at FROM absences WHERE id = :id'), {'id': absence}).scalar()
     assert updated_at is not None
 

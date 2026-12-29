@@ -111,6 +111,10 @@ def test_the_backfilled_history_already_agrees_and_015_refuses_a_database_that_d
     with pg_engine.begin() as conn:
         assert one(conn, 'SELECT version_num FROM alembic_version') == '014_assignment_intervals'
         conn.execute(text('UPDATE absences SET substitute_teacher_id = NULL WHERE id = :i'), {'i': drift})
+        unknown = absence(conn, FUTURE + timedelta(days=14), legacy_school['slots'][0], legacy_school['t'][0], source=None)
+    with pytest.raises(subprocess.CalledProcessError) as error: run_alembic('upgrade', 'head')
+    assert '1 need(s) without source' in error.value.stderr and f'absences {unknown}' in error.value.stderr, error.value.stderr
+    with pg_engine.begin() as conn: conn.execute(text("UPDATE absences SET source = 'MANUAL' WHERE id = :i"), {'i': unknown})
     run_alembic('upgrade', 'head')
 
 

@@ -10,6 +10,7 @@ from sqlalchemy.exc import OperationalError
 from app.models import Absence, HallwayDuty
 from app.services import assign_substitute, ensure_hallway_duties_for_date, lock_sessions
 from app.services.operations import SYSTEM, Recorder
+from .history_helpers import absence, change_absence
 from .helpers import seed_school
 
 DAY = date(2099, 9, 7)  # a Monday
@@ -20,7 +21,7 @@ def test_candidate_rows_stay_locked_until_the_assigning_transaction_ends(clean_d
     wants the same rows cannot read them for update until the first one finishes."""
     slots, teachers = seed_school(pg_sessionmaker, teachers=2)
     with pg_sessionmaker() as first:
-        absence = Absence(date=DAY, timeslot_id=slots['Monday'], absent_teacher_id=teachers[0], class_group_id=1, classroom_id=1, task_left='x')
+        absence = Absence(date=DAY, timeslot_id=slots['Monday'], absent_teacher_id=teachers[0], class_group_id=1, classroom_id=1, task_left='x', source='MANUAL')
         first.add(absence); first.flush()
         assert assign_substitute(first, Recorder(first, 'AUTO_ASSIGN', SYSTEM), absence) == teachers[1]
 
@@ -92,8 +93,7 @@ def test_an_absence_moved_before_the_lock_is_obtained_answers_409(pg_client, adm
     with clean_db.begin() as conn:
         second = conn.execute(text("INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Monday',2,'09:20','10:15') RETURNING id")).scalar()
     with pg_sessionmaker() as db:
-        absence = Absence(date=DAY, timeslot_id=slots['Monday'], absent_teacher_id=teachers[0], class_group_id=1, classroom_id=1, task_left='original')
-        db.add(absence); db.commit(); absence_id = absence.id
+        absence_id = absence(db.connection(), DAY, slots['Monday'], teachers[0], task='original'); db.commit()
     old = (DAY, slots['Monday'])
     new = (date(2099, 9, 14), slots['Monday']) if moved == 'date' else (DAY, second)
 
@@ -115,7 +115,7 @@ def test_an_absence_moved_before_the_lock_is_obtained_answers_409(pg_client, adm
     with ThreadPoolExecutor(max_workers=1) as pool:
         with app_sessionmaker() as other:  # closed (rolled back) before the pool waits, so a failure cannot hang
             lock_sessions(other, old, new)
-            other.execute(text('UPDATE absences SET date = :d, timeslot_id = :s WHERE id = :id'), {'d': new[0], 's': new[1], 'id': absence_id})
+            change_absence(other.connection(), absence_id, date=new[0], timeslot_id=new[1])
             pending = pool.submit(request)
             assert has_read.wait(timeout=30), 'the request never reached the lock'
             other.commit()

@@ -22,7 +22,7 @@ from app.backup_format import sha256_of
 from scripts import extract_delta
 
 from .conftest import role_url
-from .history_helpers import absence, assign, close, one, operation, seed_people, year
+from .history_helpers import absence, assign, close, one, operation, record, seed_people, year
 from .test_history_backfill import FUTURE
 from .test_history_compat import history_state
 
@@ -39,8 +39,7 @@ def timeline(clean_db):
         quiet_need = absence(conn, FUTURE + timedelta(days=7), slots[0], people[2], source='MANUAL')
         quiet_assignment = assign(conn, old_op, people[3], absence_id=quiet_need)
         to_cancel = absence(conn, FUTURE + timedelta(days=14), slots[1], people[4], source='MANUAL')
-        old_change = one(conn, "INSERT INTO record_changes (operation_id, entity_type, entity_id, action, \"after\") "
-                               "VALUES (:o, 'ABSENCE', :i, 'CREATE', '{\"synthetic\": true}') RETURNING id", o=old_op, i=old_need)
+        old_change = one(conn, "SELECT id FROM record_changes WHERE entity_type = 'ABSENCE' AND entity_id = :i", i=old_need)
         old_admin_op = operation(conn, 'LOAD_ADJUSTMENT', 'ADMIN', 'synthetic')
         old_adjustment = one(conn, "INSERT INTO load_adjustments (academic_year_id, teacher_id, activity_type, amount, kind, operation_id) "
                                    "VALUES (:y, :t, 'HALLWAY', 1.0, 'MANUAL', :o) RETURNING id", y=year_id, t=people[5], o=old_admin_op)
@@ -53,6 +52,7 @@ def timeline(clean_db):
         new_need = one(conn, "INSERT INTO absences (date, timeslot_id, absent_teacher_id, class_group_id, classroom_id, task_left, source, external_ref, created_operation_id) "
                              "VALUES (:d, :s, :t, (SELECT min(id) FROM class_groups), (SELECT min(id) FROM classrooms), 'tarea nueva', 'SYNC', 'resp-0042', :o) RETURNING id",
                        d=FUTURE, s=slots[1], t=people[2], o=new_op)
+        new_record = record(conn, new_op, 'ABSENCE', new_need)
         new_assignment = assign(conn, new_op, people[3], absence_id=new_need)
         close_op = operation(conn)
         close(conn, old_assignment, 'RELEASED', close_op, end_reason='ABSENCE_CHANGED')
@@ -66,7 +66,7 @@ def timeline(clean_db):
         new_mail = one(conn, "INSERT INTO email_logs (recipient_email, subject, status) VALUES ('despues@x.test', 'Aviso posterior', 'SUCCESS') RETURNING id")
     expected = {
         'operations': {new_op, close_op, cancel_op, admin_op},
-        'record_changes': {new_change},
+        'record_changes': {new_record, new_change},
         'absences': {new_need, to_cancel, old_need},  # old_need: its projected substitute was released
         'duty_assignments': {new_assignment, old_assignment},
         'load_adjustments': {new_adjustment},

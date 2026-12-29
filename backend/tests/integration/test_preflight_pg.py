@@ -68,7 +68,8 @@ class School:
                              'u': self.t[substitute] if substitute else None}).scalar()
 
     def post(self, conn, day, weekday, period, post, teacher=None, weight=1.0):
-        return conn.execute(text(f'INSERT INTO {self.hallway} (date, timeslot_id, post, teacher_id, weight) VALUES (:d, :s, :p, :t, :w) RETURNING id'),
+        column, value = (', source', ", 'LEGACY'") if self.hallway == 'hallway_posts' else ('', '')  # NOT NULL since 015
+        return conn.execute(text(f'INSERT INTO {self.hallway} (date, timeslot_id, post, teacher_id, weight{column}) VALUES (:d, :s, :p, :t, :w{value}) RETURNING id'),
                             {'d': day, 's': self.slots[weekday, period], 'p': post, 't': self.t[teacher] if teacher else None, 'w': weight}).scalar()
 
     def counter(self, conn, teacher, weekday, period, count):
@@ -382,8 +383,16 @@ def test_e12_also_looks_at_the_real_intervals_of_duty_assignments(migrated, run,
 
 
 def test_e16_a_record_without_source(migrated, run):
-    add_posts(migrated, None, 'GROUND')
-    report = run('POST', code=2)
+    """Since 015 a CHECK refuses it: only a schema altered by hand can hold one."""
+    try:
+        with admin_engine().begin() as conn: conn.execute(text('ALTER TABLE hallway_posts DROP CONSTRAINT ck_hallway_posts_source_present'))
+        add_posts(migrated, None, 'GROUND')
+        report = run('POST', code=2)
+    finally:
+        with admin_engine().begin() as conn:
+            conn.execute(text('SET LOCAL session_replication_role = replica'))
+            conn.execute(text("UPDATE hallway_posts SET source = 'GENERATED' WHERE source IS NULL"))
+            conn.execute(text('ALTER TABLE hallway_posts ADD CONSTRAINT ck_hallway_posts_source_present CHECK (source IS NOT NULL)'))
     assert report['detected'] == {'E-16'} and report['by_code']['E-16']['count'] == 1
 
 

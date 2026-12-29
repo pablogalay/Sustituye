@@ -223,7 +223,7 @@ def test_partial_overlap_with_a_legacy_record_blocks_new_activities(clean_db, pg
     with pg_sessionmaker() as db:
         free = {t.id for t, _ in _free_teachers(db, MONDAY, p2)}
         assert teachers[1] not in free and teachers[2] in free
-        need = Absence(date=MONDAY, timeslot_id=p2, absent_teacher_id=teachers[0], class_group_id=1, classroom_id=1, task_left='x')
+        need = Absence(date=MONDAY, timeslot_id=p2, absent_teacher_id=teachers[0], class_group_id=1, classroom_id=1, task_left='x', source='MANUAL')
         db.add(need); db.flush()
         assert assign_substitute(db, Recorder(db, 'AUTO_ASSIGN', SYSTEM), need) not in (None, teachers[1])
         db.rollback()
@@ -360,7 +360,7 @@ def test_history_check_separates_legacy_anomalies_from_current_conflicts(clean_d
     assert sum(len(rows) for name, rows in legacy.items() if 'data errors' in name) == 1
     assert sum(len(rows) for name, rows in legacy.items() if 'working while absent' in name) == 1
     # the same conflict on a record written after the migration is an integrity failure
-    insert_legacy(clean_db, [("INSERT INTO hallway_posts (date,timeslot_id,post,teacher_id) VALUES (:d,:s,'FIRST',:t)",
+    insert_legacy(clean_db, [("INSERT INTO hallway_posts (date,timeslot_id,post,teacher_id,source) VALUES (:d,:s,'FIRST',:t,'GENERATED')",
                               {'d': MONDAY, 's': slots['Monday'], 't': teachers[1]})])
     with clean_db.connect() as conn:
         failures, _ = run(conn)

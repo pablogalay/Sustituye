@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from .history_helpers import absence, assign, close, one, operation, post, seed_people, year
+from .history_helpers import absence, assign, change_absence, close, one, operation, post, seed_people, year
 from .test_history_backfill import FUTURE
 
 # Mondays (the sessions of seed_people are Monday ones) still to come: since 013 (D-14) an
@@ -88,7 +88,7 @@ def test_records_cannot_move_into_or_out_of_a_closed_year(world):
     a = accepted(world.engine, lambda c: absence(c, '2026-05-04', world.slots[0], world.teachers[0]))
     refused(world.engine, lambda c: c.execute(text("UPDATE absences SET date=:d WHERE id=:id"), {'d': DAY, 'id': a}), 'closed academic year')
     # edits that stay inside the closed year are still possible (the current admin PUT)
-    accepted(world.engine, lambda c: c.execute(text("UPDATE absences SET date='2026-05-11', task_left='y' WHERE id=:id"), {'id': a}))
+    accepted(world.engine, lambda c: change_absence(c, a, date='2026-05-11', task_left='y'))
 
 
 # ------------------------------------------------------------------ operations / record_changes
@@ -478,7 +478,7 @@ def test_absence_updated_at_tracks_real_edits_only(world):
     a = accepted(world.engine, lambda c: absence(c, DAY, world.slots[0], world.teachers[0]))
     accepted(world.engine, lambda c: c.execute(text("UPDATE absences SET external_ref='x' WHERE id=:id"), {'id': a}))
     assert accepted(world.engine, lambda c: one(c, 'SELECT updated_at FROM absences WHERE id=:id', id=a)) is None
-    accepted(world.engine, lambda c: c.execute(text("UPDATE absences SET task_left='nueva' WHERE id=:id"), {'id': a}))
+    accepted(world.engine, lambda c: change_absence(c, a, task_left='nueva'))
     assert accepted(world.engine, lambda c: one(c, 'SELECT updated_at FROM absences WHERE id=:id', id=a)) is not None
 
 

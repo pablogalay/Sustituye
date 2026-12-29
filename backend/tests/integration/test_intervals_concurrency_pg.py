@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.services import lock_sessions
 from .conftest import admin_engine
-from .history_helpers import absence, assign, close, one, operation, post, seed_people, year
+from .history_helpers import absence, assign, change_absence, close, one, operation, post, seed_people, year
 
 MONDAY = date(2099, 9, 7)
 REPEAT = 50
@@ -115,9 +115,9 @@ def incoherent_absence(day, slot, absent):
     cover it copy the Tuesday hours: the only way two new assignments overlap partially."""
     with admin_engine().begin() as conn:
         conn.execute(text('SET LOCAL session_replication_role = replica'))
-        return one(conn, "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,academic_year_id,status) "
+        return one(conn, "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,academic_year_id,status,source) "
                          "VALUES (:d,:s,:a,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'x',"
-                         "(SELECT id FROM academic_years WHERE code = '2099-2100'),'ACTIVE') RETURNING id", d=day, s=slot, a=absent)
+                         "(SELECT id FROM academic_years WHERE code = '2099-2100'),'ACTIVE','LEGACY') RETURNING id", d=day, s=slot, a=absent)
 
 
 def occupied(engine, teacher):
@@ -230,9 +230,7 @@ def test_c04_direct_sql_waits_for_the_date_lock_taken_by_the_api(clean_db, app_s
         worker.start()
         worker.join(timeout=2)
         assert worker.is_alive() and results == []  # blocked at COMMIT on the date lock
-        api.execute(text("INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left) "
-                         "VALUES (:d,:s,:t,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'x')"),
-                    {'d': MONDAY, 's': p1, 't': t[2]})  # the columns the API writes (R-05: never source)
+        absence(api.connection(), MONDAY, p1, t[2])  # the columns the API writes
         api.commit()
     finally:
         api.close()
@@ -350,7 +348,7 @@ def test_d05_repeated_events_of_one_row_give_the_same_result(clean_db):
         def build(c):
             mine = absence(c, MONDAY, slot, t[2])
             for note in ('a', 'b', 'c'):
-                c.execute(text('UPDATE absences SET observations = :o WHERE id = :i'), {'o': note, 'i': mine})
+                change_absence(c, mine, observations=note)
             assert one(c, 'SELECT observations FROM absences WHERE id = :i', i=mine) == 'c'
         return build
 

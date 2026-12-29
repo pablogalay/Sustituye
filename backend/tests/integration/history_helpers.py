@@ -30,10 +30,10 @@ def operation(conn, kind='AUTO_ASSIGN', actor='SYSTEM', reason=None, at=None):
     return one(conn, 'INSERT INTO operations (kind,actor_type,reason) VALUES (:k,:a,:r) RETURNING id', k=kind, a=actor, r=reason)
 
 
-def record(conn, op_id, entity, entity_id, action='CREATE'):
+def record(conn, op_id, entity, entity_id, action='CREATE') -> int:
     """The record_changes row of a need (Phase 1C.2: every write of a need carries one)."""
-    one(conn, 'INSERT INTO record_changes (operation_id,entity_type,entity_id,action,"before","after") '
-              "VALUES (:o,:e,:i,:a,CAST(:b AS jsonb),'{}') RETURNING id", o=op_id, e=entity, i=entity_id, a=action, b=None if action == 'CREATE' else '{}')
+    return one(conn, 'INSERT INTO record_changes (operation_id,entity_type,entity_id,action,"before","after") '
+                     "VALUES (:o,:e,:i,:a,CAST(:b AS jsonb),'{}') RETURNING id", o=op_id, e=entity, i=entity_id, a=action, b=None if action == 'CREATE' else '{}')
 
 
 def absence(conn, day, slot, absent, source='MANUAL', task='x'):

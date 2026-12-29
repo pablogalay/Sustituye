@@ -11,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from .conftest import admin_engine, reset_schema, run_alembic, truncate_all
-from .history_helpers import absence, assign, close, one, operation, post, seed_people, year
+from .history_helpers import absence, assign, change_absence, close, one, operation, post, seed_people, year
 from .test_history_backfill import FUTURE
 
 MONDAY = date(2099, 9, 7)
@@ -219,6 +219,7 @@ def overlapping_sessions_on_one_date(conn, teachers):
     transaction only: it is the shape of the LEGACY anomalies of copia.json."""
     conn.execute(text('SET CONSTRAINTS ALL IMMEDIATE'))
     conn.execute(text('ALTER TABLE absences DISABLE TRIGGER trg_absences_session_weekday'))
+    conn.execute(text('SET CONSTRAINTS ALL DEFERRED'))  # as usual again: each absence is recorded after it is written
     monday_p1 = one(conn, "SELECT id FROM timeslots WHERE weekday = 'Monday' AND period_number = 1")
     tuesday = one(conn, "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Tuesday',1,'09:00','09:55') RETURNING id")
     day = date(2099, 9, 8)  # a Tuesday
@@ -288,8 +289,7 @@ def test_a_cancelled_absence_and_a_consecutive_one_do_not_block_an_assignment(cl
     (p1, p2), t = school(clean_db)
     with clean_db.begin() as conn:
         cancelled = absence(conn, MONDAY, p1, t[2])
-        conn.execute(text("UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i"),
-                     {'o': operation(conn, 'ABSENCE_CANCEL', 'ADMIN'), 'i': cancelled})
+        change_absence(conn, cancelled, 'CANCEL')
         absence(conn, MONDAY, p2, t[2])  # 09:20-10:15, consecutive
         assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
     with clean_db.connect() as conn:
@@ -328,8 +328,7 @@ def test_a_cancelled_absence_is_not_reactivated_over_an_assignment(clean_db):
     (p1, _), t = school(clean_db)
     with clean_db.begin() as conn:
         mine = absence(conn, MONDAY, p1, t[2])
-        conn.execute(text("UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i"),
-                     {'o': operation(conn, 'ABSENCE_CANCEL', 'ADMIN'), 'i': mine})
+        change_absence(conn, mine, 'CANCEL')
         assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
     refused(clean_db, lambda c: c.execute(text("UPDATE absences SET status = 'ACTIVE' WHERE id = :i"), {'i': mine}), RESTRICT, 'ck_need_reactivation')
 
@@ -447,8 +446,7 @@ def test_a_conflict_that_disappears_before_the_commit_is_not_a_conflict(clean_db
     with clean_db.begin() as conn:
         created = assign(conn, operation(conn), t[2], absence_id=need)
         if obstacle == 'assignment': close(conn, blocking, 'RELEASED', operation(conn), end_reason='TEACHER_ABSENT')
-        else: conn.execute(text("UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i"),
-                           {'o': operation(conn, 'ABSENCE_CANCEL', 'ADMIN'), 'i': blocking})
+        else: change_absence(conn, blocking, 'CANCEL')
     with clean_db.connect() as conn:
         assert one(conn, "SELECT array_agg(id) FROM duty_assignments WHERE teacher_id = :t AND status = 'ASSIGNED'", t=t[2]) == [created]
 
@@ -463,7 +461,7 @@ def test_an_absence_moved_onto_an_assignment_is_refused(clean_db, change):
     with clean_db.begin() as conn:
         assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
         moved = absence(conn, *origin)
-    refused(clean_db, lambda c: c.execute(text(f'UPDATE absences SET {change} = :v WHERE id = :i'), {'v': target, 'i': moved}), *CONFLICT)
+    refused(clean_db, lambda c: change_absence(c, moved, **{change: target}), *CONFLICT)
 
 
 # ------------------------------------------------------------------ D-06: one 409 with one code (API)
@@ -526,7 +524,7 @@ def test_history_check_reports_real_time_overlaps_of_assignments_not_legacy(clea
     """t2 holds two assignments that overlap 09:00-09:20 (Monday P1 and a Tuesday session on the
     same Monday) and is absent in P1: three pairs, refused by 014 unless every record is LEGACY."""
     legacy = mode == 'LEGACY'
-    source = 'LEGACY' if legacy else None
+    source = 'LEGACY' if legacy else 'MANUAL'
     (p1, _), t = school(clean_db)
     with clean_db.begin() as conn:
         tuesday = one(conn, "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Tuesday',1,'09:00','09:55') RETURNING id")

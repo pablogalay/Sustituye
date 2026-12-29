@@ -17,9 +17,15 @@ Design v3.1, sections 1.4 to 1.8, 3.5, 7.3 and 7.5. It does not edit migrations 
    weight are written by a trigger of duty_assignments, SECURITY DEFINER, so the application
    needs no privilege on them. The trigger function is itself the definer function: a
    separate one would need EXECUTE for the application, which could then call it at will. The
-   migration refuses a database whose columns are not already the live assignments.
+   migration refuses a database whose columns are not already the live assignments. A BEFORE
+   trigger refuses any direct write of them, whoever does it: the application has no
+   privilege on them, and this also stops a script run as the owner by mistake.
 7. View v_teacher_load (1.8): the load derived from the adjustments and from the weights of
    the occupying assignments. app/models.py carries the same query for the SQLite tests.
+8. Every new or changed need belongs to an operation of its own transaction (7.3), checked at
+   COMMIT: an absence also needs its record_changes row; a corridor post, its generation.
+9. source is NOT NULL on absences and hallway_posts (010 classified every row and the
+   application always sets it). The migration refuses a database with NULLs.
 
 Privileges: none here (role names do not exist in every database). See ops/roles.
 
@@ -178,6 +184,90 @@ SELECT 'hallway_posts ' || h.id FROM hallway_posts h WHERE h.teacher_id IS DISTI
     (SELECT d.teacher_id FROM duty_assignments d WHERE d.hallway_post_id = h.id AND d.status IN ('ASSIGNED', 'COMPLETED'))
 """
 
+# ------------------------------------------------------------------ projected columns, provenance and ledger
+LEDGER_SQL = f"""
+CREATE FUNCTION public.need_reject_projected_write() RETURNS trigger LANGUAGE plpgsql {PIN} AS $$
+DECLARE written boolean;
+BEGIN
+    -- project_assignment() runs inside a trigger, so its UPDATE arrives here one level deeper.
+    IF pg_trigger_depth() <> 1 THEN RETURN NEW; END IF;
+    IF TG_TABLE_NAME = 'absences' THEN
+        IF TG_OP = 'INSERT' THEN written := NEW.substitute_teacher_id IS NOT NULL;
+        ELSE written := NEW.substitute_teacher_id IS DISTINCT FROM OLD.substitute_teacher_id; END IF;
+    ELSIF TG_OP = 'INSERT' THEN written := NEW.teacher_id IS NOT NULL OR NEW.weight IS DISTINCT FROM 1;
+    ELSE written := (NEW.teacher_id, NEW.weight) IS DISTINCT FROM (OLD.teacher_id, OLD.weight);
+    END IF;
+    IF written THEN
+        RAISE EXCEPTION '% %: its teacher is a projection of duty_assignments and is never written directly', TG_TABLE_NAME, NEW.id
+            USING ERRCODE = 'restrict_violation', CONSTRAINT = 'ck_need_projected_columns';
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER trg_absences_projected BEFORE INSERT OR UPDATE ON absences
+    FOR EACH ROW EXECUTE FUNCTION public.need_reject_projected_write();
+CREATE TRIGGER trg_hallway_posts_projected BEFORE INSERT OR UPDATE ON hallway_posts
+    FOR EACH ROW EXECUTE FUNCTION public.need_reject_projected_write();
+
+ALTER TABLE absences ADD CONSTRAINT ck_absences_source_present CHECK (source IS NOT NULL);
+ALTER TABLE hallway_posts ADD CONSTRAINT ck_hallway_posts_source_present CHECK (source IS NOT NULL);
+
+CREATE FUNCTION public.need_recorded_check() RETURNS trigger LANGUAGE plpgsql {PIN} AS $$
+DECLARE entity text := CASE TG_TABLE_NAME WHEN 'absences' THEN 'ABSENCE' ELSE 'HALLWAY_POST' END; recorded boolean;
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        recorded := EXISTS (SELECT 1 FROM public.record_changes c JOIN public.operations o ON o.id = c.operation_id
+                             WHERE c.entity_type = entity AND c.entity_id = NEW.id AND o.txid = txid_current());
+    ELSIF TG_TABLE_NAME = 'absences' THEN
+        recorded := EXISTS (SELECT 1 FROM public.record_changes c JOIN public.operations o ON o.id = c.operation_id
+                             WHERE o.id = NEW.created_operation_id AND o.txid = txid_current()
+                               AND c.entity_type = entity AND c.entity_id = NEW.id AND c.action IN ('CREATE', 'CORRECT'));
+    ELSE
+        recorded := EXISTS (SELECT 1 FROM public.operations o WHERE o.id = NEW.generated_operation_id AND o.txid = txid_current());
+    END IF;
+    IF NOT recorded THEN
+        RAISE EXCEPTION '% %: % without its operation in the same transaction', TG_TABLE_NAME, NEW.id, TG_OP
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'ck_need_recorded';
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE CONSTRAINT TRIGGER trg_absences_created AFTER INSERT ON absences
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.need_recorded_check();
+CREATE CONSTRAINT TRIGGER trg_hallway_posts_created AFTER INSERT ON hallway_posts
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.need_recorded_check();
+CREATE CONSTRAINT TRIGGER trg_absences_recorded
+    AFTER UPDATE OF date, timeslot_id, absent_teacher_id, class_group_id, classroom_id, task_left, observations, status ON absences
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN ((OLD.date, OLD.timeslot_id, OLD.absent_teacher_id, OLD.class_group_id, OLD.classroom_id, OLD.task_left, OLD.observations, OLD.status)
+          IS DISTINCT FROM
+          (NEW.date, NEW.timeslot_id, NEW.absent_teacher_id, NEW.class_group_id, NEW.classroom_id, NEW.task_left, NEW.observations, NEW.status))
+    EXECUTE FUNCTION public.need_recorded_check();
+CREATE CONSTRAINT TRIGGER trg_hallway_posts_recorded AFTER UPDATE OF date, timeslot_id, post, status ON hallway_posts
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN ((OLD.date, OLD.timeslot_id, OLD.post, OLD.status) IS DISTINCT FROM (NEW.date, NEW.timeslot_id, NEW.post, NEW.status))
+    EXECUTE FUNCTION public.need_recorded_check();
+"""
+
+DROP_LEDGER_SQL = """
+DROP TRIGGER trg_hallway_posts_recorded ON hallway_posts;
+DROP TRIGGER trg_absences_recorded ON absences;
+DROP TRIGGER trg_hallway_posts_created ON hallway_posts;
+DROP TRIGGER trg_absences_created ON absences;
+DROP FUNCTION public.need_recorded_check();
+ALTER TABLE hallway_posts DROP CONSTRAINT ck_hallway_posts_source_present;
+ALTER TABLE absences DROP CONSTRAINT ck_absences_source_present;
+DROP TRIGGER trg_hallway_posts_projected ON hallway_posts;
+DROP TRIGGER trg_absences_projected ON absences;
+DROP FUNCTION public.need_reject_projected_write();
+"""
+
+UNCLASSIFIED_SQL = """
+SELECT 'absences ' || id FROM absences WHERE source IS NULL
+UNION ALL
+SELECT 'hallway_posts ' || id FROM hallway_posts WHERE source IS NULL
+"""
+
 # ------------------------------------------------------------------ load
 LOAD_SQL = f"""
 CREATE FUNCTION public.load_adjustment_operation() RETURNS trigger LANGUAGE plpgsql {PIN} AS $$
@@ -221,6 +311,13 @@ def refuse_if_projection_diverges(bind) -> None:
                                        f'({", ".join(rows[:20])}). Nothing was changed.')
 
 
+def refuse_if_unclassified(bind) -> None:
+    rows = [row[0] for row in bind.exec_driver_sql(UNCLASSIFIED_SQL)]
+    if rows:
+        raise ProjectionMigrationError(f'015_projection_and_ledgers refused: {len(rows)} need(s) without source '
+                                       f'({", ".join(rows[:20])}). Nothing was changed.')
+
+
 def refuse_if_written_after_the_backfill(bind) -> None:
     written = bind.exec_driver_sql("SELECT count(*) FROM operations WHERE kind <> 'LEGACY_MIGRATION'").scalar()
     if written:
@@ -231,6 +328,7 @@ def refuse_if_written_after_the_backfill(bind) -> None:
 def apply_downgrade() -> None:
     op.execute(SETTLE_SQL)
     op.execute(DROP_LOAD_SQL)
+    op.execute(DROP_LEDGER_SQL)
     op.execute(DROP_PROJECTION_SQL)
     op.execute(DROP_NEEDS_SQL)
     op.execute(DROP_OPERATIONS_SQL)
@@ -241,8 +339,10 @@ def upgrade():
     op.execute(SETTLE_SQL)
     op.execute(OPERATIONS_SQL)
     op.execute(NEEDS_SQL)
+    refuse_if_unclassified(op.get_bind())
     refuse_if_projection_diverges(op.get_bind())
     op.execute(PROJECTION_SQL)
+    op.execute(LEDGER_SQL)
     op.execute(LOAD_SQL)
 
 

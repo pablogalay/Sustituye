@@ -220,7 +220,8 @@ PINNED = (
     'duty_assignment_session_times()', 'duty_assignment_real_time_check()',
     'temporal_assignment_conflicts(integer,date,time without time zone,time without time zone,integer,boolean)',
     # 015_projection_and_ledgers
-    'operation_transaction()', 'need_reject_reactivation()', 'need_cancelled_check()', 'load_adjustment_operation()', 'project_assignment()')
+    'operation_transaction()', 'need_reject_reactivation()', 'need_cancelled_check()', 'load_adjustment_operation()', 'project_assignment()',
+    'need_reject_projected_write()', 'need_recorded_check()')
 
 
 @pytest.mark.parametrize('function', PINNED)
