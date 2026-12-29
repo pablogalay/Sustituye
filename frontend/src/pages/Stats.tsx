@@ -1,14 +1,16 @@
 import {useEffect,useState} from 'react';
-import {AnalyticsRounded} from '@mui/icons-material';
-import {Box,Chip,Paper,Stack,Typography} from '@mui/material';
+import {AnalyticsRounded,TuneRounded} from '@mui/icons-material';
+import {Box,Chip,IconButton,Paper,Stack,Tooltip,Typography} from '@mui/material';
+import type {Slot} from '../types/index';
 import {api} from '../services/api';
 import {StatCard} from '../components/StatCard';
 import {DatabaseBackup} from '../components/DatabaseBackup';
+import {LoadAdjustmentDialog} from '../components/LoadAdjustmentDialog';
 import {ResetYearData} from '../components/ResetYearData';
 import {Empty} from '../components/Feedback';
 
-export function Stats({admin,currentTeacherId}:{admin:boolean;currentTeacherId?:number}){
-  const [rows,setRows]=useState<any[]>([]);useEffect(()=>{api('/statistics').then(setRows)},[]);
+export function Stats({admin,slots,currentTeacherId}:{admin:boolean;slots:Slot[];currentTeacherId?:number}){
+  const [rows,setRows]=useState<any[]>([]);const [adjusting,setAdjusting]=useState<{id:number;name:string}|null>(null);const reload=()=>api('/statistics').then(setRows);useEffect(()=>{reload()},[]);
   const round1=(n:number)=>Math.round(n*10)/10;
   const maximum=Math.max(...rows.map(x=>x.total),1);
   const own=rows.find(x=>x.teacher.id===currentTeacherId);
@@ -24,12 +26,13 @@ export function Stats({admin,currentTeacherId}:{admin:boolean;currentTeacherId?:
                   <Typography fontWeight={700}>{x.teacher.name}</Typography>
                   {x.teacher.duty_weight!==1&&<Chip size="small" variant="outlined" label={`Peso ${x.teacher.duty_weight}`}/>}
                 </Stack>
-                <Typography color="text.secondary" variant="body2">{round1(x.total)} sustituciones (pond.) · {round1(x.hallway_total)} pasillo</Typography>
+                <Typography color="text.secondary" variant="body2">{round1(x.total)} sustituciones (pond.) · {round1(x.hallway_total)} pasillo<Tooltip title="Ajustar carga"><IconButton size="small" aria-label={`Ajustar la carga de ${x.teacher.name}`} onClick={()=>setAdjusting(x.teacher)}><TuneRounded fontSize="small"/></IconButton></Tooltip></Typography>
               </Stack>
               <Box sx={{height:8,bgcolor:'#eef0f6',borderRadius:99,overflow:'hidden'}}><Box sx={{height:'100%',width:`${(x.total/maximum)*100}%`,bgcolor:'primary.main',borderRadius:99}}/></Box>
             </Box>
           )}</Stack>}
         </Paper>
+        <LoadAdjustmentDialog teacher={adjusting} slots={slots} onClose={()=>setAdjusting(null)} onSaved={()=>{setAdjusting(null);reload()}}/>
         <DatabaseBackup/>
         <ResetYearData/>
       </Stack>

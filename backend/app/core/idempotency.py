@@ -55,6 +55,7 @@ from ..models import IdempotencyKey
 HEADER = 'Idempotency-Key'
 REPLAY_HEADER = 'Idempotent-Replayed'
 ROUTE_CREATE_ABSENCE = 'POST /absences'
+ROUTE_LOAD_ADJUSTMENT = 'POST /load-adjustments'
 KEY_PATTERN = re.compile(r'^[A-Za-z0-9_-]{16,64}$')
 # Bounded wait for a concurrent request holding the same key (section 5.4).
 LOCK_TIMEOUT_MS = 5000

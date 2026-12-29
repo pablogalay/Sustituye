@@ -1,6 +1,6 @@
 from datetime import date, time, datetime
 from typing import Annotated, Literal
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from .core.clock import ensure_utc
 # An instant serialised in UTC with an explicit offset (e.g. 2026-12-05T10:00:00Z), so
 # clients never read it as local time. Activity dates stay plain ``date`` values.
@@ -50,6 +50,18 @@ class AssignmentReleaseIn(BaseModel):
     load_adjustment: LoadAmount | None = None
 class AssignmentAnnulIn(AssignmentReleaseIn):
     annulled_reason: Literal['NOT_PERFORMED','RECORD_ERROR']
+class LoadAdjustmentIn(BaseModel):
+    """Substitutions are balanced per weekly session, corridors as a whole (1.8)."""
+    teacher_id: int
+    activity_type: Literal['SUBSTITUTION','HALLWAY']
+    timeslot_id: int | None = None
+    amount: LoadAmount
+    reason: Reason
+    @model_validator(mode='after')
+    def _slot_of_a_substitution(self):
+        if (self.activity_type=='SUBSTITUTION')!=(self.timeslot_id is not None): raise ValueError('A substitution needs its session, and a corridor has none')
+        return self
+class LoadAdjustmentOut(BaseModel): id:int; teacher_id:int; activity_type:str; timeslot_id:int|None; amount:float; load:float
 class AssignmentOut(BaseModel):
     """What an administrator needs to correct or confirm a duty. ``resolution``: the correction it
     admits now, if any; ``adjustable``: whether that correction may carry a load adjustment."""
