@@ -566,3 +566,72 @@ def test_an_identical_absence_is_refused_with_its_own_code(client, sessions, adm
     again = register(client, admin)
     assert (again.status_code, again.json().get('code')) == (409, 'DUPLICATE_ABSENCE') and 'idéntica' in again.json()['detail']
     with sessions() as db: assert db.scalar(select(func.count()).select_from(Absence)) == 1
+
+
+# ------------------------------------------------------------------ 030, R2-03, R2-04 and R2-07
+
+@pytest.fixture()
+def updates(monkeypatch):
+    sent = []
+    monkeypatch.setattr('app.routers.absences.send_absence_updated_email', lambda db, absence, teacher: sent.append(teacher))
+    return sent
+
+
+def ended_absence(client, admin, sessions, monkeypatch, substitute=2):
+    absence_id = register(client, admin).json()['id']
+    if substitute: client.patch(f'/absences/{absence_id}/force-assign', headers=admin, json={'substitute_id': substitute})
+    monkeypatch.setattr('app.services.sessions.now_utc', lambda: datetime(2099, 9, 7, 12, tzinfo=timezone.utc))
+    return absence_id
+
+
+def leaves(sessions, teacher):
+    with sessions() as db: db.get(Teacher, teacher).active = False; db.commit()
+
+
+def test_r203_a_past_absence_is_corrected_although_its_substitute_left(client, admin, sessions, monkeypatch):
+    absence_id = ended_absence(client, admin, sessions, monkeypatch)
+    leaves(sessions, 2)
+    body = {'date': DAY, 'timeslot_id': 1, 'class_group': 'G', 'classroom': 'R', 'task_left': 'otra', 'substitute_id': 2}
+    saved = client.put(f'/absences/{absence_id}', headers=admin, json=body)
+    assert (saved.status_code, saved.json()['task_left']) == (200, 'otra'), saved.text
+    leaves(sessions, 3)  # and somebody who is no longer here did cover it
+    assert client.put(f'/absences/{absence_id}', headers=admin, json={**body, 'substitute_id': 3, 'reason': 'x'}).status_code == 200
+    assert {t['id'] for t in client.get(f'/sessions/{DAY}/1/teachers-status', headers=admin).json()} >= {2, 3}
+
+
+def test_r203_nobody_inactive_is_sent_to_a_session_to_come(client, admin, sessions):
+    absence_id = register(client, admin).json()['id']
+    leaves(sessions, 2)
+    body = {'date': DAY, 'timeslot_id': 1, 'class_group': 'G', 'classroom': 'R', 'task_left': 'x', 'substitute_id': 2}
+    assert client.put(f'/absences/{absence_id}', headers=admin, json=body).status_code == 422
+    assert client.patch(f'/absences/{absence_id}/force-assign', headers=admin, json={'substitute_id': 2}).status_code == 422
+    assert 2 not in {t['id'] for t in client.get(f'/sessions/{DAY}/1/teachers-status', headers=admin).json()}
+
+
+def test_r204_only_a_change_of_a_session_to_come_is_announced(client, admin, sessions, monkeypatch, updates):
+    absence_id = register(client, admin).json()['id']
+    client.patch(f'/absences/{absence_id}/force-assign', headers=admin, json={'substitute_id': 2})
+    last = history(sessions)[0][-1][0]
+    assert client.patch(f'/absences/{absence_id}', headers=admin, json={'task_left': 'x'}).status_code == 200
+    assert updates == [] and history(sessions, last) == ([], [])  # the same task
+    client.patch(f'/absences/{absence_id}', headers=admin, json={'task_left': 'otra'})
+    assert updates == [2]
+    monkeypatch.setattr('app.services.sessions.now_utc', lambda: datetime(2099, 9, 7, 12, tzinfo=timezone.utc))
+    assert client.patch(f'/absences/{absence_id}', headers=admin, json={'task_left': 'por la tarde'}).status_code == 200
+    assert updates == [2]
+
+
+@pytest.mark.parametrize('ended', [False, True])
+def test_r207_in_a_closed_year_only_a_correction_assigns(client, admin, sessions, monkeypatch, ended):
+    available(sessions, 4)
+    with sessions() as db: db.execute(text("UPDATE academic_years SET status = 'CLOSED'")); db.commit()
+    absence_id = ended_absence(client, admin, sessions, monkeypatch, None) if ended else register(client, admin).json()['id']
+    assert assignments(sessions) == []  # neither a substitute nor corridors by themselves
+    url, body = f'/absences/{absence_id}', {'date': DAY, 'timeslot_id': 1, 'class_group': 'G', 'classroom': 'R', 'task_left': 'x', 'substitute_id': 2}
+    for refused in (client.patch(url + '/force-assign', headers=admin, json={'substitute_id': 2}), client.put(url, headers=admin, json=body)):
+        assert (refused.status_code, refused.json()['code']) == (422, 'reason_required')
+    assert assignments(sessions) == []
+    assert client.patch(url + '/force-assign', headers=admin, json={'substitute_id': 2, 'reason': 'La cubrió'}).status_code == 200
+    assert client.put(url, headers=admin, json={**body, 'substitute_id': 3, 'reason': 'Fue otro'}).status_code == 200
+    assert [(t, m) for t, s, m, *_ in assignments(sessions) if s == 'ASSIGNED'] == [(3, 'CORRECTION')]
+    assert {k for _, k, *_ in history(sessions)[0]} == {'ABSENCE_CREATE', 'CORRECTION'}

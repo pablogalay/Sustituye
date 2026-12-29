@@ -79,6 +79,7 @@ TEMPORAL_GUARDS = {
     # these answer the races and whatever they did not foresee.
     'need_already_assigned': (409, 'Esa ausencia o puesto ya tiene un profesor asignado. No se ha guardado ningún cambio.'),
     'need_cancelled': (409, 'La ausencia o el puesto está anulado. No se ha guardado ningún cambio.'),
+    'teachers_email_key': (409, 'Ya hay un profesor con ese correo. No se ha guardado ningún cambio.'),
     'history_protected': (409, 'La operación cambiaría datos protegidos del historial. No se ha guardado ningún cambio.'),
 }
 # Migration 014 / D-06: the exclusion constraints of duty_assignments detect the same conflict
@@ -94,6 +95,19 @@ GUARD_CODES = {
 }
 
 
+def unforeseen_integrity_error(request:Request, error:IntegrityError, constraint:str|None) -> JSONResponse:
+    """H-05: a constraint no service checked first. The text of the error carries the values of
+    the row (DETAIL), so neither the answer nor the log has it: only the constraint."""
+    sqlstate = getattr(getattr(error, 'orig', None), 'sqlstate', None)
+    status, code, message = {
+        '23505': (409, 'duplicate_record', 'Ya existe un registro con esos datos. No se ha guardado ningún cambio.'),
+        '23503': (422, 'related_record', 'Alguno de los datos indicados no existe o lo usan otros registros. No se ha guardado ningún cambio.'),
+    }.get(sqlstate, (500, 'integrity_error', 'Error interno del servidor. No se ha guardado ningún cambio.'))
+    log.log(logging.ERROR if status == 500 else logging.WARNING, '%s %s refused by an unforeseen constraint (%s, SQLSTATE %s)',
+            request.method, request.url.path, constraint, sqlstate)
+    return JSONResponse(status_code=status, content={'detail': message, 'code': code})
+
+
 @app.exception_handler(IntegrityError)
 async def temporal_guard_violation(request:Request, error:IntegrityError):
     diag = getattr(getattr(error, 'orig', None), 'diag', None)
@@ -101,7 +115,7 @@ async def temporal_guard_violation(request:Request, error:IntegrityError):
     code = GUARD_CODES.get(constraint, constraint)
     if code not in TEMPORAL_GUARDS and is_history_protection(error): code = 'history_protected'
     guard = TEMPORAL_GUARDS.get(code)
-    if guard is None: raise error  # any other constraint keeps its previous behaviour (500)
+    if guard is None: return unforeseen_integrity_error(request, error, constraint)
     status, message = guard
     log.warning('%s %s refused by %s: %s', request.method, request.url.path, constraint,
                 getattr(diag, 'message_primary', None))

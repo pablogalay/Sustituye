@@ -8,6 +8,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 from ..core import idempotency
 from ..core.clock import today_local
@@ -16,7 +18,7 @@ from ..core.history import OCCUPYING_STATUSES
 from ..database import get_db
 from ..models import Absence, Availability, ClassGroup, Classroom, DutyAssignment, HallwayDuty, Teacher, TimeSlot
 from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdateIn, AdminAbsenceUpdateIn, AssignmentAnnulIn, AssignmentOut, AssignmentReleaseIn
-from ..services.commitments import CommitmentRequiresAdmin, ReasonRequired, SessionStarted, academic_year_id, annul, assignment_of, cancel_need, confirm, make_teacher_available_for, open_academic_year_id, release_legacy, undo_assignment
+from ..services.commitments import CommitmentRequiresAdmin, ReasonRequired, SessionStarted, academic_year_id, annul, assignment_of, cancel_need, confirm, make_teacher_available_for, open_academic_year_id, release_legacy, undo_assignment, year_closed
 from ..services.load import adjust
 from ..services.operations import Recorder, actor_of, snapshot
 from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, require_session, session_ended, session_is_valid, session_problem, session_started, teacher_absent_in
@@ -90,18 +92,23 @@ def _tell_corrected(db:Session,absence:SimpleNamespace,teacher_id:int,covered:bo
 def _ended(db:Session,absence)->bool: return session_ended(absence.date,db.get(TimeSlot,absence.timeslot_id).end_time)
 
 def _correction(db:Session,request:Request,reason:str|None,kind:str,*sessions:tuple[date,int])->Recorder:
-    """The operation of an administrator's change. If any of ``sessions`` has ended it is a
-    CORRECTION, and needs a reason (D-05): it rewrites what the history says that happened."""
-    if any(session_ended(day,db.get(TimeSlot,timeslot_id).end_time) for day,timeslot_id in sessions):
+    """The operation of an administrator's change. If any of ``sessions`` has ended, or belongs to
+    a closed year (R2-07), it is a CORRECTION, and needs a reason (D-05): it rewrites what the
+    history says that happened."""
+    if any(session_ended(day,db.get(TimeSlot,timeslot_id).end_time) or year_closed(db,day) for day,timeslot_id in sessions):
         if reason is None: raise ReasonRequired()
         kind='CORRECTION'
     return Recorder(db,kind,actor_of(request.state.user),reason)
 
 def _named(db:Session,model,name:str):
-    """The group or classroom with that name, created if it does not exist."""
-    item=db.scalar(select(model).where(model.name==name))
-    if not item: item=model(name=name); db.add(item); db.flush()
-    return item
+    """The group or classroom with that name, created if it does not exist. Another request may
+    be creating it at the same time (R2-06): this one waits for it and takes the same row."""
+    found=select(model).where(model.name==name)
+    item=db.scalar(found)
+    if item is not None: return item
+    insert=pg_insert if db.get_bind().dialect.name=='postgresql' else sqlite_insert
+    db.execute(insert(model).values(name=name).on_conflict_do_nothing(index_elements=['name']))
+    return db.scalars(found).one()
 
 @router.delete('/absences/{absence_id}',status_code=204)
 @retried
@@ -241,7 +248,8 @@ def force_assign_absence(absence_id:int,payload:AbsenceManualAssignIn,request:Re
     lock_loads(db,[(absence.date,absence.timeslot_id)],payload.substitute_id)
     substitute=db.get(Teacher,payload.substitute_id)
     if not substitute: raise HTTPException(404,'Teacher not found')
-    if not substitute.active: raise HTTPException(422,'El profesor sustituto no está activo')
+    # Who covered a session already ended may have left the school since (R2-03).
+    if not substitute.active and not _ended(db,absence): raise HTTPException(422,'El profesor sustituto no está activo')
     if substitute.id==absence.absent_teacher_id: raise HTTPException(422,'El profesor ausente no puede sustituirse a sí mismo')
     if teacher_absent_in(db,substitute.id,absence.date,absence.timeslot_id):
         raise HTTPException(422,'Ese profesor también está ausente en esta sesión y no puede cubrirla')
@@ -270,7 +278,8 @@ def force_assign_absence(absence_id:int,payload:AbsenceManualAssignIn,request:Re
     return absence
 @router.get('/sessions/{day}/{timeslot_id}/teachers-status')
 def teachers_status(day:date,timeslot_id:int,request:Request,db:Session=Depends(get_db)):
-    """Every active teacher's status for one date/session, so an administrator
+    """Every active teacher's status for one date/session (everybody's, once it has ended:
+    whoever covered it may have left since), so an administrator
     force-assigning a substitute can see at a glance who already has guard/support
     duty there, who's already committed elsewhere, and who is simply free to draft."""
     require_admin(request)
@@ -284,7 +293,8 @@ def teachers_status(day:date,timeslot_id:int,request:Request,db:Session=Depends(
         if teacher_id in busy_ids: return 'BUSY'
         duty=duty_by_teacher.get(teacher_id)
         return duty if duty in ('GUARD','SUPPORT') else 'UNAVAILABLE'
-    teachers=db.scalars(select(Teacher).where(Teacher.active.is_(True)).order_by(Teacher.last_name)).all()
+    ended=session_ended(day,db.get(TimeSlot,timeslot_id).end_time)
+    teachers=db.scalars(select(Teacher).where(or_(Teacher.active.is_(True),ended)).order_by(Teacher.last_name)).all()
     return [{'id':t.id,'first_name':t.first_name,'last_name':t.last_name,'status':status_of(t.id)} for t in teachers]
 @router.patch('/absences/{absence_id}',response_model=AbsenceOut)
 @retried
@@ -295,7 +305,8 @@ def update_absence(absence_id:int,payload:AbsenceUpdateIn,request:Request,db:Ses
     editable: changing any of them would mean recalculating availability and the
     assigned substitute, so the teacher is expected to delete and recreate the
     absence instead. If a substitute is already assigned, they are re-notified so
-    they don't show up with the outdated task or classroom."""
+    they don't show up with the outdated task or classroom: not if nothing changed, nor once
+    the session has ended."""
     user=request.state.user
     absence=db.get(Absence,absence_id)
     if not absence: raise HTTPException(404,'Absence not found')
@@ -316,10 +327,10 @@ def update_absence(absence_id:int,payload:AbsenceUpdateIn,request:Request,db:Ses
     if task_left is not None: absence.task_left=task_left
     if classroom_name is not None: absence.classroom_id=_named(db,Classroom,classroom_name).id
     db.flush()
-    Recorder(db,'ABSENCE_UPDATE',actor_of(user)).changed(absence,'UPDATE',before)
-    told,held=_as_told(db,absence),assignment_of(db,absence)
+    changed=Recorder(db,'ABSENCE_UPDATE',actor_of(user)).changed(absence,'UPDATE',before)
+    told,held,ended=_as_told(db,absence),assignment_of(db,absence),_ended(db,absence)
     db.commit(); db.refresh(absence)
-    if held is not None: send_absence_updated_email(db,told,held.teacher_id)
+    if held is not None and changed and not ended: send_absence_updated_email(db,told,held.teacher_id)
     return absence
 @router.put('/absences/{absence_id}',response_model=AbsenceOut)
 @retried
@@ -353,11 +364,19 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     if not group_name or not classroom_name or not task_left: raise HTTPException(422,'Group, classroom and task are required')
 
     lock_loads(db,{(absence.date,absence.timeslot_id),(payload.date,payload.timeslot_id)},absence.absent_teacher_id,payload.substitute_id)
+    held=assignment_of(db,absence)
+    old_substitute_id=held.teacher_id if held is not None else None
+    session_changed=(payload.date,payload.timeslot_id)!=(absence.date,absence.timeslot_id)
+    substitute_changed=payload.substitute_id!=old_substitute_id
     new_substitute=None
     if payload.substitute_id is not None:
         new_substitute=db.get(Teacher,payload.substitute_id)
         if not new_substitute: raise HTTPException(404,'Substitute teacher not found')
-        if not new_substitute.active: raise HTTPException(422,'El profesor sustituto no está activo')
+    # Whoever already had it keeps it, whatever happened to them since; and who covered a
+    # session already ended may have left the school (R2-03).
+    if new_substitute is not None and (session_changed or substitute_changed):
+        if not new_substitute.active and not session_ended(payload.date,db.get(TimeSlot,payload.timeslot_id).end_time):
+            raise HTTPException(422,'El profesor sustituto no está activo')
         if new_substitute.id==absence.absent_teacher_id: raise HTTPException(422,'El profesor ausente no puede sustituirse a sí mismo')
         if teacher_absent_in(db,new_substitute.id,payload.date,payload.timeslot_id):
             raise HTTPException(422,'Ese profesor también está ausente en esa sesión y no puede cubrirla')
@@ -366,12 +385,8 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     # must describe what the previous substitute originally signed up to cover, not the
     # (possibly different) new group/classroom.
     old_date,old_timeslot_id=absence.date,absence.timeslot_id
-    held=assignment_of(db,absence)
-    old_substitute_id=held.teacher_id if held is not None else None
     old_told=_as_told(db,absence)
 
-    session_changed=payload.date!=old_date or payload.timeslot_id!=old_timeslot_id
-    substitute_changed=payload.substitute_id!=old_substitute_id
     # Phase 1B.1: a new date/session, or a new assignment, must be a real school session.
     # An absence stored with an incompatible session can still be edited otherwise (task,
     # classroom, group, observations): its date and session stay as they are.

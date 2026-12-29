@@ -60,7 +60,7 @@ class ReasonRequired(CommitmentError):
     status = 422
 
     def __init__(self):
-        super().__init__('La sesión ya ha terminado: indica el motivo de la corrección. No se ha guardado ningún cambio.', 'reason_required')
+        super().__init__('La sesión ya ha terminado o es de un curso cerrado: indica el motivo de la corrección. No se ha guardado ningún cambio.', 'reason_required')
 
 
 class ClosedAcademicYear(CommitmentError):
@@ -128,9 +128,13 @@ def academic_year_id(db: Session, day: date) -> int:
 
 def open_academic_year_id(db: Session, day: date) -> int:
     """The same, refusing a CLOSED one: a correction moves nothing into it nor out of it."""
-    found = academic_year_id(db, day)
-    if db.get(AcademicYear, found).status == 'CLOSED': raise ClosedAcademicYear()
-    return found
+    if year_closed(db, day): raise ClosedAcademicYear()
+    return academic_year_id(db, day)
+
+
+def year_closed(db: Session, day: date) -> bool:
+    """In a CLOSED year nobody is assigned, except by the CORRECTION of an administrator (R2-07)."""
+    return db.scalar(select(AcademicYear.id).where(AcademicYear.starts_on <= day, AcademicYear.ends_on >= day, AcademicYear.status == 'CLOSED')) is not None
 
 
 # ------------------------------------------------------------------ writing
@@ -155,6 +159,7 @@ def open_assignment(db: Session, recorder: Recorder, need, teacher_id: int, *, m
                     replaces: DutyAssignment | None = None) -> DutyAssignment:
     db.flush()
     require_locked(db, teacher_id, need.date, need.timeslot_id)
+    if recorder.kind != 'CORRECTION' and year_closed(db, need.date): raise ClosedAcademicYear()
     slot = db.get(TimeSlot, need.timeslot_id)
     operation = recorder.operation
     assignment = DutyAssignment(

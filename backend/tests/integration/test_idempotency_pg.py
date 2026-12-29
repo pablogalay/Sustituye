@@ -261,14 +261,14 @@ def test_a_failed_request_leaves_no_key_and_the_key_stays_usable(pg_client, admi
     assert retry.json()['id'] != existing and counts(app_engine) == (2, 1)  # the cancelled one is kept (D-05)
 
 
-def test_a_failure_at_commit_leaves_neither_absence_nor_key(pg_client, admin_headers, pg_sessionmaker, app_engine, emails, monkeypatch):
+def test_a_failure_at_commit_leaves_neither_absence_nor_key(pg_client, admin_headers, pg_sessionmaker, app_engine, emails, monkeypatch, caplog):
     """Forces the COMMIT itself to fail (the key is claimed but never completed, so the
     deferred trigger refuses it): nothing of the request persists and no email is sent."""
     slots, teachers = seed_school(pg_sessionmaker)
     monkeypatch.setattr(idempotency, 'complete', lambda *args, **kwargs: None)
-    with pytest.raises(IntegrityError) as error:
-        pg_client.post('/absences', headers={**admin_headers, 'Idempotency-Key': KEY}, json=payload(slots, teachers[0]))
-    assert error.value.orig.diag.constraint_name == 'trg_idempotency_completed'
+    failed = pg_client.post('/absences', headers={**admin_headers, 'Idempotency-Key': KEY}, json=payload(slots, teachers[0]))
+    assert (failed.status_code, failed.json()['code']) == (500, 'integrity_error')
+    assert 'trg_idempotency_completed' in caplog.text
     assert counts(app_engine) == (0, 0)
     assert emails == []
 

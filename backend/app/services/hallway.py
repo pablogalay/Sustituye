@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, undefer
 from ..models import Availability, HallwayDuty, Teacher, TimeSlot
-from .commitments import CommitmentRequiresAdmin, assignment_of, open_assignment, release, released_by, requires_admin
+from .commitments import CommitmentRequiresAdmin, assignment_of, open_assignment, release, released_by, requires_admin, year_closed
 from .load import hallway_loads
 from .operations import Recorder
 from .sessions import WEEKDAYS, absent_teacher_ids, busy_teacher_ids, check_session, session_ended
@@ -75,11 +75,11 @@ def assign_hallway_duties(db:Session, recorder:Recorder, day, timeslot_id) -> li
     (design 2.3 and 7.6).
 
     A session that has ended is left as it was: a post created or staffed now would record a
-    duty nobody did, and D-14 would not let anyone release it.
+    duty nobody did, and D-14 would not let anyone release it. So is one of a closed year (R2-07).
     """
     slot=check_session(db,day,timeslot_id)
     db.flush()
-    if session_ended(day,slot.end_time):
+    if session_ended(day,slot.end_time) or year_closed(db,day):
         stored={x.post:x for x in db.scalars(select(HallwayDuty).where(HallwayDuty.date==day,HallwayDuty.timeslot_id==timeslot_id))}
         return [stored[post] for post in HALLWAY_POSTS if post in stored]
     candidates=_free_teachers(db,day,timeslot_id)
