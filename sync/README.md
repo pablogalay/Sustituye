@@ -79,7 +79,7 @@ variar del valor por defecto asumido en `educamadrid_sync/browser_login.py` y
 cd sync
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install --require-hashes -r requirements.lock
 playwright install chromium
 $env:EDUCAMADRID_HEADLESS = "false"
 python -m educamadrid_sync.run

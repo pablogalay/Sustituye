@@ -10,7 +10,7 @@ reported as not evaluated, never as correct:
 * PROD  production in the deployment window. Only with ``--allow-production``.
 
     cd backend
-    PREFLIGHT_DATABASE_URL=postgresql+psycopg://...@127.0.0.1:55433/sustituye_rehearsal \\
+    PREFLIGHT_DATABASE_URL=postgresql+psycopg://...@127.0.0.1:45433/sustituye_rehearsal \\
         python -m scripts.preflight_migration --phase PRE --output-dir C:/SustituyeEnsayo/informes
 
 It always works in a REPEATABLE READ READ ONLY transaction, never writes to the database and

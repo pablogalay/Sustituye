@@ -386,7 +386,7 @@ AppGema/
 
 ```bash
 cd backend
-pip install -r requirements.txt
+pip install --require-hashes -r requirements.lock
 pytest                     # tests rápidos (SQLite temporal en archivo, sin servicios externos)
 ```
 
@@ -396,6 +396,17 @@ terminar). Ignora cualquier `DATABASE_URL` del entorno y, al acabar la recolecci
 con código 3 si el motor global de `app.database` apunta a otra base. Así ninguna prueba
 puede escribir en `backend/substitutions.db` ni en una base real. No uses `--noconftest`
 ni `--confcutdir`: se saltarían esa protección.
+
+#### Dependencias
+
+`requirements.txt` dice qué paquetes usa cada servicio y `requirements.lock` fija **todos**, también
+los indirectos, con el hash de sus archivos. Las imágenes instalan solo desde el `.lock`. Vale para
+Windows y Linux, con Python 3.12 o posterior. Para cambiar una versión, edita `requirements.txt` y
+regenera el otro desde la raíz del repositorio (igual para `sync/`); las que no cambies se conservan:
+
+```bash
+uv pip compile backend/requirements.txt --universal --python-version 3.12 --generate-hashes -o backend/requirements.lock
+```
 
 #### Pruebas de integración PostgreSQL
 
@@ -637,13 +648,13 @@ sin publicar):
 
 - días sin clase, marcados por un administrador: ese día no se generan pasillos ni se registran
   ausencias, y la tarea diaria lo salta
-  ([docs/tareas-programadas.md](docs/tareas-programadas.md)).
+  ([docs/tareas-programadas.md](docs/tareas-programadas.md));
+- las imágenes instalan versiones fijas, con sus hashes (`requirements.lock`, `package-lock.json`).
 
 **Antes de cualquier despliegue falta**, como mínimo:
 
 - comprobar en el servidor que producción define un `JWT_SECRET` propio y qué revisión de
   Alembic tiene la base (D-JWT);
-- fijar las versiones de todas las dependencias transitivas del backend (D-LOCK);
 - identificar la imagen y el commit que hay hoy en producción, por etiqueta y *digest* (P-1);
 - decidir la estrategia de rollback tras reabrir el servicio y el rol que usaría la versión
   anterior (D-18 y D-30, documentadas en [docs/rollback.md](docs/rollback.md));

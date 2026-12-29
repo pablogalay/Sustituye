@@ -4,7 +4,7 @@ Until Phase 1C.0a the API container ran a seed on every start. This tool looks f
 traces it may have left (indicators I-1 to I-7) in a RESTORED COPY, never in production:
 
     cd backend
-    DIAGNOSE_DATABASE_URL=postgresql+psycopg://...@127.0.0.1:55433/sustituye_rehearsal \\
+    DIAGNOSE_DATABASE_URL=postgresql+psycopg://...@127.0.0.1:45433/sustituye_rehearsal \\
         python -m scripts.diagnose_seed_traces --output-dir C:/SustituyeEnsayo/informes
 
 It writes ``seed-traces-<date>.json`` and ``.md``: internal ids and counts only, never names
