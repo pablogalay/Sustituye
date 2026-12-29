@@ -8,11 +8,11 @@ from collections.abc import Iterable
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import Absence, Availability, DutyAssignment, Teacher
+from ..models import Absence, Availability, DutyAssignment, Teacher, TimeSlot
 from . import load
 from .commitments import make_teacher_available_for, open_assignment
 from .operations import Recorder
-from .sessions import absent_teacher_ids, session_is_valid, unreleasable_teacher_ids
+from .sessions import absent_teacher_ids, session_ended, session_is_valid, unreleasable_teacher_ids
 
 
 def _choose(db:Session, absence:Absence) -> tuple[Teacher,str]|None:
@@ -47,8 +47,10 @@ def _choose(db:Session, absence:Absence) -> tuple[Teacher,str]|None:
 
 def assign_substitute(db:Session, recorder:Recorder, absence:Absence, *, mode:str='AUTO', replaces:DutyAssignment|None=None) -> int|None:
     """Covers ``absence`` with the chosen teacher, releasing their corridor post of that
-    session. None, writing nothing, when nobody is available."""
+    session. None, writing nothing, when nobody is available or the session has ended: nobody
+    can be sent there any more, and who did cover it is not for the engine to invent (D-19)."""
     db.flush()
+    if session_ended(absence.date,db.get(TimeSlot,absence.timeslot_id).end_time): return None
     chosen=_choose(db,absence)
     if chosen is None: return None
     teacher,kind=chosen

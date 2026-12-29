@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timezone
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -217,3 +217,58 @@ def test_the_first_record_of_a_need_has_a_real_null_before(client, admin, sessio
     with sessions() as db:
         assert db.execute(text("SELECT count(*) FROM record_changes WHERE action = 'CREATE' AND before IS NULL")).scalar() >= 1
         assert db.execute(text("SELECT count(*) FROM record_changes WHERE action = 'CREATE' AND before IS NOT NULL")).scalar() == 0
+
+
+# ------------------------------------------------------------------ ended sessions (D-14, D-19)
+
+def after_the_session(monkeypatch, hour=12):
+    monkeypatch.setattr('app.services.sessions.now_utc', lambda: datetime(2099, 9, 7, hour, tzinfo=timezone.utc))
+
+
+def stored(sessions):
+    with sessions() as db: return [db.scalar(select(func.count()).select_from(model)) for model in (HallwayDuty, DutyAssignment, Operation, RecordChange)]
+
+
+def test_an_absence_registered_after_its_session_assigns_nobody(client, admin, sessions, monkeypatch):
+    """D-19 (a): it is recorded, without inventing who covered it nor who was in the corridors."""
+    available(sessions, 2, 3, 4)
+    after_the_session(monkeypatch)
+    sent = []
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda *a: sent.append(a))
+    response = register(client, admin)
+    assert (response.status_code, response.json()['substitute_teacher_id']) == (201, None)
+    assert stored(sessions) == [0, 0, 1, 1] and sent == []
+
+
+def test_an_absence_registered_after_a_session_its_teacher_worked_in_is_refused(client, admin, sessions, monkeypatch):
+    available(sessions, 2)
+    register(client, admin)
+    after_the_session(monkeypatch)
+    before = stored(sessions)
+    refused = register(client, admin, teacher=2)
+    assert (refused.status_code, refused.json()['code']) == (409, 'COMMITMENT_REQUIRES_ADMIN')
+    assert stored(sessions) == before
+
+
+def test_editing_an_absence_of_an_ended_session_does_not_staff_its_corridors(client, admin, sessions, monkeypatch):
+    absence_id = register(client, admin).json()['id']
+    available(sessions, 2, 3, 4)
+    after_the_session(monkeypatch)
+    before = stored(sessions)
+    body = {'date': DAY, 'timeslot_id': 1, 'class_group': 'G', 'classroom': 'R', 'task_left': 'x', 'observations': None, 'substitute_id': None}
+    assert client.put(f'/absences/{absence_id}', headers=admin, json=body).status_code == 200
+    assert stored(sessions) == before  # saving without changes writes nothing at all
+    assert client.put(f'/absences/{absence_id}', headers=admin, json=body | {'task_left': 'y'}).status_code == 200
+    assert stored(sessions) == [before[0], before[1], before[2] + 1, before[3] + 1]
+
+
+def test_generating_the_corridors_of_a_day_leaves_its_ended_sessions_alone(client, admin, sessions, monkeypatch):
+    available(sessions, 2, 3, 4)
+    with sessions() as db:
+        db.add(TimeSlot(id=2, weekday='Monday', period_number=2, start_time=time(15, 0), end_time=time(16, 0))); db.flush()
+        db.add_all([Availability(teacher_id=t, timeslot_id=2, duty_type='GUARD') for t in (2, 3, 4)]); db.commit()
+    after_the_session(monkeypatch, hour=10)  # 12:00 in Madrid
+    assert client.post('/hallway-duties/generate', headers=admin, params={'day': DAY}).status_code == 200
+    with sessions() as db:
+        assert {d.timeslot_id for d in db.scalars(select(HallwayDuty))} == {2}
+        assert {a.timeslot_id for a in db.scalars(select(DutyAssignment))} == {2}

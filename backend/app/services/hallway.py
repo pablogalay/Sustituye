@@ -70,11 +70,17 @@ def assign_hallway_duties(db:Session, recorder:Recorder, day, timeslot_id) -> li
     so records stored with an incompatible session are left untouched.
 
     A holder whose assignment only an administrator can release (LEGACY, closed, ended)
-    keeps the post, unless they are absent or covering a class in a session still to end:
-    then CommitmentRequiresAdmin (design 2.3 and 7.6).
+    keeps the post, unless they are absent or covering a class: then CommitmentRequiresAdmin
+    (design 2.3 and 7.6).
+
+    A session that has ended is left as it was: a post created or staffed now would record a
+    duty nobody did, and D-14 would not let anyone release it.
     """
     slot=check_session(db,day,timeslot_id)
     db.flush()
+    if session_ended(day,slot.end_time):
+        stored={x.post:x for x in db.scalars(select(HallwayDuty).where(HallwayDuty.date==day,HallwayDuty.timeslot_id==timeslot_id))}
+        return [stored[post] for post in HALLWAY_POSTS if post in stored]
     candidates=_free_teachers(db,day,timeslot_id)
     free_ids={teacher.id for teacher,_ in candidates}
     duties=_create_missing_posts(db,recorder,day,timeslot_id,
@@ -82,7 +88,7 @@ def assign_hallway_duties(db:Session, recorder:Recorder, day, timeslot_id) -> li
     held={post:assignment_of(db,duties[post]) for post in HALLWAY_POSTS}
     leaving={post:a for post,a in held.items() if a is not None and a.teacher_id not in free_ids}
     fixed=[a for a in leaving.values() if requires_admin(a)]
-    if fixed and not session_ended(day,slot.end_time):
+    if fixed:
         conflicting=set(db.scalars(absent_teacher_ids(day,timeslot_id)))|set(db.scalars(busy_teacher_ids(day,timeslot_id)))
         if any(a.teacher_id in conflicting for a in fixed): raise CommitmentRequiresAdmin(a for a in fixed if a.teacher_id in conflicting)
     for post,assignment in leaving.items():
