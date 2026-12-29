@@ -368,3 +368,77 @@ def test_015_downgrade_is_refused_once_something_was_written(disposable_schema):
         assert connection.execute(text('SELECT teacher_id FROM hallway_posts WHERE id = :i'), {'i': corridor}).scalar() == teachers[4]
         connection.rollback()
     assert state(disposable_schema) == before
+
+
+# ------------------------------------------------------------------ 016_scheduler_runs
+
+ADDED_BY_016 = {
+    'functions': {'need_cancelled_by()'},
+    'constraints': {'scheduler_runs.scheduler_runs_pkey', 'scheduler_runs.fk_scheduler_runs_operation', 'scheduler_runs.ck_scheduler_runs_job',
+                    'scheduler_runs.ck_scheduler_runs_trigger', 'scheduler_runs.ck_scheduler_runs_status', 'scheduler_runs.ck_scheduler_runs_finished'},
+    'triggers': {'absences.trg_absences_cancelled_by'},
+    'columns': {f'scheduler_runs.{c}' for c in ('id', 'job', 'run_date', 'trigger', 'status', 'started_at', 'finished_at', 'operation_id', 'detail')},
+}
+
+
+def migration_016():
+    spec = importlib.util.spec_from_file_location('migration_016', BACKEND_DIR / 'alembic' / 'versions' / '016_scheduler_runs.py')
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
+def database_at_015(engine):
+    database_at_014(engine)
+    run_alembic('upgrade', '015_projection_and_ledgers')
+
+
+def test_016_is_reversible_and_its_downgrade_restores_015_exactly(disposable_schema):
+    database_at_015(disposable_schema)
+    version, at_015, data = state(disposable_schema)
+    assert version == '015_projection_and_ledgers'
+    run_alembic('upgrade', '016_scheduler_runs')
+    version, at_016, after = state(disposable_schema)
+    assert version == '016_scheduler_runs' and after == data
+    assert {kind: set(at_016[kind]) - set(at_015[kind]) for kind in at_015} == ADDED_BY_016
+    changed = {(kind, k) for kind in at_015 for k in at_015[kind] if at_016[kind].get(k) != at_015[kind][k]}
+    assert changed == {('functions', 'history_guard_assignment()')}
+    source = (BACKEND_DIR / 'alembic' / 'versions' / '016_scheduler_runs.py').read_text(encoding='utf-8')
+    assert 'DISABLE TRIGGER' not in source and 'session_replication_role' not in source
+
+    run_alembic('downgrade', '015_projection_and_ledgers')
+    assert state(disposable_schema) == ('015_projection_and_ledgers', at_015, data)
+    run_alembic('upgrade', '016_scheduler_runs')
+    assert state(disposable_schema) == ('016_scheduler_runs', at_016, data)
+
+
+@pytest.mark.parametrize('written, told', [
+    ("INSERT INTO operations (kind, actor_type) VALUES ('SESSION_CLOSE', 'SCHEDULER')", '1 operation(s) written after the history migration and 0 execution(s)'),
+    ("INSERT INTO scheduler_runs (job, run_date, trigger, status, finished_at) VALUES ('DAILY_GENERATION', '2099-09-07', 'CATCH_UP', 'SKIPPED', now())",
+     '0 operation(s) written after the history migration and 1 execution(s)')])
+def test_016_downgrade_is_refused_once_something_was_written(disposable_schema, written, told):
+    """Design 9.4. The statements themselves work with that data: only the refusal stops them."""
+    database_at_015(disposable_schema)
+    at_015 = state(disposable_schema)[1]
+    run_alembic('upgrade', '016_scheduler_runs')
+    with disposable_schema.begin() as connection: connection.execute(text(written))
+    before = state(disposable_schema)
+    with pytest.raises(subprocess.CalledProcessError) as error: run_alembic('downgrade', '015_projection_and_ledgers')
+    assert f'Refusing to downgrade 016_scheduler_runs: {told}' in error.value.stderr, error.value.stderr
+    assert state(disposable_schema) == before
+    with disposable_schema.connect() as connection:
+        with Operations.context(MigrationContext.configure(connection)): migration_016().apply_downgrade()
+        assert definitions(connection) == at_015
+        connection.rollback()
+    assert state(disposable_schema) == before
+
+
+def test_016_refuses_a_post_without_the_weight_of_its_assignment(disposable_schema):
+    """H-06: 015 only compared the teacher."""
+    database_at_014(disposable_schema)
+    with disposable_schema.begin() as connection:
+        wrong = connection.execute(text('UPDATE hallway_posts SET weight = weight + 1 WHERE id = (SELECT min(hallway_post_id) FROM duty_assignments '
+                                        "WHERE status IN ('ASSIGNED','COMPLETED')) RETURNING id")).scalar_one()
+    run_alembic('upgrade', '015_projection_and_ledgers')
+    with pytest.raises(subprocess.CalledProcessError) as error: run_alembic('upgrade', 'head')
+    assert f'016_scheduler_runs refused: 1 corridor post(s) without the weight of their live assignment (hallway_posts {wrong})' in error.value.stderr, error.value.stderr
+    assert state(disposable_schema)[0] == '015_projection_and_ledgers'

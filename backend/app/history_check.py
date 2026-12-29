@@ -66,6 +66,7 @@ INTEGRITY = {
         AND NOT EXISTS (SELECT 1 FROM load_adjustments l WHERE l.operation_id = o.id)
         AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.operation_id = o.id)
         AND NOT EXISTS (SELECT 1 FROM hallway_posts h WHERE h.generated_operation_id = o.id)
+        AND NOT EXISTS (SELECT 1 FROM scheduler_runs s WHERE s.operation_id = o.id)
         AND NOT EXISTS (SELECT 1 FROM duty_assignments d WHERE o.id IN (d.opened_operation_id, d.closed_operation_id, d.confirmed_operation_id, d.annulled_operation_id))
         ORDER BY o.id""",
 }

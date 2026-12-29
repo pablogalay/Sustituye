@@ -246,6 +246,20 @@ def test_a_cancellation_without_its_record_is_refused(clean_db):
     refused(clean_db, lambda c: run(c, "UPDATE hallway_posts SET status = 'CANCELLED' WHERE id = :i", i=corridor), *UNRECORDED)
 
 
+def test_h04_who_cancelled_an_absence_is_written_once_when_it_is_cancelled(clean_db):
+    """016: the column names the operation that cancelled it, so it is evidence, like source."""
+    (p1, _), t = school(clean_db)
+    setting = 'UPDATE absences SET cancelled_operation_id = :o WHERE id = :i'
+    with clean_db.begin() as conn: active, cancelled, earlier = absence(conn, MONDAY, p1, t[0]), absence(conn, MONDAY, p1, t[1]), operation(conn, 'ABSENCE_CANCEL', 'ADMIN')
+    with clean_db.begin() as conn: cancel_absence(conn, cancelled, operation(conn, 'ABSENCE_CANCEL', 'ADMIN'))
+    protected = (RESTRICT, 'ck_need_cancelled_by')
+    for value in (earlier, None): refused(clean_db, lambda c: run(c, setting, o=value, i=cancelled), *protected)
+    refused(clean_db, lambda c: run(c, setting, o=operation(c, 'ABSENCE_CANCEL', 'ADMIN'), i=cancelled), *protected)
+    refused(clean_db, lambda c: run(c, setting, o=operation(c, 'ABSENCE_CANCEL', 'ADMIN'), i=active), *protected)  # still active
+    refused(clean_db, lambda c: cancel_absence(c, active, earlier), *protected)  # of another transaction
+    with clean_db.begin() as conn: cancel_absence(conn, active, operation(conn, 'ABSENCE_CANCEL', 'ADMIN'))
+
+
 @pytest.mark.parametrize('table', ['absences', 'hallway_posts'])
 def test_a_need_always_has_a_source(clean_db, table):
     (p1, _), t = school(clean_db)

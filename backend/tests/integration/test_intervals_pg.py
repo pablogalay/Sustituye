@@ -15,6 +15,7 @@ from .history_helpers import absence, assign, change_absence, close, one, operat
 from .test_history_backfill import FUTURE
 
 MONDAY = date(2099, 9, 7)
+PAST_MONDAY = date(2025, 9, 8)  # an assignment is COMPLETED only once its session has ended (016)
 RESTRICT = '23001'  # restrict_violation, raised by the duty_assignments guard
 
 
@@ -33,11 +34,13 @@ def refused(engine, build, sqlstate, constraint=None):
     return error.value
 
 
-def school(engine, teachers=4):
-    """Monday P1 08:25-09:20 and P2 09:20-10:15 of 2099/2100, ``teachers`` teachers."""
+def school(engine, teachers=4, past=False):
+    """Monday P1 08:25-09:20 and P2 09:20-10:15 of 2099/2100, ``teachers`` teachers. With
+    ``past``, of 2025/2026: PAST_MONDAY."""
     with engine.begin() as conn:
         slots, people = seed_people(conn, teachers)
-        year(conn, code='2099-2100', start='2099-09-01', end='2100-08-31')
+        if past: year(conn, code='2025-2026', start='2025-09-01', end='2026-08-31')
+        else: year(conn, code='2099-2100', start='2099-09-01', end='2100-08-31')
     return slots, people
 
 
@@ -337,12 +340,13 @@ def test_a_completed_assignment_occupies_and_a_released_one_does_not(clean_db):
     """Against the ABSENT branch, as for the new trigger: ASSIGNED and COMPLETED occupy."""
     (p1, p2), t = school(clean_db)
     with clean_db.begin() as conn:
-        completed = assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+        year(conn, code='2025-2026', start='2025-09-01', end='2026-08-31', status='PLANNED')
+        completed = assign(conn, operation(conn), t[2], absence_id=absence(conn, PAST_MONDAY, p1, t[0]))
         close(conn, completed, 'COMPLETED', operation(conn), evidence='SESSION_ENDED')
         released = assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p2, t[0]))
         close(conn, released, 'RELEASED', operation(conn), end_reason='TEACHER_ABSENT')
         absence(conn, MONDAY, p2, t[2])  # its only assignment there was released
-    refused(clean_db, lambda c: absence(c, MONDAY, p1, t[2]), *CONFLICT)  # the COMPLETED one still occupies
+    refused(clean_db, lambda c: absence(c, PAST_MONDAY, p1, t[2]), *CONFLICT)  # the COMPLETED one still occupies
     with clean_db.connect() as conn:
         assert one(conn, 'SELECT count(*) FROM absences WHERE absent_teacher_id = :t', t=t[2]) == 1
 

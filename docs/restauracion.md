@@ -179,7 +179,7 @@ restauración no tiene efecto sobre el servicio.
 
 ## Volcados antiguos
 
-`grants.sql` necesita la revisión 015 o posterior, y la API actual exige exactamente la suya.
+`grants.sql` necesita la revisión 016 o posterior, y la API actual exige exactamente la suya.
 
 - **Copia de la revisión 012:** pasos 1 a 4, migrar (`alembic upgrade head` con `sustituye_migrator`
   sobre la base nueva) y seguir en el paso 5.

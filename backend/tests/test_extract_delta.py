@@ -88,7 +88,7 @@ def test_refusals_exit_4_without_file_nor_url(case, code_text, capsys, recipient
 
 
 def test_queries_cover_the_delta_of_10_4():
-    assert extract_delta.TABLES == ('operations', 'record_changes', 'absences', 'duty_assignments', 'load_adjustments', 'email_logs')
+    assert extract_delta.TABLES == ('operations', 'record_changes', 'absences', 'duty_assignments', 'load_adjustments', 'email_logs', 'scheduler_runs')
     assert all(re.search(r':since\b', sql) or 'IN (SELECT id FROM operations WHERE occurred_at > :since)' in sql for sql in extract_delta.QUERIES.values())
     assert all(sql.split()[0] == 'SELECT' and not re.search(r'\b(INSERT|UPDATE|DELETE|ALTER|DROP|GRANT)\b', sql) for sql in extract_delta.QUERIES.values())
     assert "kind = 'MANUAL'" in extract_delta.QUERIES['load_adjustments']

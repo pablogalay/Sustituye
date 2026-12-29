@@ -18,7 +18,7 @@ Checks, in order (each finding has a stable code):
    including the composite keys of migration 009 (duty assignment -> absence / corridor post
    with the same date, session and academic year) and the polymorphic reference of
    record_changes (entity_type + entity_id);
-5. the CHECK constraints of the schema at revision 015 (V-CHECK, with the constraint name);
+5. the CHECK constraints of the schema at revision 016 (V-CHECK, with the constraint name);
 6. history invariants: at most one live assignment per need (V-LIVE), one live activity per
    teacher and session (V-TEACHER-SESSION), no two occupying non-LEGACY assignments of one
    teacher overlapping in real time, [session_start, session_end) on the same date
@@ -102,6 +102,7 @@ FOREIGN_KEYS = (
     ('load_adjustments', ('timeslot_id',), 'timeslots', ('id',)),
     ('load_adjustments', ('operation_id',), 'operations', ('id',)),
     ('idempotency_keys', ('operation_id',), 'operations', ('id',)),
+    ('scheduler_runs', ('operation_id',), 'operations', ('id',)),  # 016
 )
 # record_changes (entity_type, entity_id): constraint trigger of 009, not a foreign key
 POLYMORPHIC_ENTITIES = {'ABSENCE': 'absences', 'HALLWAY_POST': 'hallway_posts', 'ACADEMIC_YEAR': 'academic_years', 'AVAILABILITY': 'availability'}
@@ -210,6 +211,12 @@ CHECKS = {
         'ck_idempotency_keys_status': lambda r: r['response_status'] is None or 100 <= r['response_status'] <= 599,
         'ck_idempotency_keys_completion': lambda r: (r['response_status'] is None) == (r['completed_at'] is None),
     },
+    'scheduler_runs': {  # 016
+        'ck_scheduler_runs_job': lambda r: _in(r['job'], 'DAILY_GENERATION', 'SESSION_CLOSE', 'DAILY_FINALIZE', 'IDEMPOTENCY_CLEANUP'),
+        'ck_scheduler_runs_trigger': lambda r: _in(r['trigger'], 'SCHEDULED', 'CATCH_UP', 'MANUAL'),
+        'ck_scheduler_runs_status': lambda r: _in(r['status'], 'RUNNING', 'SUCCEEDED', 'FAILED', 'SKIPPED'),
+        'ck_scheduler_runs_finished': lambda r: (r['status'] == 'RUNNING') == (r['finished_at'] is None),
+    },
 }
 
 
@@ -268,7 +275,7 @@ def _check_tables(document, report) -> dict:
     """Structure, counts, nullability, primary keys and hashes. Returns {table: primary key}."""
     manifest, tables = document['manifest'], document['tables']
     if list(manifest.get('table_order') or []) != list(EXPORT_TABLES) or set(manifest['tables']) != set(EXPORT_TABLES) or set(tables) != set(EXPORT_TABLES):
-        report.error('V-TABLES', 'the set of tables differs from the 15 of revision 015')
+        report.error('V-TABLES', 'the set of tables differs from the 16 of revision 016')
     keys = {}
     for name in EXPORT_TABLES:
         entry, rows = manifest['tables'].get(name), tables.get(name)

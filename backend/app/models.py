@@ -1,5 +1,5 @@
 from datetime import date, datetime, time
-from sqlalchemy import CHAR, DDL, JSON, BigInteger, Boolean, CheckConstraint, Date, DateTime, FetchedValue, Float, ForeignKey, Integer, SmallInteger, String, Text, Time, UniqueConstraint, event
+from sqlalchemy import CHAR, DDL, JSON, BigInteger, Boolean, CheckConstraint, Date, DateTime, FetchedValue, Float, ForeignKey, Index, Integer, SmallInteger, String, Text, Time, UniqueConstraint, event, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .core.clock import now_utc
@@ -239,3 +239,24 @@ class IdempotencyKey(Base):
     response_body: Mapped[dict|None]=mapped_column(_JSONB,nullable=True)
     created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now_utc)
     completed_at: Mapped[datetime|None]=mapped_column(DateTime(timezone=True),nullable=True)
+
+
+class SchedulerRun(Base):
+    """One execution of a scheduled job (Phase 1C.5, migration 016; app/jobs.py). An operational
+    record, not history. ``detail`` holds counts and internal ids, never personal data."""
+    __tablename__='scheduler_runs'
+    __table_args__=(CheckConstraint("job IN ('DAILY_GENERATION','SESSION_CLOSE','DAILY_FINALIZE','IDEMPOTENCY_CLEANUP')",name='ck_scheduler_runs_job'),
+                    CheckConstraint("trigger IN ('SCHEDULED','CATCH_UP','MANUAL')",name='ck_scheduler_runs_trigger'),
+                    CheckConstraint("status IN ('RUNNING','SUCCEEDED','FAILED','SKIPPED')",name='ck_scheduler_runs_status'),
+                    CheckConstraint("(status = 'RUNNING') = (finished_at IS NULL)",name='ck_scheduler_runs_finished'),
+                    Index('uq_scheduler_runs_success','job','run_date',unique=True,
+                          **{f'{dialect}_where':text("status = 'SUCCEEDED' AND job = 'DAILY_GENERATION'") for dialect in ('postgresql','sqlite')}))
+    id: Mapped[int]=mapped_column(primary_key=True)
+    job: Mapped[str]=mapped_column(String(40))
+    run_date: Mapped[date]=mapped_column(Date)
+    trigger: Mapped[str]=mapped_column(String(20))
+    status: Mapped[str]=mapped_column(String(10))
+    started_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now_utc)
+    finished_at: Mapped[datetime|None]=mapped_column(DateTime(timezone=True),nullable=True)
+    operation_id: Mapped[int|None]=mapped_column(ForeignKey('operations.id',ondelete='RESTRICT'),nullable=True)
+    detail: Mapped[dict]=mapped_column(_JSONB,default=dict)

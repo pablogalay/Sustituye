@@ -17,6 +17,8 @@ from .test_history_backfill import FUTURE
 # assignment can only be released or cancelled before its session ends.
 DAY = str(FUTURE)
 OTHER_DAY = str(FUTURE + timedelta(days=7))
+# A Monday already over: since 016 an assignment is COMPLETED only once its session has ended.
+ENDED_DAY = '2025-10-06'
 
 
 @pytest.fixture()
@@ -25,6 +27,13 @@ def world(clean_db):
         slots, teachers = seed_people(conn, teachers=5)
         active = year(conn)
     return SimpleNamespace(engine=clean_db, slots=slots, teachers=teachers, year=active)
+
+
+@pytest.fixture()
+def ended_world(world):
+    """The same school, with the academic year of ENDED_DAY as well."""
+    with world.engine.begin() as conn: year(conn, code='2025-2026', start='2025-09-01', end='2026-08-31', status='PLANNED')
+    return world
 
 
 def refused(engine, build, match):
@@ -210,20 +219,20 @@ def test_the_same_teacher_may_work_other_sessions_and_released_rows_do_not_block
     accepted(world.engine, build)
 
 
-def test_completed_assignments_still_block_and_annulled_ones_do_not(world):
+def test_completed_assignments_still_block_and_annulled_ones_do_not(ended_world):
     def build_completed(c):
         op_id = operation(c)
-        done = assign(c, op_id, world.teachers[2], absence_id=absence(c, DAY, world.slots[0], world.teachers[0]))
+        done = assign(c, op_id, ended_world.teachers[2], absence_id=absence(c, ENDED_DAY, ended_world.slots[0], ended_world.teachers[0]))
         close(c, done, 'COMPLETED', op_id, evidence='SESSION_ENDED')
         return done
-    done = accepted(world.engine, build_completed)
-    refused(world.engine, lambda c: assign(c, operation(c), world.teachers[2], post_id=post(c, DAY, world.slots[0])), SAME_TEACHER_AND_TIME)
+    done = accepted(ended_world.engine, build_completed)
+    refused(ended_world.engine, lambda c: assign(c, operation(c), ended_world.teachers[2], post_id=post(c, ENDED_DAY, ended_world.slots[0])), SAME_TEACHER_AND_TIME)
 
     def annul_and_reuse(c):
         fix = operation(c, kind='CORRECTION', actor='ADMIN', reason='Registrada por error')
         c.execute(text("UPDATE duty_assignments SET status='ANNULLED', annulled_operation_id=:o, annulled_reason='RECORD_ERROR' WHERE id=:id"), {'o': fix, 'id': done})
-        assign(c, operation(c), world.teachers[2], post_id=post(c, DAY, world.slots[0]))
-    accepted(world.engine, annul_and_reuse)
+        assign(c, operation(c), ended_world.teachers[2], post_id=post(c, ENDED_DAY, ended_world.slots[0]))
+    accepted(ended_world.engine, annul_and_reuse)
 
 
 # ------------------------------------------------------------------ assignments: cascades and chains
@@ -312,6 +321,15 @@ def live(world):
     return world
 
 
+@pytest.fixture()
+def ended(ended_world):
+    """As ``live``, in a session that has already ended."""
+    def build(c):
+        return assign(c, operation(c, at='2025-10-01 10:00+00'), ended_world.teachers[1], absence_id=absence(c, ENDED_DAY, ended_world.slots[0], ended_world.teachers[0]))
+    ended_world.assignment = accepted(ended_world.engine, build)
+    return ended_world
+
+
 def test_assignments_cannot_be_deleted(live):
     refused(live.engine, lambda c: c.execute(text('DELETE FROM duty_assignments WHERE id=:id'), {'id': live.assignment}), 'cannot be deleted')
 
@@ -323,16 +341,17 @@ def test_identity_columns_are_immutable(live, column, value):
     refused(live.engine, lambda c: c.execute(text(f'UPDATE duty_assignments SET {column}=:v WHERE id=:id'), {'v': value, 'id': live.assignment}), 'immutable|fk_')
 
 
-def test_closing_records_operation_and_time(live):
+def test_closing_records_operation_and_time(ended):
     def build(c):
         closing = operation(c, kind='SESSION_CLOSE', actor='SCHEDULER')
-        close(c, live.assignment, 'COMPLETED', closing, evidence='SESSION_ENDED')
-        return c.execute(text('SELECT status, closed_at IS NOT NULL, completion_evidence FROM duty_assignments WHERE id=:id'), {'id': live.assignment}).one()
-    assert tuple(accepted(live.engine, build)) == ('COMPLETED', True, 'SESSION_ENDED')
+        close(c, ended.assignment, 'COMPLETED', closing, evidence='SESSION_ENDED')
+        return c.execute(text('SELECT status, closed_at IS NOT NULL, completion_evidence FROM duty_assignments WHERE id=:id'), {'id': ended.assignment}).one()
+    assert tuple(accepted(ended.engine, build)) == ('COMPLETED', True, 'SESSION_ENDED')
 
 
 @pytest.mark.parametrize('start,target', [('RELEASED', 'ASSIGNED'), ('RELEASED', 'COMPLETED'), ('COMPLETED', 'RELEASED'), ('COMPLETED', 'ASSIGNED'), ('CANCELLED', 'ASSIGNED')])
-def test_illegal_transitions_are_rejected(live, start, target):
+def test_illegal_transitions_are_rejected(request, start, target):
+    live = request.getfixturevalue('ended' if start == 'COMPLETED' else 'live')  # one session is over, the other is not
     accepted(live.engine, lambda c: close(c, live.assignment, start, operation(c), end_reason='SESSION_ENDED',
                                           evidence='SESSION_ENDED' if start == 'COMPLETED' else None))
     refused(live.engine, lambda c: c.execute(text(
@@ -352,62 +371,62 @@ def test_closing_needs_an_operation_not_older_than_the_opening(live):
     refused(live.engine, lambda c: close(c, live.assignment, 'RELEASED', operation(c, at='2026-09-01 10:00+00'), end_reason='TEACHER_ABSENT'), 'precedes')
 
 
-def test_non_legacy_rows_cannot_claim_legacy_evidence(live):
-    refused(live.engine, lambda c: close(c, live.assignment, 'COMPLETED', operation(c), evidence='LEGACY_RECORD'), 'ck_duty_assignments_legacy_evidence')
+def test_non_legacy_rows_cannot_claim_legacy_evidence(ended):
+    refused(ended.engine, lambda c: close(c, ended.assignment, 'COMPLETED', operation(c), evidence='LEGACY_RECORD'), 'ck_duty_assignments_legacy_evidence')
 
 
-def test_completed_needs_evidence(live):
-    refused(live.engine, lambda c: close(c, live.assignment, 'COMPLETED', operation(c), evidence=None), 'ck_duty_assignments_completed')
+def test_completed_needs_evidence(ended):
+    refused(ended.engine, lambda c: close(c, ended.assignment, 'COMPLETED', operation(c), evidence=None), 'ck_duty_assignments_completed')
 
 
-def test_completed_can_only_be_annulled_by_an_admin_correction_with_reason(live):
-    accepted(live.engine, lambda c: close(c, live.assignment, 'COMPLETED', operation(c, kind='SESSION_CLOSE', actor='SCHEDULER'), evidence='SESSION_ENDED'))
+def test_completed_can_only_be_annulled_by_an_admin_correction_with_reason(ended):
+    accepted(ended.engine, lambda c: close(c, ended.assignment, 'COMPLETED', operation(c, kind='SESSION_CLOSE', actor='SCHEDULER'), evidence='SESSION_ENDED'))
     annul = "UPDATE duty_assignments SET status='ANNULLED', annulled_operation_id=:o, annulled_reason=:r WHERE id=:id"
     # without an operation / reason code
-    refused(live.engine, lambda c: c.execute(text("UPDATE duty_assignments SET status='ANNULLED' WHERE id=:id"), {'id': live.assignment}), 'ANNULLED requires|ck_duty_assignments_annulled')
+    refused(ended.engine, lambda c: c.execute(text("UPDATE duty_assignments SET status='ANNULLED' WHERE id=:id"), {'id': ended.assignment}), 'ANNULLED requires|ck_duty_assignments_annulled')
     # with a non-correction operation
-    refused(live.engine, lambda c: c.execute(text(annul), {'o': operation(c, actor='ADMIN'), 'r': 'NOT_PERFORMED', 'id': live.assignment}), 'CORRECTION')
+    refused(ended.engine, lambda c: c.execute(text(annul), {'o': operation(c, actor='ADMIN'), 'r': 'NOT_PERFORMED', 'id': ended.assignment}), 'CORRECTION')
     # with a correction that is not the administrator's
-    refused(live.engine, lambda c: c.execute(text(annul), {'o': operation(c, kind='CORRECTION', actor='SYSTEM', reason='x'), 'r': 'NOT_PERFORMED', 'id': live.assignment}), 'CORRECTION')
+    refused(ended.engine, lambda c: c.execute(text(annul), {'o': operation(c, kind='CORRECTION', actor='SYSTEM', reason='x'), 'r': 'NOT_PERFORMED', 'id': ended.assignment}), 'CORRECTION')
     # a correction without a reason cannot even be recorded
-    refused(live.engine, lambda c: operation(c, kind='CORRECTION', actor='ADMIN'), 'ck_operations_correction_reason')
+    refused(ended.engine, lambda c: operation(c, kind='CORRECTION', actor='ADMIN'), 'ck_operations_correction_reason')
     # the right way
-    accepted(live.engine, lambda c: c.execute(text(annul), {'o': operation(c, kind='CORRECTION', actor='ADMIN', reason='No acudió'), 'r': 'NOT_PERFORMED', 'id': live.assignment}))
+    accepted(ended.engine, lambda c: c.execute(text(annul), {'o': operation(c, kind='CORRECTION', actor='ADMIN', reason='No acudió'), 'r': 'NOT_PERFORMED', 'id': ended.assignment}))
     # ANNULLED is final
-    refused(live.engine, lambda c: c.execute(text("UPDATE duty_assignments SET status='COMPLETED', annulled_operation_id=NULL, annulled_reason=NULL WHERE id=:id"),
-                                             {'id': live.assignment}), 'not allowed')
+    refused(ended.engine, lambda c: c.execute(text("UPDATE duty_assignments SET status='COMPLETED', annulled_operation_id=NULL, annulled_reason=NULL WHERE id=:id"),
+                                             {'id': ended.assignment}), 'not allowed')
 
 
-def test_correction_replaces_a_completed_assignment_with_another_teacher(live):
+def test_correction_replaces_a_completed_assignment_with_another_teacher(ended):
     def build(c):
-        close(c, live.assignment, 'COMPLETED', operation(c, kind='SESSION_CLOSE', actor='SCHEDULER'), evidence='SESSION_ENDED')
+        close(c, ended.assignment, 'COMPLETED', operation(c, kind='SESSION_CLOSE', actor='SCHEDULER'), evidence='SESSION_ENDED')
         fix = operation(c, kind='CORRECTION', actor='ADMIN', reason='La cubrió otro profesor')
-        c.execute(text("UPDATE duty_assignments SET status='ANNULLED', annulled_operation_id=:o, annulled_reason='RECORD_ERROR' WHERE id=:id"), {'o': fix, 'id': live.assignment})
-        new = assign(c, fix, live.teachers[2], absence_id=one(c, 'SELECT absence_id FROM duty_assignments WHERE id=:i', i=live.assignment),
-                     mode='CORRECTION', replaces=live.assignment, availability='NONE')
+        c.execute(text("UPDATE duty_assignments SET status='ANNULLED', annulled_operation_id=:o, annulled_reason='RECORD_ERROR' WHERE id=:id"), {'o': fix, 'id': ended.assignment})
+        new = assign(c, fix, ended.teachers[2], absence_id=one(c, 'SELECT absence_id FROM duty_assignments WHERE id=:i', i=ended.assignment),
+                     mode='CORRECTION', replaces=ended.assignment, availability='NONE')
         close(c, new, 'COMPLETED', fix, end_reason='CORRECTION', evidence='ADMIN_CONFIRMED')
         c.execute(text('UPDATE duty_assignments SET confirmed_operation_id=:o WHERE id=:id'), {'o': fix, 'id': new})
     # evidence ADMIN_CONFIRMED needs the confirming operation in the same UPDATE: the
     # two-step version above must fail, the single-step one below must pass
-    refused(live.engine, build, 'ck_duty_assignments_confirmed')
+    refused(ended.engine, build, 'ck_duty_assignments_confirmed')
 
     def build_ok(c):
-        close(c, live.assignment, 'COMPLETED', operation(c, kind='SESSION_CLOSE', actor='SCHEDULER'), evidence='SESSION_ENDED')
+        close(c, ended.assignment, 'COMPLETED', operation(c, kind='SESSION_CLOSE', actor='SCHEDULER'), evidence='SESSION_ENDED')
         fix = operation(c, kind='CORRECTION', actor='ADMIN', reason='La cubrió otro profesor')
-        c.execute(text("UPDATE duty_assignments SET status='ANNULLED', annulled_operation_id=:o, annulled_reason='RECORD_ERROR' WHERE id=:id"), {'o': fix, 'id': live.assignment})
-        new = assign(c, fix, live.teachers[2], absence_id=one(c, 'SELECT absence_id FROM duty_assignments WHERE id=:i', i=live.assignment),
-                     mode='CORRECTION', replaces=live.assignment, availability='NONE')
+        c.execute(text("UPDATE duty_assignments SET status='ANNULLED', annulled_operation_id=:o, annulled_reason='RECORD_ERROR' WHERE id=:id"), {'o': fix, 'id': ended.assignment})
+        new = assign(c, fix, ended.teachers[2], absence_id=one(c, 'SELECT absence_id FROM duty_assignments WHERE id=:i', i=ended.assignment),
+                     mode='CORRECTION', replaces=ended.assignment, availability='NONE')
         c.execute(text("UPDATE duty_assignments SET status='COMPLETED', closed_operation_id=:o, end_reason='CORRECTION', completion_evidence='ADMIN_CONFIRMED', "
                        "confirmed_operation_id=:o WHERE id=:id"), {'o': fix, 'id': new})
-    accepted(live.engine, build_ok)
+    accepted(ended.engine, build_ok)
 
 
-def test_completion_can_be_confirmed_once_by_an_administrator(live):
-    accepted(live.engine, lambda c: close(c, live.assignment, 'COMPLETED', operation(c, kind='SESSION_CLOSE', actor='SCHEDULER'), evidence='SESSION_ENDED'))
+def test_completion_can_be_confirmed_once_by_an_administrator(ended):
+    accepted(ended.engine, lambda c: close(c, ended.assignment, 'COMPLETED', operation(c, kind='SESSION_CLOSE', actor='SCHEDULER'), evidence='SESSION_ENDED'))
     confirm = "UPDATE duty_assignments SET completion_evidence='ADMIN_CONFIRMED', confirmed_operation_id=:o WHERE id=:id"
-    refused(live.engine, lambda c: c.execute(text(confirm), {'o': operation(c, kind='COMPLETION_CONFIRM', actor='SYSTEM'), 'id': live.assignment}), 'confirmation')
-    accepted(live.engine, lambda c: c.execute(text(confirm), {'o': operation(c, kind='COMPLETION_CONFIRM', actor='ADMIN'), 'id': live.assignment}))
-    refused(live.engine, lambda c: c.execute(text(confirm), {'o': operation(c, kind='COMPLETION_CONFIRM', actor='ADMIN'), 'id': live.assignment}), 'not allowed')
+    refused(ended.engine, lambda c: c.execute(text(confirm), {'o': operation(c, kind='COMPLETION_CONFIRM', actor='SYSTEM'), 'id': ended.assignment}), 'confirmation')
+    accepted(ended.engine, lambda c: c.execute(text(confirm), {'o': operation(c, kind='COMPLETION_CONFIRM', actor='ADMIN'), 'id': ended.assignment}))
+    refused(ended.engine, lambda c: c.execute(text(confirm), {'o': operation(c, kind='COMPLETION_CONFIRM', actor='ADMIN'), 'id': ended.assignment}), 'not allowed')
 
 
 # ------------------------------------------------------------------ needs, deletions and availability

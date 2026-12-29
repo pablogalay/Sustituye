@@ -78,6 +78,8 @@ def populated(pg_engine):
         assign(conn, opened, ids['t'][1], absence_id=need)
         conn.execute(text("INSERT INTO idempotency_keys (actor_scope, route, key, request_hash, operation_id, response_status, response_body, completed_at) "
                           "VALUES ('admin', 'POST /absences', 'synthetic', repeat('a', 64), :o, 201, '{\"id\": 1}', now())"), {'o': opened})
+        conn.execute(text("INSERT INTO scheduler_runs (job, run_date, trigger, status, finished_at, operation_id, detail) "
+                          "VALUES ('DAILY_GENERATION', :d, 'SCHEDULED', 'SUCCEEDED', now(), :o, '{\"created\": 1}')"), {'d': day, 'o': opened})
     yield pg_engine
     truncate_all()
 
@@ -176,7 +178,7 @@ def run_post_preflight(monkeypatch, folder: Path) -> dict:
 # ------------------------------------------------------------------ B-05
 def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_database, tmp_path):
     original = examine(admin_engine())
-    assert len(original['contents']) == 16 and all(rows > 0 for rows, _ in original['contents'].values()), original['contents']
+    assert len(original['contents']) == 17 and all(rows > 0 for rows, _ in original['contents'].values()), original['contents']
 
     dump = tmp_path / 'backup.dump'
     done = program('pg_dump', role_url('sustituye_backup'), '-Fc', '-f', str(dump))
@@ -193,11 +195,11 @@ def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_dat
     assert restored['contents'] == original['contents']
     assert restored['objects'] == original['objects']
     assert restored['privileges'] == original['privileges'] != []
-    assert restored['sequences'] == original['sequences'] and len(restored['sequences']) == 14
+    assert restored['sequences'] == original['sequences'] and len(restored['sequences']) == 15
     for name, (table, last, used, greatest) in restored['sequences'].items(): assert used and last >= greatest, (name, table)
 
     with new_database.connect() as conn:
-        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == startup_checks.EXPECTED_ALEMBIC_REVISION == '015_projection_and_ledgers'
+        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == startup_checks.EXPECTED_ALEMBIC_REVISION == '016_scheduler_runs'
         owners = conn.execute(text("""SELECT DISTINCT pg_get_userbyid(c.relowner) FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'S')""")).scalars().all()
         assert owners == ['sustituye_migrator']
         assert conn.execute(text("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'")).scalar() == 'sustituye_migrator'

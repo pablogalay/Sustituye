@@ -221,7 +221,9 @@ PINNED = (
     'temporal_assignment_conflicts(integer,date,time without time zone,time without time zone,integer,boolean)',
     # 015_projection_and_ledgers
     'operation_transaction()', 'need_reject_reactivation()', 'need_cancelled_check()', 'load_adjustment_operation()', 'project_assignment()',
-    'need_reject_projected_write()', 'need_recorded_check()')
+    'need_reject_projected_write()', 'need_recorded_check()',
+    # 016_scheduler_runs
+    'need_cancelled_by()')
 
 
 @pytest.mark.parametrize('function', PINNED)
@@ -387,6 +389,18 @@ def test_after_the_session_ends_it_can_no_longer_be_released_nor_cancelled(clean
             finish(conn, row, status, **op)
         error = refused(clean_db, build, '23514', 'ck_duty_assignments_closing_time')
         assert 'only COMPLETED or ANNULLED' in str(error.orig)
+
+
+@pytest.mark.parametrize('zone', ZONES)
+@pytest.mark.parametrize('mode, op', [('AUTO', dict(kind='SESSION_CLOSE', actor='SCHEDULER')), ('AUTO', CORRECTION), ('LEGACY', dict(kind='SESSION_CLOSE', actor='SCHEDULER'))])
+def test_h07_before_the_session_ends_it_cannot_be_completed(clean_db, mode, op, zone):
+    """016 (design 2.2): COMPLETED says the session ended with it still assigned."""
+    row = place(clean_db, +1, mode)
+    def build(conn):
+        conn.execute(text(f"SET LOCAL TIME ZONE '{zone}'"))
+        finish(conn, row, 'COMPLETED', **op)
+    refused(clean_db, build, '23514', 'ck_duty_assignments_completion_time')
+    finished(row, 'RELEASED', **CORRECTION)
 
 
 def test_after_the_session_ends_it_can_be_completed(clean_db):

@@ -14,7 +14,7 @@ from app.services.operations import SYSTEM, Actor, Recorder
 from .conftest import run_alembic
 from .history_helpers import absence, assign, close, one, operation, post
 from .test_history_backfill import FUTURE
-from .test_intervals_pg import MONDAY, legacy_school, school  # noqa: F401  (fixture)
+from .test_intervals_pg import MONDAY, PAST_MONDAY, legacy_school, school  # noqa: F401  (fixture)
 
 DIVERGENT = """
 SELECT 'absences', a.id FROM absences a WHERE a.substitute_teacher_id IS DISTINCT FROM
@@ -52,9 +52,9 @@ def test_opening_projects_the_teacher_and_closing_empties_the_column(clean_db, s
 
 
 def test_completing_and_confirming_keep_the_teacher_and_annulling_afterwards_empties_it(clean_db):
-    (p1, _), t = school(clean_db)
+    (p1, _), t = school(clean_db, past=True)
     with clean_db.begin() as conn:
-        need = absence(conn, MONDAY, p1, t[0])
+        need = absence(conn, PAST_MONDAY, p1, t[0])
         held = assign(conn, operation(conn), t[1], absence_id=need)
         close(conn, held, 'COMPLETED', operation(conn, 'SESSION_CLOSE', 'SCHEDULER'), evidence='SESSION_ENDED')
         assert substitute(conn, need) == t[1]
@@ -68,10 +68,10 @@ def test_completing_and_confirming_keep_the_teacher_and_annulling_afterwards_emp
 
 def test_the_projection_converges_after_a_correction(clean_db):
     """What a correction (Phase 1C.3) will do: annul who did not come and record who did, in one
-    transaction and as the application role's trigger sees it. Twice, back to the first teacher."""
-    (p1, _), t = school(clean_db)
+    transaction. Twice, back to the first teacher."""
+    (p1, _), t = school(clean_db, past=True)
     with clean_db.begin() as conn:
-        need, row = absence(conn, MONDAY, p1, t[0]), post(conn, MONDAY, p1)
+        need, row = absence(conn, PAST_MONDAY, p1, t[0]), post(conn, PAST_MONDAY, p1)
         held = {'absence_id': assign(conn, operation(conn), t[1], absence_id=need), 'post_id': assign(conn, operation(conn), t[2], post_id=row, weight=1.5)}
         for assignment in held.values(): close(conn, assignment, 'COMPLETED', operation(conn, 'SESSION_CLOSE', 'SCHEDULER'), evidence='SESSION_ENDED')
     needs = {'absence_id': need, 'post_id': row}
