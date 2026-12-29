@@ -93,6 +93,11 @@ def test_b01_export_is_complete_against_information_schema_and_pg_sequences(popu
     assert dict(manifest['tables']['absences']['columns'][0]) == {'name': 'id', 'type': 'integer', 'nullable': False}
     assert {c['name']: c['type'] for c in manifest['tables']['absences']['columns']}['created_at'] == 'timestamp with time zone'
     assert all(value.endswith('Z') for value in (row['created_at'] for row in document['tables']['absences']))
+    # migration 014: the hours copied into every assignment travel in the file, never null
+    assert {c['name']: c['nullable'] for c in manifest['tables']['duty_assignments']['columns'] if c['name'].startswith('session_')} == \
+        {'session_date': False, 'session_start': False, 'session_end': False}
+    hours = {slot['id']: (slot['start_time'], slot['end_time']) for slot in document['tables']['timeslots']}
+    assert all((row['session_start'], row['session_end']) == hours[row['timeslot_id']] for row in document['tables']['duty_assignments'])
 
 
 def test_b02_two_exports_without_writes_give_the_same_hashes(populated, api):

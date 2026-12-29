@@ -18,9 +18,12 @@ Checks, in order (each finding has a stable code):
    including the composite keys of migration 009 (duty assignment -> absence / corridor post
    with the same date, session and academic year) and the polymorphic reference of
    record_changes (entity_type + entity_id);
-5. the CHECK constraints of the schema at revision 013 (V-CHECK, with the constraint name);
+5. the CHECK constraints of the schema at revision 014 (V-CHECK, with the constraint name);
 6. history invariants: at most one live assignment per need (V-LIVE), one live activity per
-   teacher and session (V-TEACHER-SESSION), at most one ACTIVE academic year (V-ACTIVE-YEAR),
+   teacher and session (V-TEACHER-SESSION), no two occupying non-LEGACY assignments of one
+   teacher overlapping in real time, [session_start, session_end) on the same date
+   (V-REAL-TIME, the offline equivalent of ex_duty_assignments_real_time, migration 014),
+   at most one ACTIVE academic year (V-ACTIVE-YEAR),
    absences and corridor posts inside their academic year (V-YEAR-RANGE); and, as WARNINGS
    that do not make the file invalid, the projection (absences.substitute_teacher_id,
    hallway_posts.teacher_id) different from the live assignment (W-PROJECTION): the pre-1C
@@ -261,7 +264,7 @@ def _check_tables(document, report) -> dict:
     """Structure, counts, nullability, primary keys and hashes. Returns {table: primary key}."""
     manifest, tables = document['manifest'], document['tables']
     if list(manifest.get('table_order') or []) != list(EXPORT_TABLES) or set(manifest['tables']) != set(EXPORT_TABLES) or set(tables) != set(EXPORT_TABLES):
-        report.error('V-TABLES', 'the set of tables differs from the 15 of revision 013')
+        report.error('V-TABLES', 'the set of tables differs from the 15 of revision 014')
     keys = {}
     for name in EXPORT_TABLES:
         entry, rows = manifest['tables'].get(name), tables.get(name)
@@ -331,6 +334,17 @@ def _check_history(tables, report) -> None:
         if count > 1: report.error('V-LIVE', f'{kind} need {need}: {count} live assignments')
     for (teacher, day, slot), count in Counter((a['teacher_id'], a['session_date'], a['timeslot_id']) for a in live).items():
         if count > 1: report.error('V-TEACHER-SESSION', f'teacher {teacher} has {count} live activities on {day} session {slot}')
+    by_teacher_day = defaultdict(list)
+    for a in live:
+        if a.get('mode') == 'LEGACY': continue
+        if a.get('session_start') is None or a.get('session_end') is None:  # damaged, or exported before 014
+            report.error('V-REAL-TIME', f"duty_assignments[id={a['id']}] has no session hours")
+        else: by_teacher_day[a['teacher_id'], a['session_date']].append(a)
+    for (teacher, day), rows in by_teacher_day.items():
+        for i, x in enumerate(rows):
+            for y in rows[i + 1:]:
+                if x['session_start'] < y['session_end'] and y['session_start'] < x['session_end']:  # ISO times compare as text
+                    report.error('V-REAL-TIME', f"teacher {teacher} on {day}: assignments {x['id']} and {y['id']} overlap in real time")
     active = [y['id'] for y in tables.get('academic_years', []) if y.get('status') == 'ACTIVE']
     if len(active) > 1: report.error('V-ACTIVE-YEAR', f'{len(active)} ACTIVE academic years (ids {sorted(active)}); at most one')
     years = {y['id']: y for y in tables.get('academic_years', [])}

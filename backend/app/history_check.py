@@ -6,7 +6,8 @@ Runs only SELECTs inside a transaction that is rolled back. Exit code 0 when eve
 passes, 1 otherwise. Two kinds of checks:
 
 * integrity: must always hold (years containing their records, no simultaneous live
-  activities, one live assignment per need, a single active year).
+  activities, one live assignment per need, a single active year; since migration 014 the
+  hours copied into every assignment and its real-time exclusivity).
 * legacy anomalies (Phase 1B.1, informative): impossible dates/sessions and real-time
   conflicts among records the backfill marked LEGACY. Kept unchanged; never fail.
   The same checks on non-LEGACY records are integrity checks.
@@ -19,9 +20,10 @@ import sys
 from sqlalchemy import text
 from .database import engine
 
-from .core.temporal import temporal_queries
+from .core.temporal import assignment_queries, temporal_queries
 
 _T = temporal_queries()
+_A = assignment_queries()
 
 INTEGRITY = {
     'records inside the academic year they belong to': """
@@ -39,6 +41,11 @@ INTEGRITY = {
     'no non-LEGACY record on an impossible date/session (weekend or wrong weekday)': f"SELECT * FROM ({_T['sessions']}) s WHERE NOT legacy ORDER BY date, kind, id",
     'no teacher with overlapping activities (or working while absent) involving a non-LEGACY record':
         f"SELECT * FROM ({_T['overlaps']}) o WHERE NOT legacy ORDER BY date, teacher_id, first",
+    # Phase 1C.1 (migration 014): the same exclusivity on duty_assignments, by the real interval
+    # each assignment carries (the GiST, the trigger 3.6 and the ABSENT branch refuse it).
+    'every assignment keeps the hours of its session': f"SELECT * FROM ({_A['session_times']}) s ORDER BY date, id",
+    'no occupying assignment overlapping in real time (another one or an absence of its teacher) involving a non-LEGACY record':
+        f"SELECT * FROM ({_A['assignment_overlaps']}) o WHERE NOT legacy ORDER BY date, teacher_id, first",
 }
 
 # Reported, never failing: anomalies kept unchanged as history (records the backfill

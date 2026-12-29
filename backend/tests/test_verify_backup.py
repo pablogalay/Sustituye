@@ -210,6 +210,41 @@ def test_check_constraints_and_live_assignments(document):
     assert any(detail.startswith('ck_operations_kind_format operations[id=1]') for code, detail in report.errors if code == 'V-CHECK')
 
 
+@pytest.mark.parametrize('mode, start, end, reported', [
+    ('AUTO', '09:00:00.000000', '09:55:00.000000', True),     # overlaps 08:25-09:20 from 09:00
+    ('LEGACY', '09:00:00.000000', '09:55:00.000000', False),  # LEGACY rows are left out, as in the GiST
+    ('AUTO', '09:20:00.000000', '10:15:00.000000', False),    # consecutive sessions
+])
+def test_v_real_time_two_occupying_assignments_overlapping_in_real_time(document, mode, start, end, reported):
+    """Migration 014: the offline equivalent of ex_duty_assignments_real_time."""
+    other = dict(document['tables']['duty_assignments'][0], id=2, timeslot_id=2, session_start=start, session_end=end)
+    if mode == 'LEGACY':
+        document['tables']['duty_assignments'][0]['mode'] = 'LEGACY'
+        other['mode'] = 'LEGACY'
+    document['tables']['duty_assignments'].append(other)
+    with_sequences(rehash(document))
+    details = [detail for code, detail in verify_document(document).errors if code == 'V-REAL-TIME']
+    assert details == (['teacher 2 on 2026-10-05: assignments 1 and 2 overlap in real time'] if reported else [])
+
+
+@pytest.mark.parametrize('damage', ['null', 'missing'])
+def test_v_real_time_reports_assignments_without_hours_instead_of_failing(document, damage):
+    """A damaged file, or one exported before 014 (no such columns), is invalid; it never stops the verifier."""
+    rows = document['tables']['duty_assignments']
+    rows.append(dict(rows[0], id=2, timeslot_id=2))
+    if damage == 'null':
+        rows[1]['session_end'] = None
+    else:
+        for row in rows: del row['session_start'], row['session_end']
+        entry = document['manifest']['tables']['duty_assignments']
+        entry['columns'] = [c for c in entry['columns'] if c['name'] not in ('session_start', 'session_end')]
+    with_sequences(rehash(document))
+    report = verify_document(document)
+    assert [detail for code, detail in report.errors if code == 'V-REAL-TIME'] == \
+        [f'duty_assignments[id={i}] has no session hours' for i in ((2,) if damage == 'null' else (1, 2))]
+    assert ('V-NULL' in report.codes) == (damage == 'null')
+
+
 def test_a_sequence_never_called_with_rows_is_invalid(document):
     entry = next(s for s in document['sequences'] if s['table'] == 'teachers')
     entry.update(is_called=False, last_value=1)

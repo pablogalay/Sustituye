@@ -338,7 +338,7 @@ AppGema/
 │   │   ├── backup.py          # Exportar / importar base de datos
 │   │   ├── core/              # clock · idempotency · startup_checks (autocomprobación al arrancar)
 │   │   └── devtools/seed_demo.py  # Datos de demostración (nunca se ejecuta solo)
-│   ├── alembic/               # Migraciones (001 … 013)
+│   ├── alembic/               # Migraciones (001 … 014)
 │   └── tests/                 # pytest (SQLite) · integration/ (PostgreSQL real)
 ├── frontend/                  # SPA React 18 + MUI (Vite)
 │   ├── src/                   # main.tsx (arranque) · App.tsx (navegación) · pages/ · components/
@@ -512,6 +512,23 @@ ensayo, del que solo se conservan recuentos:
 - procedimiento de restauración de un `pg_dump` ([docs/restauracion.md](docs/restauracion.md));
 - kit de rollback sin ejecutar ([docs/rollback.md](docs/rollback.md)).
 
+**Subfase 1C.1 — exclusividad por intervalos reales: implementada** (migración
+`014_assignment_intervals`, rama `fase-1c1`, sin publicar), probada con las mismas baterías:
+
+- cada asignación de `duty_assignments` guarda las horas reales de su sesión
+  (`session_start`, `session_end`), copiadas de `timeslots` e inmutables;
+- restricción de exclusión diferida `ex_duty_assignments_real_time`: un profesor no puede tener
+  dos asignaciones ocupantes (no LEGACY) cuyos intervalos se solapen; las sesiones consecutivas
+  no chocan;
+- trigger diferido que comprueba cada asignación nueva frente a las LEGACY y frente a las
+  ausencias del profesor, y la comprobación de ausencias ampliada a `duty_assignments`; los tres
+  mecanismos responden con un único 409 (`ex_teacher_real_time`);
+- pruebas de concurrencia (dos transacciones a la vez, 50 repeticiones) y de triggers diferidos;
+- `history_check`, el preflight (E-12) y el verificador de copias (`V-REAL-TIME`) conocen los
+  intervalos nuevos.
+
+La aplicación todavía no escribe `duty_assignments`: eso llega con la subfase 1C.2.
+
 **Antes de cualquier despliegue falta**, como mínimo:
 
 - comprobar en el servidor que producción define un `JWT_SECRET` propio y qué revisión de
@@ -521,7 +538,7 @@ ensayo, del que solo se conservan recuentos:
 - decidir la estrategia de rollback tras reabrir el servicio y el rol que usaría la versión
   anterior (D-18 y D-30, documentadas en [docs/rollback.md](docs/rollback.md));
 - probar el frontend en el navegador;
-- completar las subfases 1C.1 a 1C.6 y el ensayo integral con autorización expresa.
+- completar las subfases 1C.2 a 1C.6 y el ensayo integral con autorización expresa.
 
 ---
 

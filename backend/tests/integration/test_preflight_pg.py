@@ -350,6 +350,37 @@ def test_e12_a_real_overlap_with_records_that_are_not_legacy(migrated, run):
     assert run('POST', code=2)['detected'] == {'E-12'}
 
 
+def add_assignments(school, mode):
+    """Migration 014: two assignments of one teacher on two corridor posts of one session (overlap
+    08:00-08:50 in real time) in duty_assignments only, the old columns empty. Superuser, replica."""
+    legacy = mode == 'LEGACY'
+    with admin_engine().begin() as conn:
+        conn.execute(text('SET LOCAL session_replication_role = replica'))
+        year = conn.execute(text("INSERT INTO academic_years (code, name, starts_on, ends_on, status, activated_at) "
+                                 "VALUES ('2026-2027', '2026-2027', '2026-09-01', '2027-08-31', 'ACTIVE', now()) RETURNING id")).scalar()
+        opened = conn.execute(text('INSERT INTO operations (kind, actor_type) VALUES (:k, :a) RETURNING id'),
+                              {'k': 'LEGACY_MIGRATION' if legacy else 'AUTO_ASSIGN', 'a': 'LEGACY' if legacy else 'SYSTEM'}).scalar()
+        for post in ('GROUND', 'FIRST'):
+            need = school.post(conn, MONDAY, 'Monday', 1, post)
+            conn.execute(text('UPDATE hallway_posts SET source = :s, academic_year_id = :y WHERE id = :i'),
+                         {'s': 'LEGACY' if legacy else 'GENERATED', 'y': year, 'i': need})
+            known = 'NULL, NULL, NULL' if legacy else "'GUARD', 1, now()"
+            conn.execute(text(f"INSERT INTO duty_assignments (academic_year_id, activity_type, hallway_post_id, session_date, timeslot_id, session_start, session_end, "
+                              f"teacher_id, mode, availability_type, weight, assigned_at, opened_operation_id) "
+                              f"VALUES (:y, 'HALLWAY', :n, :d, :s, '09:00', '09:50', :t, :m, {known}, :o)"),
+                         {'y': year, 'n': need, 'd': MONDAY, 's': school.slots['Monday', 1], 't': school.t[1], 'm': mode, 'o': opened})
+
+
+@pytest.mark.parametrize('mode, code, detected', [('AUTO', 2, {'E-12'}), ('LEGACY', 0, set())])
+def test_e12_also_looks_at_the_real_intervals_of_duty_assignments(migrated, run, mode, code, detected):
+    """Migration 014 (I5): E-12 also reports the occupying assignments overlapping in real time
+    with a record that is not LEGACY; two LEGACY ones are history and do not block."""
+    add_assignments(migrated, mode)
+    report = run('POST', code=code)
+    assert report['detected'] == detected
+    if detected: assert report['by_code']['E-12']['count'] == 1
+
+
 def test_e16_a_record_without_source(migrated, run):
     add_posts(migrated, None, 'GROUND')
     report = run('POST', code=2)

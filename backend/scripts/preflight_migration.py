@@ -40,7 +40,7 @@ from sqlalchemy.engine import make_url  # noqa: E402
 
 from app.core.startup_checks import (EXPECTED_ALEMBIC_REVISION, KNOWN_JWT_SECRETS, MIN_JWT_SECRET_LENGTH,  # noqa: E402
                                      collect_problems)
-from app.core.temporal import temporal_queries  # noqa: E402
+from app.core.temporal import assignment_queries, temporal_queries  # noqa: E402
 from app.history_rehearsal import (ACCEPTED_START_REVISIONS, BLOCKING, SQL_AFTER_ACTIVE_YEAR, SQL_DOUBLE_COMMITMENT,  # noqa: E402
                                    SQL_DUPLICATED_ABSENCES, SQL_SELF_SUBSTITUTION, WARNINGS)
 from scripts.diagnose_seed_traces import (DETECTED as INDICATOR_DETECTED, EXIT_BLOCKING, EXIT_ERROR, EXIT_MANUAL, EXIT_OK,  # noqa: E402
@@ -355,7 +355,10 @@ def check_orphans(ctx: Context) -> Finding:
 
 
 def check_live_overlaps(ctx: Context) -> Finding:
-    found = rows(ctx.connection, f"SELECT * FROM ({ctx.queries()['overlaps']}) t WHERE NOT legacy ORDER BY date, teacher_id, first, second")
+    """POST only (the schema is at the expected revision, E-01): the old columns and, since
+    014, the occupying assignments of duty_assignments by their real interval."""
+    found = [*rows(ctx.connection, f"SELECT * FROM ({ctx.queries()['overlaps']}) t WHERE NOT legacy ORDER BY date, teacher_id, first, second"),
+             *rows(ctx.connection, f"SELECT * FROM ({assignment_queries()['assignment_overlaps']}) t WHERE NOT legacy ORDER BY date, teacher_id, first, second")]
     return ids_finding(f'teacher {row.teacher_id} {row.date}: {row.first} + {row.second}' for row in found)
 
 

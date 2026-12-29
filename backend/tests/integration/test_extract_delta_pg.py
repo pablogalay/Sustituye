@@ -113,6 +113,8 @@ def test_the_delta_holds_only_what_happened_after_since(timeline, capsys, monkey
     assert next(row for row in tables['absences'] if row['status'] == 'CANCELLED')['cancelled_operation_id'] in expected['operations']
     closed = next(row for row in tables['duty_assignments'] if row['status'] == 'RELEASED')
     assert closed['closed_operation_id'] in expected['operations'] and closed['opened_operation_id'] not in expected['operations']
+    # migration 014: the hours of each assignment (P1 08:25-09:20, P2 09:20-10:15) are in the delta
+    assert {(row['session_start'][:5], row['session_end'][:5]) for row in tables['duty_assignments']} == {('08:25', '09:20'), ('09:20', '10:15')}
     assert tables['email_logs'][0]['recipient_email'] == 'despues@x.test'
     # console: counts and hashes only
     assert 'RESULT extracted exit=0' in out and f"sha256={manifest['sha256']}" in out

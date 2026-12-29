@@ -396,3 +396,63 @@ def test_d06_the_api_answers_one_409_with_the_code_of_the_trigger(pg_client, adm
     with pg_sessionmaker() as db:
         assert db.execute(text('SELECT count(*) FROM absences WHERE absent_teacher_id = :t'), {'t': teachers[1]}).scalar() == 0
         assert db.execute(text('SELECT substitute_teacher_id FROM absences WHERE id = :i'), {'i': x}).scalar() == teachers[1]
+
+
+# ------------------------------------------------------------------ Q-16: history_check (I5)
+
+def replica(sql, **params):
+    """A write the guards would refuse, as a damaged or restored database could hold it:
+    bootstrap superuser, replica mode (no triggers)."""
+    with admin_engine().begin() as conn:
+        conn.execute(text('SET LOCAL session_replication_role = replica'))
+        conn.execute(text(sql), params)
+
+
+def integrity(engine):
+    from app.history_check import run
+    with engine.connect() as conn:
+        failures, _ = run(conn)
+    return {name: len(rows) for name, rows in failures.items()}
+
+
+HOURS = 'every assignment keeps the hours of its session'
+OVERLAP = 'no occupying assignment overlapping in real time (another one or an absence of its teacher) involving a non-LEGACY record'
+
+
+def test_history_check_reports_assignments_whose_hours_are_not_their_session(clean_db):
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        first = assign(conn, operation(conn), t[1], absence_id=absence(conn, MONDAY, p1, t[0]))
+    assert integrity(clean_db) == {}
+    replica('UPDATE duty_assignments SET session_end = :e WHERE id = :i', e='09:30', i=first)
+    assert integrity(clean_db) == {HOURS: 1}
+
+
+@pytest.mark.parametrize('mode', ['AUTO', 'LEGACY'])
+def test_history_check_reports_real_time_overlaps_of_assignments_not_legacy(clean_db, mode):
+    """t2 holds two assignments that overlap 09:00-09:20 (Monday P1 and a Tuesday session on the
+    same Monday) and is absent in P1: three pairs, refused by 014 unless every record is LEGACY."""
+    legacy = mode == 'LEGACY'
+    source = 'LEGACY' if legacy else None
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        tuesday = one(conn, "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Tuesday',1,'09:00','09:55') RETURNING id")
+        opened = operation(conn, 'LEGACY_MIGRATION', 'LEGACY') if legacy else operation(conn)
+        year_id = one(conn, "SELECT id FROM academic_years WHERE code = '2099-2100'")
+    new_absence = ("INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,academic_year_id,status,source) "
+                   "VALUES (:d,:s,:a,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'x',:y,'ACTIVE',:src)")
+    replica(new_absence, d=MONDAY, s=p1, a=t[0], y=year_id, src=source)
+    replica(new_absence, d=MONDAY, s=tuesday, a=t[1], y=year_id, src=source)
+    known = 'NULL, NULL, NULL' if legacy else "'GUARD', 1, now()"
+    replica(f"INSERT INTO duty_assignments (academic_year_id,activity_type,absence_id,session_date,timeslot_id,session_start,session_end,teacher_id,mode,"
+            f"availability_type,weight,assigned_at,opened_operation_id) "
+            f"SELECT a.academic_year_id,'SUBSTITUTION',a.id,a.date,a.timeslot_id,ts.start_time,ts.end_time,:t,:m,{known},:o "
+            f"FROM absences a JOIN timeslots ts ON ts.id = a.timeslot_id WHERE a.date = :d", t=t[2], m=mode, o=opened, d=MONDAY)
+    replica(new_absence, d=MONDAY, s=p1, a=t[2], y=year_id, src=source)  # t2 absent in P1 too
+    with clean_db.connect() as conn:
+        assert one(conn, 'SELECT count(*) FROM duty_assignments WHERE teacher_id = :t', t=t[2]) == 2
+    found = integrity(clean_db)
+    if legacy:
+        assert found == {}, found  # history: kept, never failing
+    else:  # assignment+assignment, P1 assignment+absence, Tuesday assignment+absence (the Monday/Tuesday absence also breaks the weekday rule)
+        assert found[OVERLAP] == 3, found

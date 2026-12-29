@@ -44,3 +44,37 @@ def temporal_queries(hallway: str = 'hallway_posts', history: bool = True) -> di
         JOIN timeslots sx ON sx.id = x.timeslot_id JOIN timeslots sy ON sy.id = y.timeslot_id
         WHERE sx.start_time < sy.end_time AND sy.start_time < sx.end_time AND NOT (x.role = 'ABSENT' AND y.role = 'ABSENT')"""
     return {'sessions': sessions, 'overlaps': overlaps}
+
+
+# --- Phase 1C.1 (migration 014): the real intervals of duty_assignments ----------------
+_OCCUPYING = "IN ('ASSIGNED','COMPLETED')"
+
+
+def assignment_queries() -> dict[str, str]:
+    """SELECTs over duty_assignments, only for a schema at 014 or later. 'session_times':
+    assignments whose session_start/session_end are not their session's hours (014 copies
+    them and the guard keeps them). 'assignment_overlaps': one teacher with two occupying
+    assignments, or an occupying assignment and an absence that is not cancelled, overlapping
+    in real time on the same date (design 3.1), same columns as 'overlaps'; ``legacy`` is true
+    when every record involved is LEGACY, the only case the guards of 014 still allow. Read only."""
+    session_times = """
+        SELECT d.id, d.session_date AS date, d.timeslot_id, d.mode = 'LEGACY' AS legacy
+        FROM duty_assignments d JOIN timeslots t ON t.id = d.timeslot_id
+        WHERE (d.session_start, d.session_end) IS DISTINCT FROM (t.start_time, t.end_time)"""
+    assignment_overlaps = f"""
+        SELECT x.teacher_id, x.session_date AS date, 'DOUBLE_ACTIVITY' AS conflict,
+               'ASSIGNMENT ' || x.id AS first, x.timeslot_id AS first_session,
+               'ASSIGNMENT ' || y.id AS second, y.timeslot_id AS second_session,
+               x.timeslot_id = y.timeslot_id AS same_session, x.mode = 'LEGACY' AND y.mode = 'LEGACY' AS legacy
+        FROM duty_assignments x JOIN duty_assignments y ON y.teacher_id = x.teacher_id AND y.session_date = x.session_date AND x.id < y.id
+        WHERE x.status {_OCCUPYING} AND y.status {_OCCUPYING}
+          AND x.session_start < y.session_end AND y.session_start < x.session_end
+        UNION ALL
+        SELECT x.teacher_id, x.session_date, 'ABSENT_AND_WORKING', 'ASSIGNMENT ' || x.id, x.timeslot_id,
+               'ABSENT absence ' || a.id, a.timeslot_id, x.timeslot_id = a.timeslot_id,
+               x.mode = 'LEGACY' AND a.source IS NOT DISTINCT FROM 'LEGACY'
+        FROM duty_assignments x
+        JOIN absences a ON a.absent_teacher_id = x.teacher_id AND a.date = x.session_date AND a.status IS DISTINCT FROM 'CANCELLED'
+        JOIN timeslots t ON t.id = a.timeslot_id
+        WHERE x.status {_OCCUPYING} AND x.session_start < t.end_time AND t.start_time < x.session_end"""
+    return {'session_times': session_times, 'assignment_overlaps': assignment_overlaps}
