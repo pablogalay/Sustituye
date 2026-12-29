@@ -1,9 +1,59 @@
 import json
 import logging
 import os
+import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+# A run never lasts this long: a lock older than this belongs to a process that died.
+STALE_LOCK_SECONDS = 30 * 60
+
+
+class AlreadyRunning(RuntimeError):
+    """Another run is using the files of data/."""
+
+
+@contextmanager
+def only_run(path: Path):
+    """One run at a time, whoever starts it: the button, the scheduled task, run_sync.ps1 or the
+    command line (R2-09). A file, and not a lock of the operating system, because the container
+    and the computer share data/ through a mounted folder."""
+    mine = uuid.uuid4().hex
+    _discard_stale(path, path.with_name(f"{path.name}.{mine}"))
+    try:
+        with open(path, "x", encoding="ascii") as lock:
+            lock.write(mine)
+    except FileExistsError:
+        raise AlreadyRunning("Another sync run is in progress") from None
+    try:
+        yield
+    finally:
+        # Not the one of whoever took over from a run that went on for too long.
+        if path.exists() and path.read_text(encoding="ascii") == mine:
+            path.unlink(missing_ok=True)
+
+
+def _discard_stale(path: Path, aside: Path) -> None:
+    """Moves the lock away before judging it again: of two processes that find it stale at once,
+    only one can move it, and one that moves a new lock by mistake gives it back."""
+    def stale(lock: Path) -> bool:
+        return time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS
+
+    try:
+        if not stale(path):
+            return
+        os.rename(path, aside)
+    except FileNotFoundError:
+        return
+    if not stale(aside):
+        os.rename(aside, path)
+        raise AlreadyRunning("Another sync run is in progress")
+    logger.warning("Ignoring the lock of a run that never finished")
+    aside.unlink(missing_ok=True)
 
 
 def _write(path: Path, data: dict) -> None:

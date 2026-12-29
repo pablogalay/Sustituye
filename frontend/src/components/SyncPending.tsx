@@ -9,6 +9,7 @@ const CAUSE:Record<string,string>={
   MAPPING:'La respuesta no coincide con los datos de la aplicación',
   IDEMPOTENCY_KEY_REUSED:'Esta respuesta ya se importó con otros datos',
   NOT_TRIED:'Todavía no se ha intentado importar',
+  NO_ANSWER:'La aplicación tardó demasiado en responder; se vuelve a intentar en la próxima sincronización',
   UNEXPECTED:'Error inesperado: consulta el registro del servicio de sincronización',
 };
 

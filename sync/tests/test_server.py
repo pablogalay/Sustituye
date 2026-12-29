@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from educamadrid_sync.server import app
+from educamadrid_sync.state_store import AlreadyRunning
 
 client = TestClient(app)
 
@@ -95,3 +96,9 @@ def test_pending_needs_the_token_and_lists_the_reasons(monkeypatch, tmp_path):
         response = client.get("/pending", headers={"X-Sync-Token": "correct-token"})
     assert response.status_code == 200 and "private" not in response.text
     assert [(item["response_id"], item["username"], item["code"]) for item in response.json()] == [("7", "ana", "NOT_TRIED")]
+
+
+def test_run_returns_409_when_a_run_was_started_outside_the_service(monkeypatch):
+    monkeypatch.setenv("SYNC_TRIGGER_TOKEN", "correct-token")
+    with patch("educamadrid_sync.server.run", side_effect=AlreadyRunning("x")):
+        assert client.post("/run", headers={"X-Sync-Token": "correct-token"}).status_code == 409

@@ -14,7 +14,8 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="EducaMadrid sync trigger")
 
 # The button and the scheduled task may arrive at once, and a run reads and rewrites the files of
-# data/. Per process: the container runs a single worker (Dockerfile).
+# data/. This one is per process and answers before anything starts; state_store.only_run also
+# sees the runs started outside this container.
 _running = threading.Lock()
 
 
@@ -51,6 +52,8 @@ def trigger_run(x_sync_token: str | None = Header(default=None, alias="X-Sync-To
         raise HTTPException(409, "Another sync run is in progress")
     try:
         return run()
+    except state_store.AlreadyRunning:
+        raise HTTPException(409, "Another sync run is in progress") from None
     except Exception as exc:
         # The cause may quote answers or addresses: it stays in this service's log.
         logger.exception("Triggered sync run failed")

@@ -4,6 +4,8 @@ at the module boundary, while mapping.py and state_store.py run for real
 against tmp_path so the persist-before-notify ordering and per-row error
 handling are exercised end-to-end, the way they actually run in production."""
 import json
+import os
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -348,3 +350,111 @@ def test_an_answer_already_registered_as_an_identical_absence_is_done_with(tmp_p
     assert (result["imported"], result["pending"]) == (2, 0)
     assert json.loads(settings.pending_responses_path.read_text(encoding="utf-8")) == {}
     assert json.loads(settings.imported_ids_path.read_text(encoding="utf-8")) == {"imported_ids": ["101", "102"]}
+
+
+# --- 030, R2-05: the reasons survive an API that stops answering --------------------
+
+
+def _run_until_it_fails(tmp_path, rows, client, error):
+    settings = _make_settings(tmp_path)
+    with patch("educamadrid_sync.run.get_settings", return_value=settings), \
+         patch("educamadrid_sync.run.browser_login.login", return_value={"cookies": []}), \
+         patch("educamadrid_sync.run.limesurvey_export.fetch_responses", return_value=rows), \
+         patch("educamadrid_sync.run.AppClient", return_value=client):
+        with pytest.raises(error):
+            run_module.run()
+    return settings, json.loads(settings.pending_reasons_path.read_text(encoding="utf-8"))
+
+
+def _refuse_then(error):
+    def answer(payload):
+        if payload["external_ref"] == "1":
+            raise AppClientError("409 x", 409, "COMMITMENT_REQUIRES_ADMIN", "Tiene una guardia", [31])
+        raise error
+    return answer
+
+
+def test_an_outage_halfway_keeps_the_reasons_already_known(tmp_path):
+    client = _fake_app_client(_refuse_then(httpx.ConnectError("refused")))
+    _, reasons = _run_until_it_fails(tmp_path, [_row(row_id=str(i)) for i in range(1, 5)], client, httpx.ConnectError)
+    assert reasons == {"1": {"code": "COMMITMENT_REQUIRES_ADMIN", "detail": "Tiene una guardia", "assignment_ids": [31]}}
+    client.close.assert_called_once()
+
+
+def test_a_slow_answer_leaves_that_response_pending_and_goes_on(tmp_path):
+    def answer(payload):
+        if payload["external_ref"] == "1":
+            raise httpx.ReadTimeout("slow")
+        return {"id": 1}
+    result, settings = _run_with(tmp_path, [_row(row_id="1"), _row(row_id="2")], _fake_app_client(answer))
+    assert result == {"fetched": 2, "complete": 2, "imported": 1, "pending": 1}
+    assert json.loads(settings.pending_reasons_path.read_text(encoding="utf-8")) == {"1": {"code": "NO_ANSWER", "detail": None}}
+
+
+def test_it_does_not_insist_forever_on_an_api_that_never_answers(tmp_path):
+    client = _fake_app_client(httpx.ReadTimeout("slow"))
+    _, reasons = _run_until_it_fails(tmp_path, [_row(row_id=str(i)) for i in range(1, 7)], client, httpx.ReadTimeout)
+    assert client.create_absence.call_count == run_module.MAX_UNANSWERED == len(reasons)
+
+
+# --- 030, R2-09: one run at a time, whoever starts it --------------------------------
+
+
+def test_a_run_started_elsewhere_stops_this_one_before_it_does_anything(tmp_path):
+    settings = _make_settings(tmp_path)
+    (settings.data_dir / "run.lock").touch()
+    with patch("educamadrid_sync.run.get_settings", return_value=settings), \
+         patch("educamadrid_sync.run.browser_login.login") as login:
+        with pytest.raises(run_module.state_store.AlreadyRunning):
+            run_module.run()
+        with pytest.raises(SystemExit) as exc_info:
+            run_module.main()
+    login.assert_not_called()
+    assert exc_info.value.code == 3 and (settings.data_dir / "run.lock").exists()  # the lock of the other one
+
+
+def test_the_lock_is_released_after_a_run_and_after_a_failure(tmp_path):
+    _, settings = _run_with(tmp_path, [_row()], _fake_app_client())
+    assert not (settings.data_dir / "run.lock").exists()
+    settings, _ = _run_until_it_fails(tmp_path, [_row(row_id="2")], _fake_app_client(httpx.ConnectError("x")), httpx.ConnectError)
+    assert not (settings.data_dir / "run.lock").exists()
+
+
+def test_of_two_that_find_a_stale_lock_only_one_goes_on(tmp_path):
+    """The second one judged the lock before the first one replaced it."""
+    lock, store = tmp_path / "run.lock", run_module.state_store
+    lock.touch()
+    os.utime(lock, (0, 0))
+    real, first = os.rename, []
+
+    def rename(source, target):
+        if not first:
+            first.append(store.only_run(lock))
+            first[0].__enter__()
+        real(source, target)
+
+    with patch.object(store.os, "rename", side_effect=rename), pytest.raises(store.AlreadyRunning):
+        with store.only_run(lock):
+            pass
+    assert lock.exists()
+    first[0].__exit__(None, None, None)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_run_that_went_on_for_too_long_keeps_the_lock_of_the_next_one(tmp_path):
+    lock, store = tmp_path / "run.lock", run_module.state_store
+    with store.only_run(lock):
+        os.utime(lock, (0, 0))
+        following = store.only_run(lock)
+        following.__enter__()
+    assert lock.exists()
+    following.__exit__(None, None, None)
+    assert not lock.exists()
+
+
+def test_the_lock_of_a_process_that_died_expires(tmp_path):
+    lock = _make_settings(tmp_path).data_dir / "run.lock"
+    lock.touch()
+    old = time.time() - run_module.state_store.STALE_LOCK_SECONDS - 60
+    os.utime(lock, (old, old))
+    assert _run_with(tmp_path, [_row()], _fake_app_client())[0]["imported"] == 1

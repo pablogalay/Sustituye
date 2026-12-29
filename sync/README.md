@@ -90,6 +90,10 @@ que no se puedan mapear (profesor o sesión no encontrados) se quedan en
 `pending_responses.json` con un aviso en el log — no se importan a ciegas, y se reintentan
 solas en la siguiente ejecución.
 
+Solo puede haber **una ejecución a la vez**, se lance como se lance. Si hay otra en marcha, el
+comando termina con código 3 y el botón responde 409. Si un proceso muere a mitad, su marca
+(`data/run.lock`) deja de contar a los 30 minutos.
+
 ## Qué hace cada ejecución
 
 1. Inicia sesión en EducaMadrid (Playwright + Keycloak SSO).
