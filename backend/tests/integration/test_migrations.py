@@ -1,7 +1,7 @@
 """Alembic migrations run on a real PostgreSQL and match the ORM models."""
 import importlib.util
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from alembic.autogenerate import compare_metadata
@@ -13,7 +13,8 @@ from app.core.startup_checks import EXPECTED_ALEMBIC_REVISION
 from app.database import Base
 from app import models  # noqa: F401  (registers the tables on Base.metadata)
 from .conftest import BACKEND_DIR, admin_engine, reset_schema, run_alembic
-from .test_history_backfill import build_school, snapshot
+from .history_helpers import absence, assign, change_absence, close, operation, post
+from .test_history_backfill import FUTURE, build_school, snapshot
 
 
 def test_upgrade_from_empty_reaches_head_and_matches_the_models(pg_engine):
@@ -346,9 +347,24 @@ def test_015_downgrade_is_refused_once_something_was_written(disposable_schema):
     assert 'Refusing to downgrade 015_projection_and_ledgers: 1 operation(s)' in error.value.stderr, error.value.stderr
     assert state(disposable_schema) == before
 
-    # The statements themselves work with those data: only the refusal stops them. Rolled back.
+    # The statements themselves work with data of 1C.2 (a covered absence, a cancelled one and a
+    # corridor post): only the refusal stops them, and the old columns keep what was projected.
+    # Rolled back.
+    old = 'SELECT a.id, a.status, a.substitute_teacher_id FROM absences a ORDER BY id'
     with disposable_schema.connect() as connection:
+        day, slot = FUTURE + timedelta(days=7), connection.execute(text("SELECT min(id) FROM timeslots WHERE weekday = 'Monday'")).scalar()
+        teachers = connection.execute(text('SELECT id FROM teachers ORDER BY id')).scalars().all()
+        covered, cancelled = absence(connection, day, slot, teachers[0]), absence(connection, day, slot, teachers[1])
+        assign(connection, operation(connection), teachers[2], absence_id=covered)
+        held = assign(connection, operation(connection), teachers[3], absence_id=cancelled)
+        corridor = post(connection, day, slot); assign(connection, operation(connection), teachers[4], post_id=corridor)
+        close(connection, held, 'CANCELLED', operation(connection, 'ABSENCE_CANCEL', 'ADMIN'), end_reason='NEED_CANCELLED')
+        change_absence(connection, cancelled, 'CANCEL')
+        written = connection.execute(text(old)).all()
+        assert (covered, 'ACTIVE', teachers[2]) in written and (cancelled, 'CANCELLED', None) in written
         with Operations.context(MigrationContext.configure(connection)): migration_015().apply_downgrade()
         assert definitions(connection) == at_014
+        assert connection.execute(text(old)).all() == written
+        assert connection.execute(text('SELECT teacher_id FROM hallway_posts WHERE id = :i'), {'i': corridor}).scalar() == teachers[4]
         connection.rollback()
     assert state(disposable_schema) == before

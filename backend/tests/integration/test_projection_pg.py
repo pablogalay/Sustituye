@@ -65,6 +65,28 @@ def test_completing_and_confirming_keep_the_teacher_and_annulling_afterwards_emp
         assert substitute(conn, need) is None
 
 
+def test_the_projection_converges_after_a_correction(clean_db):
+    """What a correction (Phase 1C.3) will do: annul who did not come and record who did, in one
+    transaction and as the application role's trigger sees it. Twice, back to the first teacher."""
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        need, row = absence(conn, MONDAY, p1, t[0]), post(conn, MONDAY, p1)
+        held = {'absence_id': assign(conn, operation(conn), t[1], absence_id=need), 'post_id': assign(conn, operation(conn), t[2], post_id=row, weight=1.5)}
+        for assignment in held.values(): close(conn, assignment, 'COMPLETED', operation(conn, 'SESSION_CLOSE', 'SCHEDULER'), evidence='SESSION_ENDED')
+    needs = {'absence_id': need, 'post_id': row}
+    for who, guard, weight in ((t[2], t[3], 0.5), (t[1], t[2], 2.0)):
+        with clean_db.begin() as conn:
+            op = operation(conn, 'CORRECTION', 'ADMIN', 'synthetic')
+            for old in held.values():
+                conn.execute(text("UPDATE duty_assignments SET status = 'ANNULLED', annulled_operation_id = :o, annulled_reason = 'WRONG_TEACHER' WHERE id = :i"), {'o': op, 'i': old})
+            assert substitute(conn, need) is None and corridor(conn, row)[0] is None
+            held = {column: assign(conn, op, teacher, mode='MANUAL', weight=load, replaces=held[column], **{column: needs[column]})
+                    for column, teacher, load in (('absence_id', who, 1.0), ('post_id', guard, weight))}
+            for assignment in held.values(): close(conn, assignment, 'COMPLETED', op, evidence='SESSION_ENDED')
+        with clean_db.connect() as conn:
+            assert divergent(conn) == [] and substitute(conn, need) == who and corridor(conn, row) == (guard, weight)
+
+
 def test_the_projection_never_writes_the_columns_that_define_a_need(clean_db):
     (p1, _), t = school(clean_db)
     defining = 'SELECT date, timeslot_id, absent_teacher_id, class_group_id, classroom_id, task_left, observations, status, source FROM absences WHERE id = :i'
