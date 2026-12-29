@@ -5,7 +5,8 @@ import {AdminEditAbsenceDialog} from '../../src/components/AdminEditAbsenceDialo
 import {CancelAbsenceDialog} from '../../src/components/CancelAbsenceDialog';
 import {DutyDialog} from '../../src/components/DutyDialog';
 import {ResolveDuties} from '../../src/components/ResolveDuties';
-import {absence,duty,PAST,slots,teachers} from './fixtures';
+import {Substitutions} from '../../src/pages/Substitutions';
+import {absence,duty,FUTURE,PAST,slots,teachers} from './fixtures';
 import {server} from './server';
 
 const user=userEvent.setup();
@@ -98,6 +99,18 @@ describe('the duty of an ended session',()=>{
     expect(screen.queryByRole('button',{name:'Confirmar que se hizo'})).toBeNull();
     expect(api.sent('POST')).toHaveLength(1);
   });
+  it('ignores the late answer about another absence',async()=>{
+    const answers:Record<string,(rows:unknown)=>void>={};
+    vi.stubGlobal('fetch',(url:string)=>new Promise(resolve=>{answers[url]=rows=>resolve(new Response(JSON.stringify(rows)))}));
+    const dialog=(id:number)=><DutyDialog absence={absence({id,date:PAST})} summary="Lunes" onClose={vi.fn()} onChanged={vi.fn()}/>;
+    const {rerender}=render(dialog(10));
+    rerender(dialog(11));
+    answers['/api/assignments?absence_id=11']([duty({id:32,status:'ANNULLED'})]);
+    expect(await screen.findByText(/ya no tiene ninguna guardia vigente/)).toBeInTheDocument();
+    answers['/api/assignments?absence_id=10']([duty()]);
+    await new Promise(done=>setTimeout(done,50));
+    expect(screen.queryByRole('button',{name:'Confirmar que se hizo'})).toBeNull();
+  });
   it('says when there is none left',async()=>{
     server({'GET /assignments?absence_id=10':{body:[duty({status:'ANNULLED'})]}});
     open();
@@ -123,6 +136,23 @@ describe('editing an absence as an administrator',()=>{
     await waitFor(()=>expect(saved).toHaveBeenCalledOnce());
     expect(api.sent('PUT')[0].body).toMatchObject({substitute_id:3,reason:'Fue otro',date:PAST,timeslot_id:1});
   });
+  it.each([[true,/su carga no se descuenta sola/],[false,/Se restará la guardia a Docente 2/]] as const)('tells the truth about the load of who had it (imported: %s)',async(adjustable,said)=>{
+    server({...statuses(PAST),'GET /assignments?absence_id=10':{body:[duty({adjustable})]}});
+    open(PAST);
+    await choose('Docente 3');
+    expect(await screen.findByText(said)).toBeInTheDocument();
+    expect(screen.queryAllByText(/Se restará la guardia/)).toHaveLength(adjustable?0:1);
+  });
+  it('asks for the reason when the server demands it: an academic year already closed (R2-07)',async()=>{
+    const api=server({...statuses(FUTURE),'GET /assignments?absence_id=10':{body:[]},'PUT /absences/10':[{status:422,body:{detail:'Curso cerrado',code:'reason_required'}},{body:{}}]});
+    const saved=open();
+    await choose('Docente 3');
+    await user.click(button('Guardar cambios'));
+    await user.type(await screen.findByLabelText(/^Motivo de la corrección/),'Fue otro');
+    await user.click(button('Guardar cambios'));
+    await waitFor(()=>expect(saved).toHaveBeenCalledOnce());
+    expect(api.sent('PUT')[1].body.reason).toBe('Fue otro');
+  });
   it('does not ask for it when only the task changes, or the session is to come',async()=>{
     const api=server({...statuses(PAST),'PUT /absences/10':{body:{}}});
     const saved=open(PAST);
@@ -141,4 +171,20 @@ describe('editing an absence as an administrator',()=>{
     await waitFor(()=>expect(saved).toHaveBeenCalledOnce());
     expect(api.sent('PUT')).toHaveLength(2);
   });
+});
+
+it('assigning by hand asks for the reason when the server demands it (R2-07)',async()=>{
+  vi.useFakeTimers({toFake:['Date'],now:new Date('2026-09-07T06:00:00Z')});
+  const api=server({'GET /absences?date_from=2026-09-07':{body:[absence({substitute_teacher_id:null})]},[`GET /sessions/${FUTURE}/1/teachers-status`]:{body:teachers.map(t=>({...t,status:'GUARD'}))},
+    'PATCH /absences/10/force-assign':[{status:422,body:{detail:'Curso cerrado',code:'reason_required'}},{body:{}}]});
+  render(<Substitutions admin teachers={teachers} slots={slots} groups={[]} classrooms={[]}/>);
+  await user.click(await screen.findByLabelText('Asignar sustituto/a manualmente'));
+  await user.click(await screen.findByRole('combobox'));
+  await user.click(await screen.findByRole('option',{name:/Docente 3/}));
+  await user.click(button(/^Asignar/));
+  await user.type(await screen.findByLabelText(/^Motivo de la corrección/),'Fue otro');
+  await user.click(button(/^Asignar/));
+  await waitFor(()=>expect(api.sent('PATCH')).toHaveLength(2));
+  expect(api.sent('PATCH')[1].body).toEqual({substitute_id:3,reason:'Fue otro'});
+  vi.useRealTimers();
 });

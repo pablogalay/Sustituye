@@ -73,8 +73,9 @@ def test_two_adjustments_at_once_both_count(centre):
     with centre.engine.connect() as conn: assert one(conn, 'SELECT sum(load) FROM v_teacher_load') == 3
 
 
-def test_only_an_administrator_adjusts_and_only_in_an_open_year(centre):
+def test_only_an_administrator_adjusts_and_only_in_an_open_year(centre, teacher_headers):
     assert centre.client.post('/load-adjustments', json={}).status_code == 401
+    assert centre(headers=teacher_headers).status_code == 403
     with centre.engine.begin() as conn: conn.execute(text("UPDATE academic_years SET status = 'CLOSED', closed_at = now() WHERE id = :i"), {'i': centre.year})
     assert centre().json()['code'] == 'academic_year_closed'
     assert written(centre.engine) == [0, 0, 0]

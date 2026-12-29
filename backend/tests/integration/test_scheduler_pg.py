@@ -296,6 +296,40 @@ def test_a_generation_that_fails_halfway_leaves_nothing_and_can_be_repeated(cent
     consistent(centre.engine)
 
 
+def attention(centre):
+    """What is said of each execution, oldest first."""
+    return [r['attention'] for r in reversed(centre.client.get('/admin/scheduler-runs', headers=centre.headers).json())]
+
+
+def test_v02_the_failed_sync_is_told_whoever_generated(centre, monkeypatch):
+    """D-20a. The computer was off: the catch-up generated first, and then the sync failed."""
+    assert generate(centre, trigger='CATCH_UP')[0] == 'SUCCEEDED'
+    assert generate(centre, detail={'sync_status': 'FAILED'}) == ('SKIPPED', {'sync_status': 'FAILED', 'code': 'already_done'})
+    assert attention(centre) == [[], ['SYNC_FAILED']]
+    generate(centre, detail={'sync_status': 'OK'})
+    assert attention(centre) == [[], [], []]
+    # And when sync and generation failed, and the catch-up generated.
+    tuesday = MONDAY + timedelta(days=1)
+    monkeypatch.setattr(jobs, 'school_slots_for', lambda *a: 1 / 0)
+    assert generate(centre, run_date=tuesday, detail={'sync_status': 'FAILED'})[0] == 'FAILED'
+    assert attention(centre)[-1] == ['FAILED']
+    monkeypatch.undo()
+    assert generate(centre, run_date=tuesday, trigger='CATCH_UP')[0] == 'SUCCEEDED'
+    assert attention(centre)[-2:] == [['SYNC_FAILED'], []]
+
+
+def test_v05_a_failure_solved_another_way_is_no_longer_told(centre, monkeypatch):
+    monkeypatch.setattr(jobs, 'assign_hallway_duties', lambda *a: 1 / 0)
+    monkeypatch.setattr(jobs, 'days_to_complete', lambda *a: 1 / 0)
+    assert generate(centre)[0] == jobs.run(centre.app, 'SESSION_CLOSE')[0] == 'FAILED'
+    assert attention(centre) == [['FAILED'], ['FAILED']]
+    monkeypatch.undo()
+    assert centre.client.post(f'/hallway-duties/generate?day={MONDAY}', headers=centre.headers).status_code == 200
+    assert attention(centre) == [[], ['FAILED']]
+    assert jobs.run(centre.app, 'DAILY_FINALIZE')[0] == 'SUCCEEDED'
+    assert attention(centre) == [[], [], []]
+
+
 def test_a_session_that_needs_an_administrator_does_not_stop_the_others(centre):
     """The holder of a post is absent and the assignment is LEGACY (7.6)."""
     with centre.engine.begin() as conn:
@@ -340,5 +374,6 @@ def test_the_command_passes_the_result_of_the_sync(centre):
     assert command('daily-finalize', '--date', MONDAY.isoformat()).returncode == 2
 
 
-def test_only_an_administrator_sees_the_executions(centre):
+def test_only_an_administrator_sees_the_executions(centre, teacher_headers):
+    assert centre.client.get('/admin/scheduler-runs', headers=teacher_headers).status_code == 403
     assert centre.client.get('/admin/scheduler-runs').status_code == 401

@@ -119,6 +119,23 @@ def test_two_legacy_posts_whose_holders_are_absent_are_released_one_by_one(clean
     assert [row_of(clean_db, i).status for i in held] == ['RELEASED', 'RELEASED']
 
 
+def test_v04_a_released_corridor_is_not_given_back_to_the_same_teacher(clean_db, call):
+    """The only one on duty in that session: freed to be deactivated (D-25)."""
+    row = place(clean_db, +1, 'LEGACY')
+    with clean_db.begin() as conn:
+        day, slot = conn.execute(text('SELECT date, timeslot_id FROM absences')).one()
+        (teacher, opened), need = conn.execute(text('SELECT teacher_id, opened_operation_id FROM duty_assignments')).one(), post(conn, day, slot)
+        conn.execute(text("INSERT INTO availability (teacher_id, timeslot_id, duty_type) VALUES (:t, :s, 'GUARD')"), {'t': teacher, 's': slot})
+    with admin_engine().begin() as conn:  # LEGACY rows only come from the migration
+        conn.execute(text('SET LOCAL session_replication_role = replica'))
+        conn.execute(text('DELETE FROM duty_assignments'))
+        row.id = one(conn, "INSERT INTO duty_assignments (academic_year_id,activity_type,hallway_post_id,session_date,timeslot_id,teacher_id,mode,weight,opened_operation_id,session_start,session_end) "
+                           "SELECT h.academic_year_id,'HALLWAY',h.id,h.date,h.timeslot_id,:t,'LEGACY',1,:o,s.start_time,s.end_time FROM hallway_posts h JOIN timeslots s ON s.id = h.timeslot_id "
+                           'WHERE h.id = :n RETURNING id', t=teacher, o=opened, n=need)
+    assert call('release', row, reason='Baja').status_code == 204
+    with clean_db.connect() as conn: assert conn.execute(text('SELECT id, status FROM duty_assignments')).all() == [(row.id, 'RELEASED')]
+
+
 # ------------------------------------------------------------------ G-01 and G-03: also from SQL
 
 def test_g03_a_manual_adjustment_needs_an_administrator_and_a_reason(clean_db, app_engine):
@@ -130,10 +147,11 @@ def test_g03_a_manual_adjustment_needs_an_administrator_and_a_reason(clean_db, a
     with app_engine.begin() as conn: conn.execute(text(insert), {'o': operation(conn, 'LOAD_ADJUSTMENT', 'ADMIN', 'x'), 'i': row.id})
 
 
-def test_the_corrections_are_only_for_administrators(clean_db, pg_client):
+def test_the_corrections_are_only_for_administrators(clean_db, pg_client, teacher_headers):
     row = place(clean_db, -1, 'LEGACY')
     for method, path in (('POST', f'/assignments/{row.id}/release'), ('POST', f'/assignments/{row.id}/confirm'), ('GET', f'/assignments?ids={row.id}')):
         assert pg_client.request(method, path, json={'reason': 'x'}).status_code == 401
+        assert pg_client.request(method, path, json={'reason': 'x'}, headers=teacher_headers).status_code == 403
 
 
 def test_the_details_say_which_correction_each_one_admits(clean_db, pg_client, admin_headers):

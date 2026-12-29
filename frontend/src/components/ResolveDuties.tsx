@@ -15,7 +15,12 @@ export function ResolveDuties({assignmentIds,onResolved}:{assignmentIds:number[]
   const [saving,setSaving]=useState(false);
   const [error,setError]=useState('');
   const key=assignmentIds.join(',');
-  useEffect(()=>{setDuties(undefined);setError('');api('/assignments?'+assignmentIds.map(id=>`ids=${id}`).join('&')).then(setDuties).catch((e:any)=>setError(e.message))},[key]);
+  useEffect(()=>{
+    let current=true;  // a late answer must not show other duties
+    setDuties(undefined);setError('');
+    api('/assignments?'+assignmentIds.map(id=>`ids=${id}`).join('&')).then((rows:Assignment[])=>{if(current)setDuties(rows)}).catch((e:any)=>{if(current)setError(e.message)});
+    return ()=>{current=false};
+  },[key]);
   if(!duties) return error?<Alert severity="error" sx={{mt:1}}>{error}</Alert>:<CircularProgress size={20} sx={{mt:1}}/>;
   const annulled=duties.filter(d=>d.resolution==='ANNUL'),released=duties.filter(d=>d.resolution==='RELEASE');
   const adjustable=[...annulled,...released].filter(d=>d.adjustable);

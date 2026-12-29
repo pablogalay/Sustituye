@@ -5,7 +5,7 @@ import {LocalizationProvider} from '@mui/x-date-pickers/LocalizationProvider';
 import {AdapterDayjs} from '@mui/x-date-pickers/AdapterDayjs';
 import dayjs from 'dayjs';
 import type {Dayjs} from 'dayjs';
-import type {Teacher,Group,Classroom,Slot,Absence,TeacherStatusEntry} from '../types/index';
+import type {Teacher,Group,Classroom,Slot,Absence,Assignment,TeacherStatusEntry} from '../types/index';
 import {STATUS_LABEL,STATUS_COLOR,STATUS_GROUP,STATUS_PRIORITY} from '../constants';
 import {api} from '../services/api';
 import {slotRange,WEEKDAY_BY_DAY_INDEX,isWeekend,sessionEnded} from '../utils/dates';
@@ -18,6 +18,8 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
   const [teacherStatuses,setTeacherStatuses]=useState<TeacherStatusEntry[]>([]);
   const [reason,setReason]=useState('');
   const [blockedBy,setBlockedBy]=useState<number[]>([]);
+  const [reasonDemanded,setReasonDemanded]=useState(false);
+  const [imported,setImported]=useState(false);
   const [saving,setSaving]=useState(false);
   const [error,setError]=useState('');
 
@@ -40,8 +42,19 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
     } else {
       setSelectedSubstitute(null);
     }
-    setError('');setReason('');setBlockedBy([]);
+    setError('');setReason('');setReasonDemanded(false);setBlockedBy([]);
   },[absence?.id]);
+
+  // The load of a duty imported from before the history is not taken back when it changes (D-06).
+  const replacing=!!absence?.substitute_teacher_id&&!!form&&((selectedSubstitute?.id??null)!==absence.substitute_teacher_id
+    ||form.date!==absence.date||form.period!==slots.find(s=>s.id===absence.timeslot_id)?.period_number);
+  useEffect(()=>{
+    setImported(false);
+    if(!absence||!replacing) return;
+    let current=true;
+    api(`/assignments?absence_id=${absence.id}`).then((rows:Assignment[])=>{if(current)setImported(rows.some(x=>x.resolution!==null&&x.adjustable))}).catch(()=>{});
+    return ()=>{current=false};
+  },[absence?.id,replacing]);
 
   const genericSessions=useMemo(()=>{const byPeriod=new Map<number,Slot>();slots.forEach(s=>{if(!byPeriod.has(s.period_number))byPeriod.set(s.period_number,s)});return [...byPeriod.values()].sort((a,b)=>a.period_number-b.period_number)},[slots]);
   const resolvedTimeslotId=useMemo(()=>{if(!form?.date||!form.period)return undefined;const weekday=WEEKDAY_BY_DAY_INDEX[dayjs(form.date).day()];return slots.find(s=>s.weekday===weekday&&s.period_number===form.period)?.id},[form?.date,form?.period,slots]);
@@ -75,7 +88,7 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
   // A new date or session cancels this absence and registers another one (D-03).
   const sessionChanged=form.date!==absence.date||(resolvedTimeslotId!==undefined&&resolvedTimeslotId!==absence.timeslot_id);
   const slotOf=(id?:number)=>slots.find(s=>s.id===id);
-  const corrects=((sessionChanged||substituteChanged)&&sessionEnded(absence.date,slotOf(absence.timeslot_id)))
+  const corrects=reasonDemanded||((sessionChanged||substituteChanged)&&sessionEnded(absence.date,slotOf(absence.timeslot_id)))
     ||(sessionChanged&&newSubstituteId!==null&&sessionEnded(form.date,slotOf(resolvedTimeslotId)));
 
   const save=async()=>{
@@ -89,7 +102,7 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
         task_left:form.task_left,observations:form.observations||null,substitute_id:newSubstituteId,reason:corrects?reason:null,
       })});
       onSaved();
-    }catch(e:any){setError(e.message);if(e.body?.assignment_ids)setBlockedBy(e.body.assignment_ids)}finally{setSaving(false)}
+    }catch(e:any){setError(e.message);if(e.body?.code==='reason_required')setReasonDemanded(true);if(e.body?.assignment_ids)setBlockedBy(e.body.assignment_ids)}finally{setSaving(false)}
   };
 
   return <Dialog open={!!absence} onClose={()=>!saving&&onClose()} fullWidth maxWidth="sm">
@@ -126,9 +139,11 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
           }}
           renderInput={params=><TextField {...params} label="Profesor/a sustituto/a" placeholder="Déjalo en blanco para dejarla pendiente"/>}
         />
-        {substituteChanged&&newSubstituteId&&
+        {imported&&
+          <Alert severity="warning">La sustitución de {oldSubstituteName} procede del historial importado y su carga no se descuenta sola. Si hay que restársela, usa «Ajustar carga» en Estadísticas.{newSubstituteId?` La guardia sí se sumará a ${newSubstituteName}.`:''}</Alert>}
+        {substituteChanged&&!imported&&newSubstituteId&&
           <Alert severity="info">Se restará la guardia a {oldSubstituteName||'nadie (no había sustituto/a)'} y se sumará a {newSubstituteName}. Ambos recibirán un correo automático.</Alert>}
-        {substituteChanged&&!newSubstituteId&&originalSubstituteId&&
+        {substituteChanged&&!imported&&!newSubstituteId&&originalSubstituteId&&
           <Alert severity="info">La ausencia quedará pendiente sin sustituto/a y se le devolverá (liberará) la guardia contabilizada a {oldSubstituteName}.</Alert>}
         {sessionChanged&&<Alert severity="info">La ausencia actual quedará anulada y se registrará otra con la fecha y la sesión nuevas.</Alert>}
         {corrects&&<CorrectionReason value={reason} onChange={setReason}/>}

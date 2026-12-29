@@ -30,7 +30,8 @@ dos tareas de la mañana ese día.
 ## Dónde se ve el resultado
 
 - El **resumen** de la administración avisa de las tareas fallidas, de una generación hecha sin la
-  sincronización y de las guardias que solo puede corregir un administrador.
+  sincronización y de las guardias que solo puede corregir un administrador. El aviso desaparece al
+  resolverse: otra ejecución correcta, los pasillos generados a mano o el fin de ese día.
 - `GET /admin/scheduler-runs` devuelve las ejecuciones de los últimos siete días.
 - El motivo técnico de un fallo está en la salida del comando.
 

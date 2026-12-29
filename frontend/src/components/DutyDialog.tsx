@@ -17,7 +17,10 @@ export function DutyDialog({absence,summary,onClose,onChanged}:{absence:Absence|
   const [error,setError]=useState('');
   useEffect(()=>{
     setDuty(undefined);setError('');
-    if(absence) api(`/assignments?absence_id=${absence.id}`).then((rows:Assignment[])=>setDuty(rows.find(x=>x.status==='ASSIGNED'||x.status==='COMPLETED')??null)).catch((e:any)=>setError(e.message));
+    if(!absence) return;
+    let current=true;  // a late answer must not show the duty of another absence
+    api(`/assignments?absence_id=${absence.id}`).then((rows:Assignment[])=>{if(current)setDuty(rows.find(x=>x.status==='ASSIGNED'||x.status==='COMPLETED')??null)}).catch((e:any)=>{if(current)setError(e.message)});
+    return ()=>{current=false};
   },[absence?.id]);
   const confirm=async()=>{
     if(!duty)return;

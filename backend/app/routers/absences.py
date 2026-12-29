@@ -527,13 +527,8 @@ def release_assignment(assignment_id:int,payload:AssignmentReleaseIn,request:Req
         return _conflict('La sesión ya ha terminado: corrige la guardia en lugar de liberarla.','session_ended')
     if item.mode!='LEGACY':
         return _conflict('Esta guardia no procede del historial importado: reasigna o anula la sustitución.','assignment_not_legacy')
-    def correct(recorder:Recorder)->None:
-        release_legacy(db,recorder,item)
-        # Another LEGACY one may still be in the way in that session: this correction must not
-        # wait for it, or neither could ever be made. Its own one restaffs the corridors.
-        try: _restaff_corridors(db,recorder,item.session_date,item.timeslot_id)
-        except CommitmentRequiresAdmin: pass
-    refused=_correct_assignment(db,request,item,payload,correct)
+    # The corridors are not staffed again here: the same teacher could be given the post back.
+    refused=_correct_assignment(db,request,item,payload,lambda recorder:release_legacy(db,recorder,item))
     if refused is not None: return refused
     told=_as_told(db,db.get(Absence,item.absence_id)) if item.absence_id is not None else None
     db.commit()

@@ -280,6 +280,13 @@ def pg_client(clean_db, app_sessionmaker):
 
 
 @pytest.fixture()
+def teacher_headers():
+    """The session of a teacher, whoever it is: for what only an administrator may do."""
+    from app import auth
+    return {'Authorization': 'Bearer ' + auth.jwt.encode({'sub': 'docente@x.test', 'role': 'teacher', 'teacher_id': 1, 'exp': 4102444800}, auth.SECRET, algorithm='HS256')}
+
+
+@pytest.fixture()
 def admin_headers(pg_client):
     token = pg_client.post('/auth/login', json={'email': os.getenv('ADMIN_EMAIL', 'admin@school.local'),
                                                 'password': os.getenv('ADMIN_PASSWORD', 'admin123')}).json()['access_token']

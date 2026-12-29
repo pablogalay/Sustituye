@@ -12,7 +12,7 @@ from ..core.clock import now_utc, today_local
 from ..core.deps import require_admin
 from ..backup import history_initialised
 from ..database import get_db
-from ..models import Absence, AssignmentStatistic, EmailLog, HallwayDuty, SchedulerRun
+from ..models import Absence, AssignmentStatistic, EmailLog, HallwayDuty, Operation, SchedulerRun
 from ..schemas import EmailLogOut, SchedulerRunOut, SyncPendingOut
 
 router=APIRouter()
@@ -48,21 +48,30 @@ def sync_pending(request:Request):
         log.error('The sync service answered %s to /pending',response.status_code)
         raise HTTPException(502,'No se ha podido leer la lista de respuestas pendientes.')
     return response.json()
-def _attention(run:SchedulerRun,later:list[SchedulerRun],today:date)->list[str]:
-    """What is still a problem: a failure until the same job works again (for that day, if it is
-    the generation), and what the generation left pending until the day is over."""
-    if run.status=='FAILED':
-        same=[x for x in later if x.job==run.job and x.status=='SUCCEEDED' and (run.job!='DAILY_GENERATION' or x.run_date==run.run_date)]
-        return [] if same else ['FAILED']
-    if run.status!='SUCCEEDED' or run.run_date<today: return []
-    return [code for code,present in (('SYNC_FAILED',run.detail.get('sync_status')=='FAILED'),('BLOCKED',run.detail.get('blocked_assignments'))) if present]
+def _attention(run:SchedulerRun,later:list[SchedulerRun],generated:set[date],today:date)->list[str]:
+    """What is still a problem of an execution, given the ones after it. The generation matters
+    until its day is over; ``generated`` are the days that have their corridors, whoever made
+    them. The failed sync is told by the execution that knew it, although another one had
+    generated the day before or did it afterwards (D-20a)."""
+    if run.job!='DAILY_GENERATION':
+        # DAILY_FINALIZE closes whatever a SESSION_CLOSE left open.
+        solves={run.job,'DAILY_FINALIZE'} if run.job=='SESSION_CLOSE' else {run.job}
+        return ['FAILED'] if run.status=='FAILED' and not any(x.job in solves and x.status=='SUCCEEDED' for x in later) else []
+    if run.run_date<today: return []
+    if run.run_date not in generated: return ['FAILED'] if run.status=='FAILED' else []
+    synced=any(x.job==run.job and x.run_date==run.run_date and x.detail.get('sync_status')=='OK' for x in later)
+    return [code for code,present in (('SYNC_FAILED',run.detail.get('sync_status')=='FAILED' and not synced),
+                                      ('BLOCKED',run.status=='SUCCEEDED' and run.detail.get('blocked_assignments'))) if present]
 @router.get('/admin/scheduler-runs',response_model=list[SchedulerRunOut])
 def scheduler_runs(request:Request,db:Session=Depends(get_db)):
     """The executions of the scheduled jobs in the last seven days, newest first (design 11.3)."""
     require_admin(request)
     rows=db.scalars(select(SchedulerRun).where(SchedulerRun.started_at>=now_utc()-timedelta(days=7)).order_by(SchedulerRun.id.desc())).all()
     today=today_local()
-    return [SchedulerRunOut.model_validate(x).model_copy(update={'attention':_attention(x,rows[:i],today)}) for i,x in enumerate(rows)]
+    generated={x.run_date for x in rows if x.job=='DAILY_GENERATION' and x.status=='SUCCEEDED'}
+    generated|=set(db.scalars(select(HallwayDuty.date).join(Operation,Operation.id==HallwayDuty.generated_operation_id)
+                              .where(Operation.kind=='HALLWAY_GENERATE',HallwayDuty.date>=today).distinct()))  # by hand
+    return [SchedulerRunOut.model_validate(x).model_copy(update={'attention':_attention(x,rows[:i],generated,today)}) for i,x in enumerate(rows)]
 @router.get('/admin/email-logs',response_model=list[EmailLogOut])
 def email_logs(request:Request,db:Session=Depends(get_db)):
     require_admin(request)
