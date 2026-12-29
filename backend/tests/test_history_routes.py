@@ -272,3 +272,37 @@ def test_generating_the_corridors_of_a_day_leaves_its_ended_sessions_alone(clien
     with sessions() as db:
         assert {d.timeslot_id for d in db.scalars(select(HallwayDuty))} == {2}
         assert {a.timeslot_id for a in db.scalars(select(DutyAssignment))} == {2}
+
+
+# ------------------------------------------------------------------ a teacher cancels their own absence (D-12)
+
+def test_a_teacher_cancels_their_own_absence_until_the_session_starts(client, admin, sessions, monkeypatch):
+    available(sessions, 2)
+    mine = login(client, 'hist1@x.test', 'password123')
+    sent = []
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, teacher_id: sent.append(teacher_id))
+    absence_id = register(client, mine).json()['id']
+    last = history(sessions)[0][-1][0]
+    before = stored(sessions)
+    monkeypatch.setattr('app.services.sessions.now_utc', lambda: datetime(2099, 9, 7, 6, 25, tzinfo=timezone.utc))  # 08:25 in Madrid: it has started
+    late = client.delete(f'/absences/{absence_id}', headers=mine)
+    assert (late.status_code, late.json()['code']) == (409, 'session_started')
+    assert stored(sessions) == before
+    monkeypatch.setattr('app.services.sessions.now_utc', lambda: datetime(2099, 9, 7, 6, 24, tzinfo=timezone.utc))
+    assert client.delete(f'/absences/{absence_id}', headers=mine).status_code == 204
+    assert client.delete(f'/absences/{absence_id}', headers=mine).status_code == 204  # nothing left to do
+    assert [o[1:] for o in history(sessions, last)[0]] == [('ABSENCE_CANCEL', 'TEACHER', 1)]
+    assert assignments(sessions, absence_id=absence_id)[0][:2] == (2, 'CANCELLED') and sent == [2]
+
+
+def test_an_administrator_still_cancels_a_session_in_progress(client, admin, sessions, monkeypatch):
+    absence_id = register(client, admin).json()['id']
+    monkeypatch.setattr('app.services.sessions.now_utc', lambda: datetime(2099, 9, 7, 7, 0, tzinfo=timezone.utc))
+    assert client.delete(f'/absences/{absence_id}', headers=admin).status_code == 204
+
+
+def test_a_teacher_cannot_cancel_the_absence_of_another_one(client, admin, sessions):
+    absence_id = register(client, admin, teacher=2).json()['id']
+    before = stored(sessions)
+    assert client.delete(f'/absences/{absence_id}', headers=login(client, 'hist1@x.test', 'password123')).status_code == 403
+    assert stored(sessions) == before

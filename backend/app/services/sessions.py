@@ -46,6 +46,11 @@ def session_ended(day: date, end: time, now: datetime | None = None) -> bool:
     return datetime.combine(day, end, SCHOOL_TZ) <= (now or now_utc())
 
 
+def session_started(day: date, start: time, now: datetime | None = None) -> bool:
+    """``start`` is a local time of Madrid, inclusive."""
+    return datetime.combine(day, start, SCHOOL_TZ) <= (now or now_utc())
+
+
 def current_day() -> date:
     return local_date(now_utc())
 

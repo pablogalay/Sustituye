@@ -55,6 +55,11 @@ class SessionEnded(CommitmentError):
         super().__init__('La sesión ya ha terminado y no se puede anular. No se ha guardado ningún cambio.', 'session_ended')
 
 
+class SessionStarted(CommitmentError):
+    def __init__(self):
+        super().__init__('La sesión ya ha empezado: solo un administrador puede anular esta ausencia. No se ha guardado ningún cambio.', 'session_started')
+
+
 # ------------------------------------------------------------------ reading
 def requires_admin(assignment: DutyAssignment) -> bool:
     return (assignment.status != 'ASSIGNED' or assignment.mode == 'LEGACY'

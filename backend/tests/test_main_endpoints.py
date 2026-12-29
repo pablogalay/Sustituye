@@ -135,7 +135,6 @@ ADMIN_ONLY_REQUESTS = [
     ('put', '/teachers/1', {'first_name': 'X', 'last_name': 'Y', 'email': 'rbac2@x.test', 'active': True}),
     ('delete', '/teachers/1', None),
     ('put', '/availability', {'teacher_id': 1, 'entries': []}),
-    ('delete', '/absences/1', None),
     ('patch', '/absences/1/force-assign', {'substitute_id': 1}),
     ('put', '/absences/1', {'date': '2026-09-17', 'timeslot_id': 1, 'class_group': 'X', 'classroom': 'X', 'task_left': 'X', 'substitute_id': None}),
     ('get', '/sessions/2026-09-17/1/teachers-status', None),

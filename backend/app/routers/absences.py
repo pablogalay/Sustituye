@@ -15,9 +15,9 @@ from ..core.history import is_history_protection
 from ..database import get_db
 from ..models import Absence, Availability, ClassGroup, Classroom, Teacher, TimeSlot
 from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdateIn, AdminAbsenceUpdateIn
-from ..services.commitments import academic_year_id, assignment_of, cancel_need, has_history, make_teacher_available_for, release
+from ..services.commitments import SessionStarted, academic_year_id, assignment_of, cancel_need, has_history, make_teacher_available_for, release
 from ..services.operations import Recorder, actor_of, snapshot
-from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, require_session, session_is_valid, session_problem, teacher_absent_in
+from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, require_session, session_is_valid, session_problem, session_started, teacher_absent_in
 from ..services import assign_hallway_duties, assign_manually, assign_substitute, lock_candidates, lock_sessions, refill, send_absence_updated_email, send_substitution_cancelled_email, send_substitution_email
 
 router=APIRouter()
@@ -77,13 +77,20 @@ def _named(db:Session,model,name:str):
 def delete_absence(absence_id:int,request:Request,db:Session=Depends(get_db)):
     """Cancels the absence and its substitution (design 2.5): nothing is erased, and the
     lists no longer show it. Repeating it changes nothing (204 again). An absence whose
-    session has ended is not cancelled (D-05)."""
-    require_admin(request)
+    session has ended is not cancelled (D-05).
+
+    A teacher cancels their own absences, until the session starts (D-12); one whose
+    substitute is LEGACY needs an administrator, as in every other change."""
+    user=request.state.user
     item=db.get(Absence,absence_id)
     if not item: raise HTTPException(404,'Absence not found')
+    teacher=user.get('role')=='teacher'
+    if teacher and item.absent_teacher_id!=user.get('teacher_id'): raise HTTPException(403,'Solo puedes anular tus propias ausencias')
+    if not teacher: require_admin(request)
     moved=_lock_absence_session(db,item)
     if moved is not None: return moved
     if item.status=='CANCELLED': return
+    if teacher and session_started(item.date,db.get(TimeSlot,item.timeslot_id).start_time): raise SessionStarted()
     recorder=Recorder(db,'ABSENCE_CANCEL',actor_of(request.state.user))
     held=cancel_need(db,recorder,item)
     # The teacher who was absent (or covering this class) is free again, so the
