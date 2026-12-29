@@ -62,12 +62,15 @@ class Recorder:
     def used(self) -> bool: return self._operation is not None
 
     @property
-    def id(self) -> int:
+    def operation(self) -> Operation:
         if self._operation is None:
             self._operation = Operation(kind=self.kind, actor_type=self.actor.type, actor_teacher_id=self.actor.teacher_id,
                                         actor_label=self.actor.label, reason=self.reason)
             self.db.add(self._operation); self.db.flush()
-        return self._operation.id
+        return self._operation
+
+    @property
+    def id(self) -> int: return self.operation.id
 
     def _record(self, need, action: str, before: dict | None, after: dict) -> None:
         self.db.add(RecordChange(operation_id=self.id, entity_type=_NEEDS[type(need)][0], entity_id=need.id, action=action, before=before, after=after))

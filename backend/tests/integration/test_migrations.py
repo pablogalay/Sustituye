@@ -271,11 +271,12 @@ def test_014_aborts_on_overlapping_rows_that_are_not_legacy(disposable_schema):
 # ------------------------------------------------------------------ 015_projection_and_ledgers
 
 ADDED_BY_015 = {
-    'functions': {'operation_transaction()', 'need_reject_reactivation()', 'need_cancelled_check()', 'load_adjustment_operation()'},
+    'functions': {'operation_transaction()', 'need_reject_reactivation()', 'need_cancelled_check()', 'load_adjustment_operation()',
+                  'project_assignment()'},
     'constraints': {'absences.fk_absences_replaces', 'absences.uq_absences_replaces', 'absences.ck_absences_not_self_replacing'},
     'triggers': {'operations.trg_operations_transaction', 'absences.trg_absences_replaces_once', 'absences.trg_absences_no_reactivation',
                  'hallway_posts.trg_hallway_posts_no_reactivation', 'absences.trg_absences_cancelled', 'hallway_posts.trg_hallway_posts_cancelled',
-                 'duty_assignments.trg_duty_assignments_need_active', 'load_adjustments.trg_load_adjustments_operation'},
+                 'duty_assignments.trg_duty_assignments_need_active', 'duty_assignments.trg_duty_assignments_project', 'load_adjustments.trg_load_adjustments_operation'},
     'columns': {'operations.txid', 'absences.replaces_absence_id', 'v_teacher_load.teacher_id', 'v_teacher_load.activity_type',
                 'v_teacher_load.timeslot_id', 'v_teacher_load.load'},
 }

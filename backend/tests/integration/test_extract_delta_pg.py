@@ -67,12 +67,12 @@ def timeline(clean_db):
     expected = {
         'operations': {new_op, close_op, cancel_op, admin_op},
         'record_changes': {new_change},
-        'absences': {new_need, to_cancel},
+        'absences': {new_need, to_cancel, old_need},  # old_need: its projected substitute was released
         'duty_assignments': {new_assignment, old_assignment},
         'load_adjustments': {new_adjustment},
         'email_logs': {new_mail},
     }
-    before = {'operations': {old_op, old_admin_op}, 'record_changes': {old_change}, 'absences': {old_need, quiet_need},
+    before = {'operations': {old_op, old_admin_op}, 'record_changes': {old_change}, 'absences': {quiet_need},
               'duty_assignments': {quiet_assignment}, 'load_adjustments': {old_adjustment}, 'email_logs': {old_mail}}
     return engine, since.isoformat(), expected, before
 

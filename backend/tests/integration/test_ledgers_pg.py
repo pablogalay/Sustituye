@@ -3,11 +3,13 @@ needs and of the ledgers (design 1.6, 1.8, 3.5, 7.3, 7.5). Synthetic data only.
 
 The projection is in test_projection_pg.py; the reversibility of 015 in test_migrations.py.
 """
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlalchemy import text
 
 from .history_helpers import absence, assign, close, one, operation, post
+from .test_guard_hardening_pg import in_background, wait_until_blocked
 from .test_intervals_pg import MONDAY, RESTRICT, refused, school
 
 CHECK = '23514'
@@ -81,17 +83,20 @@ def test_d08_a_cancelled_need_cannot_keep_a_live_assignment(clean_db):
 
 @pytest.mark.parametrize('first', ['cancellation', 'assignment'])
 def test_a_cancellation_and_an_assignment_cannot_both_be_committed(clean_db, first):
-    """DT-12: direct SQL, no application lock. The first one to commit wins, in both orders."""
+    """DT-12: direct SQL, no application lock. The first one to commit wins, in both orders; the
+    other waits for it on the row of the need, which the projection also writes."""
     (p1, _), t = school(clean_db)
     with clean_db.begin() as conn: need = absence(conn, MONDAY, p1, t[0])
     cancelling = lambda c: cancel_absence(c, need, operation(c, 'ABSENCE_CANCEL', 'ADMIN'))
     assigning = lambda c: assign(c, operation(c), t[1], absence_id=need)
     winner, loser = (cancelling, assigning) if first == 'cancellation' else (assigning, cancelling)
-    with clean_db.connect() as a, clean_db.connect() as b:
-        winner(a); loser(b)  # neither sees the other
-        a.commit()
-        with pytest.raises(Exception) as error: b.commit()
-    assert error.value.orig.diag.constraint_name == 'ck_need_cancelled_without_assignment'
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with clean_db.connect() as conn:  # rolled back if anything fails, so the pool never hangs
+            winner(conn)
+            pid, other = in_background(pool, clean_db, loser)
+            wait_until_blocked(clean_db, pid)
+            conn.commit()
+        assert other.result(timeout=30) == CANCELLED_LIVE
 
 
 # ------------------------------------------------------------------ D-04: never reactivated

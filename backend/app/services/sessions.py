@@ -18,10 +18,11 @@ and answer with a clear message.
 A CANCELLED need occupies nobody (AUD-04), as in those triggers. IS DISTINCT FROM keeps the
 rows whose status is NULL, which count as active.
 """
-from datetime import date
+from datetime import date, datetime, time
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
+from ..core.clock import SCHOOL_TZ, now_utc
 from ..models import Absence, HallwayDuty, TimeSlot
 
 # TimeSlot.weekday values indexed by date.weekday(); Saturday and Sunday have no sessions.
@@ -37,6 +38,11 @@ class InvalidSession(ValueError):
 
 def weekday_name(day: date) -> str:
     return _ALL_DAYS[day.weekday()]
+
+
+def session_ended(day: date, end: time, now: datetime | None = None) -> bool:
+    """``end`` is a local time of Madrid, exclusive."""
+    return datetime.combine(day, end, SCHOOL_TZ) <= (now or now_utc())
 
 
 def session_problem(day: date, slot: TimeSlot | None) -> str | None:

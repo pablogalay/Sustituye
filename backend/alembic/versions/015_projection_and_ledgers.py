@@ -13,7 +13,12 @@ Design v3.1, sections 1.4 to 1.8, 3.5, 7.3 and 7.5. It does not edit migrations 
 4. A cancelled need is never active again (D-04).
 5. load_adjustments: MANUAL requires an ADMIN operation with a reason (7.5), and
    LEGACY_OPENING_BALANCE the LEGACY operation (only 010 creates them).
-6. View v_teacher_load (1.8): the load derived from the adjustments and from the weights of
+6. Projection (1.7, D-28): absences.substitute_teacher_id, hallway_posts.teacher_id and
+   weight are written by a trigger of duty_assignments, SECURITY DEFINER, so the application
+   needs no privilege on them. The trigger function is itself the definer function: a
+   separate one would need EXECUTE for the application, which could then call it at will. The
+   migration refuses a database whose columns are not already the live assignments.
+7. View v_teacher_load (1.8): the load derived from the adjustments and from the weights of
    the occupying assignments. app/models.py carries the same query for the SQLite tests.
 
 Privileges: none here (role names do not exist in every database). See ops/roles.
@@ -134,6 +139,45 @@ DROP TRIGGER trg_absences_replaces_once ON absences;
 ALTER TABLE absences DROP COLUMN replaces_absence_id;
 """
 
+# ------------------------------------------------------------------ projection
+PROJECTION_SQL = f"""
+CREATE FUNCTION public.project_assignment() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER {PIN} AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status <> 'ASSIGNED' THEN RETURN NULL; END IF;
+        IF NEW.activity_type = 'SUBSTITUTION' THEN
+            UPDATE public.absences SET substitute_teacher_id = NEW.teacher_id WHERE id = NEW.absence_id;
+        ELSE
+            UPDATE public.hallway_posts SET teacher_id = NEW.teacher_id, weight = NEW.weight WHERE id = NEW.hallway_post_id;
+        END IF;
+    ELSIF OLD.status IN ('ASSIGNED', 'COMPLETED') AND NEW.status IN ('RELEASED', 'CANCELLED', 'ANNULLED') THEN
+        IF NEW.activity_type = 'SUBSTITUTION' THEN
+            UPDATE public.absences SET substitute_teacher_id = NULL WHERE id = NEW.absence_id AND substitute_teacher_id = NEW.teacher_id;
+        ELSE
+            UPDATE public.hallway_posts SET teacher_id = NULL WHERE id = NEW.hallway_post_id AND teacher_id = NEW.teacher_id;
+        END IF;
+    END IF;
+    RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION public.project_assignment() FROM PUBLIC;
+
+CREATE TRIGGER trg_duty_assignments_project AFTER INSERT OR UPDATE OF status ON duty_assignments
+    FOR EACH ROW EXECUTE FUNCTION public.project_assignment();
+"""
+
+DROP_PROJECTION_SQL = """
+DROP TRIGGER trg_duty_assignments_project ON duty_assignments;
+DROP FUNCTION public.project_assignment();
+"""
+
+DIVERGENT_SQL = """
+SELECT 'absences ' || a.id FROM absences a WHERE a.substitute_teacher_id IS DISTINCT FROM
+    (SELECT d.teacher_id FROM duty_assignments d WHERE d.absence_id = a.id AND d.status IN ('ASSIGNED', 'COMPLETED'))
+UNION ALL
+SELECT 'hallway_posts ' || h.id FROM hallway_posts h WHERE h.teacher_id IS DISTINCT FROM
+    (SELECT d.teacher_id FROM duty_assignments d WHERE d.hallway_post_id = h.id AND d.status IN ('ASSIGNED', 'COMPLETED'))
+"""
+
 # ------------------------------------------------------------------ load
 LOAD_SQL = f"""
 CREATE FUNCTION public.load_adjustment_operation() RETURNS trigger LANGUAGE plpgsql {PIN} AS $$
@@ -170,6 +214,13 @@ DROP FUNCTION public.load_adjustment_operation();
 """
 
 
+def refuse_if_projection_diverges(bind) -> None:
+    rows = [row[0] for row in bind.exec_driver_sql(DIVERGENT_SQL)]
+    if rows:
+        raise ProjectionMigrationError(f'015_projection_and_ledgers refused: {len(rows)} need(s) whose old column is not the live assignment '
+                                       f'({", ".join(rows[:20])}). Nothing was changed.')
+
+
 def refuse_if_written_after_the_backfill(bind) -> None:
     written = bind.exec_driver_sql("SELECT count(*) FROM operations WHERE kind <> 'LEGACY_MIGRATION'").scalar()
     if written:
@@ -180,6 +231,7 @@ def refuse_if_written_after_the_backfill(bind) -> None:
 def apply_downgrade() -> None:
     op.execute(SETTLE_SQL)
     op.execute(DROP_LOAD_SQL)
+    op.execute(DROP_PROJECTION_SQL)
     op.execute(DROP_NEEDS_SQL)
     op.execute(DROP_OPERATIONS_SQL)
 
@@ -189,6 +241,8 @@ def upgrade():
     op.execute(SETTLE_SQL)
     op.execute(OPERATIONS_SQL)
     op.execute(NEEDS_SQL)
+    refuse_if_projection_diverges(op.get_bind())
+    op.execute(PROJECTION_SQL)
     op.execute(LOAD_SQL)
 
 

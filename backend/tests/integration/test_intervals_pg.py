@@ -11,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from .conftest import admin_engine, reset_schema, run_alembic, truncate_all
-from .history_helpers import absence, assign, close, one, operation, seed_people, year
+from .history_helpers import absence, assign, close, one, operation, post, seed_people, year
 from .test_history_backfill import FUTURE
 
 MONDAY = date(2099, 9, 7)
@@ -175,7 +175,7 @@ def test_two_new_assignments_of_one_teacher_in_one_session_cannot_be_committed(c
 
     def build(conn):
         assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
-        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[1]))  # accepted here: checked at COMMIT
+        assign(conn, operation(conn), t[2], post_id=post(conn, MONDAY, p1))  # accepted here: checked at COMMIT
     with clean_db.connect() as conn:
         with pytest.raises(DBAPIError) as error:
             with conn.begin(): build(conn)
@@ -184,6 +184,17 @@ def test_two_new_assignments_of_one_teacher_in_one_session_cannot_be_committed(c
     assert sqlstate == EXCLUSION and constraint in ('ex_teacher_real_time', REAL_TIME, SAME_SESSION), error.value
     with clean_db.connect() as conn:
         assert one(conn, 'SELECT count(*) FROM duty_assignments') == 0
+
+
+def test_two_substitutions_of_one_teacher_in_one_session_are_refused_at_the_statement(clean_db):
+    """uq_substitute_per_slot (001) is immediate and the projection of 015 feeds it: a swap must
+    close every old assignment before opening the new ones (design 1.7 and 2.4)."""
+    (p1, _), t = school(clean_db)
+    with clean_db.connect() as conn:
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+        with pytest.raises(DBAPIError) as error: assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[1]))
+        conn.rollback()
+    assert diag(error.value) == ('23505', 'uq_substitute_per_slot')
 
 
 def test_the_real_time_exclusion_alone_detects_the_conflict_when_checked_immediately(clean_db):
@@ -298,14 +309,14 @@ def test_an_assignment_that_is_released_in_the_same_transaction_is_not_checked(c
 # ------------------------------------------------------------------ Q-09: the ABSENT branch
 
 def test_an_absence_of_a_teacher_with_an_occupying_assignment_cannot_be_committed(clean_db):
-    """The teacher is NOT in the old columns (substitute_teacher_id stays NULL): only
-    duty_assignments knows it is busy."""
+    """The assignment is seen twice, by its row (014) and by the old column that projects it
+    (011's query, kept: DT-03 of 029); either of them refuses the absence."""
     (p1, _), t = school(clean_db)
     with clean_db.begin() as conn:
         assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
-        assert one(conn, 'SELECT count(*) FROM absences WHERE substitute_teacher_id IS NOT NULL') == 0
+        assert one(conn, 'SELECT count(*) FROM absences WHERE substitute_teacher_id IS NOT NULL') == 1
     error = refused(clean_db, lambda c: absence(c, MONDAY, p1, t[2]), *CONFLICT)
-    assert 'ASSIGNMENT' in str(error.orig)
+    assert 'ASSIGNMENT' in str(error.orig) or 'SUBSTITUTION' in str(error.orig)
     with clean_db.begin() as conn:
         absence(conn, date(2099, 9, 14), p1, t[2])  # another Monday: no conflict
 
@@ -377,8 +388,8 @@ def test_c05_a_new_assignment_overlapping_a_legacy_one_cannot_be_committed(legac
 @pytest.mark.parametrize('newcomer', ['assignment', 'absence'])
 def test_a_live_legacy_assignment_occupies_until_a_correction_releases_it(legacy_school, pg_engine, newcomer):
     """Phase 4. t3 holds a future LEGACY substitution made by the backfill. While it lives, t3 gets
-    neither another assignment nor an absence in that session; released by an ADMIN CORRECTION (its old
-    column emptied, as the projection of 1C.2 will do, 3.3), both are accepted."""
+    neither another assignment nor an absence in that session; released by an ADMIN CORRECTION (the
+    projection empties its old column, 3.3), both are accepted."""
     ids = legacy_school
     t3, session = ids['t'][3], ids['slots'][0]
     with pg_engine.begin() as conn:
@@ -392,10 +403,10 @@ def test_a_live_legacy_assignment_occupies_until_a_correction_releases_it(legacy
     with pg_engine.connect() as conn:
         with pytest.raises(DBAPIError) as error:
             with conn.begin(): build(conn)
-    assert diag(error.value)[0] == EXCLUSION, error.value
+    assert diag(error.value)[0] == EXCLUSION or diag(error.value) == ('23505', 'uq_substitute_per_slot'), error.value
     with pg_engine.begin() as conn:
         close(conn, legacy, 'RELEASED', operation(conn, 'CORRECTION', 'ADMIN', 'synthetic'), end_reason='CORRECTION')
-        conn.execute(text('UPDATE absences SET substitute_teacher_id = NULL WHERE id = :i'), {'i': ids['abs']['future_sub']})
+        assert one(conn, 'SELECT substitute_teacher_id FROM absences WHERE id = :i', i=ids['abs']['future_sub']) is None
     with pg_engine.begin() as conn: build(conn)
 
 
@@ -430,7 +441,7 @@ def test_a_conflict_that_disappears_before_the_commit_is_not_a_conflict(clean_db
     with clean_db.begin() as conn:
         need = absence(conn, MONDAY, p1, t[0])
         blocking = absence(conn, MONDAY, p1, t[2]) if obstacle == 'absence' else \
-            assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[1]))
+            assign(conn, operation(conn), t[2], post_id=post(conn, MONDAY, p1))
     with clean_db.begin() as conn:
         created = assign(conn, operation(conn), t[2], absence_id=need)
         if obstacle == 'assignment': close(conn, blocking, 'RELEASED', operation(conn), end_reason='TEACHER_ABSENT')

@@ -33,6 +33,9 @@ REPEAT = 50
 CONFLICT = '23P01'
 DEADLOCK = '40P01'  # declared for direct SQL writers without the application's lock order (4.3)
 TRIGGER = 'ex_teacher_real_time'
+# How the ABSENT branch names the assignment: by the old column (011's query, which runs first
+# and sees the projection of 015) or by the assignment itself (014).
+SEEN_AS = ('SUBSTITUTION', 'ASSIGNMENT')
 ANY_MECHANISM = {TRIGGER, 'ex_duty_assignments_real_time', 'ex_duty_assignments_teacher_session'}
 
 
@@ -130,8 +133,9 @@ def occupied(engine, teacher):
 
 @pytest.mark.parametrize('writer', ['application', 'direct_sql'])
 def test_c01_two_conflicting_assignments_committed_together_one_gets_23p01(clean_db, writer):
-    """50 races of two new assignments of one teacher: the even ones in the same session (all
-    three mechanisms see it), the odd ones in two sessions that overlap partially (the GiST and
+    """50 races of two new assignments of one teacher: the even ones in the same session, a substitution and a corridor
+    post (all three mechanisms see it; two substitutions would not get this far, because
+    uq_substitute_per_slot is immediate), the odd ones in two sessions that overlap partially (the GiST and
     3.6 see it, 009 does not). With the application's lock order the loser always gets 23P01;
     direct SQL writers may instead get the declared 40P01 (4.3), never two commits."""
     (p1, _), t = school(clean_db)
@@ -141,13 +145,13 @@ def test_c01_two_conflicting_assignments_committed_together_one_gets_23p01(clean
     with clean_db.begin() as conn:
         for k, day in enumerate(days):
             first = absence(conn, day, p1, t[0])
-            second = absence(conn, day, p1, t[1]) if k % 2 == 0 else None
+            second = post(conn, day, p1) if k % 2 == 0 else None
             needs.append([first, second])
     for k, day in enumerate(days):
         if k % 2: needs[k][1] = incoherent_absence(day, odd, t[1])
     mechanisms = set()
     for k, (first, second) in enumerate(needs):
-        results = race(clean_db, *(lambda c, n=n: assign(c, operation(c), t[2], absence_id=n) for n in (first, second)),
+        results = race(clean_db, *(lambda c, n=n: assign(c, operation(c), t[2], **n) for n in ({'absence_id': first}, {'post_id' if k % 2 == 0 else 'absence_id': second})),
                        lock=(days[k], p1) if writer == 'application' else None)
         sqlstate, constraint, _ = one_committed_one_refused(results, ANY_MECHANISM if k % 2 == 0 else ANY_MECHANISM - {'ex_duty_assignments_teacher_session'},
                                                             deadlock_allowed=writer == 'direct_sql')
@@ -177,7 +181,7 @@ def test_c02_an_assignment_and_an_absence_of_one_teacher_committed_together(clea
         _, _, message = one_committed_one_refused(results, {TRIGGER})
         side = order[results.index('committed') ^ 1]
         refused_side[side] += 1
-        assert (f'{side} ' in message) and (('ABSENT' if side == 'assignment' else 'ASSIGNMENT') in message), message
+        assert (f'{side} ' in message) and any(word in message for word in (('ABSENT',) if side == 'assignment' else SEEN_AS)), message
     assert occupied(clean_db, t[2]) == {day: 1 for day in days}
     assert refused_side[order[1]] >= 1, refused_side  # the order of the test was exercised at least once
 
@@ -248,11 +252,12 @@ def test_d01_insert_and_release_in_one_transaction_with_a_committed_third_party(
     with clean_db.begin() as conn:
         held = assign(conn, operation(conn), t[3], absence_id=absence(conn, MONDAY, p1, t[0]))
         absence(conn, MONDAY, p2, t[3])
-        other_p1, other_p2 = absence(conn, MONDAY, p1, t[1]), absence(conn, MONDAY, p2, t[1])
+        # a corridor in P1: a second substitution there is refused at once (uq_substitute_per_slot)
+        other_p1, other_p2 = {'post_id': post(conn, MONDAY, p1)}, {'absence_id': absence(conn, MONDAY, p2, t[1])}
     with clean_db.begin() as conn:
         op_id = operation(conn)
         for need in (other_p1, other_p2):
-            close(conn, assign(conn, op_id, t[3], absence_id=need), 'RELEASED', op_id, end_reason='TEACHER_ABSENT')
+            close(conn, assign(conn, op_id, t[3], **need), 'RELEASED', op_id, end_reason='TEACHER_ABSENT')
     with clean_db.connect() as conn:
         assert one(conn, "SELECT count(*) FROM duty_assignments WHERE teacher_id = :t AND status = 'RELEASED'", t=t[3]) == 2
         assert one(conn, "SELECT id FROM duty_assignments WHERE teacher_id = :t AND status = 'ASSIGNED'", t=t[3]) == held
@@ -267,8 +272,8 @@ def test_d02_insert_release_and_replace_validates_only_the_replacement(clean_db)
     with clean_db.begin() as conn:
         need = absence(conn, MONDAY, p1, t[0])
         absence(conn, MONDAY, p1, t[1])  # X = t1 is absent in P1
-        busy = assign(conn, operation(conn), t[4], absence_id=absence(conn, MONDAY, p1, t[3]))  # t4 is busy in P1
-        corridor = post(conn, MONDAY, p1)
+        busy = assign(conn, operation(conn), t[4], post_id=post(conn, MONDAY, p1))  # t4 is busy in P1
+        other = absence(conn, MONDAY, p1, t[3])
     created = {}
 
     def replace_with(substitute):
@@ -285,13 +290,15 @@ def test_d02_insert_release_and_replace_validates_only_the_replacement(clean_db)
                 replace_with(t[4])(conn)
     sqlstate, constraint, message = outcome(error.value)
     assert sqlstate == CONFLICT and constraint in ANY_MECHANISM, message
-    assert constraint != TRIGGER or f"assignment {created['B']} " in message  # B is the one checked, never A
+    # B (teacher t4) is the one checked, never A; seen by its row or by the column projected from it
+    assert f'teacher {t[4]} ' in message or constraint != TRIGGER, message
+    assert constraint != TRIGGER or f"assignment {created['B']} " in message or f'substitution of absence {need} ' in message, message
     with clean_db.begin() as conn:
         replace_with(t[2])(conn)
     with clean_db.begin() as conn:  # D-02 PG
         op_id = operation(conn)
         close(conn, busy, 'RELEASED', op_id, end_reason='TEACHER_ABSENT')
-        moved = assign(conn, op_id, t[4], post_id=corridor)
+        moved = assign(conn, op_id, t[4], absence_id=other)
     with clean_db.connect() as conn:
         assert one(conn, "SELECT teacher_id FROM duty_assignments WHERE absence_id = :n AND status = 'ASSIGNED'", n=need) == t[2]
         assert one(conn, 'SELECT count(*) FROM duty_assignments WHERE replaces_assignment_id IS NOT NULL') == 1
@@ -352,7 +359,7 @@ def test_d05_repeated_events_of_one_row_give_the_same_result(clean_db):
             with pytest.raises(DBAPIError) as error:
                 with conn.begin():
                     absent_and_edited(p1)(conn)
-        assert outcome(error.value)[:2] == (CONFLICT, TRIGGER) and 'ASSIGNMENT' in outcome(error.value)[2]
+        assert outcome(error.value)[:2] == (CONFLICT, TRIGGER) and any(word in outcome(error.value)[2] for word in SEEN_AS)
     with clean_db.begin() as conn:
         absent_and_edited(p2)(conn)
     with clean_db.connect() as conn:

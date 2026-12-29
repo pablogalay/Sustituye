@@ -179,7 +179,8 @@ def test_a_need_has_at_most_one_live_assignment(world):
 
 # Since 014 the same conflict is also seen by the real-time trigger (design 3.6), which runs
 # first at COMMIT, and by ex_duty_assignments_real_time: any of the three refuses it.
-SAME_TEACHER_AND_TIME = 'ex_duty_assignments_teacher_session|ex_duty_assignments_real_time|overlaps in real time'
+# uq_substitute_per_slot (001) is immediate and sees the projected column first (015).
+SAME_TEACHER_AND_TIME = 'ex_duty_assignments_teacher_session|ex_duty_assignments_real_time|overlaps in real time|uq_substitute_per_slot'
 
 
 def test_a_teacher_cannot_hold_two_substitutions_in_the_same_session(world):
@@ -216,7 +217,7 @@ def test_completed_assignments_still_block_and_annulled_ones_do_not(world):
         close(c, done, 'COMPLETED', op_id, evidence='SESSION_ENDED')
         return done
     done = accepted(world.engine, build_completed)
-    refused(world.engine, lambda c: assign(c, operation(c), world.teachers[2], post_id=post(c, DAY, world.slots[0])), 'ex_duty_assignments_teacher_session')
+    refused(world.engine, lambda c: assign(c, operation(c), world.teachers[2], post_id=post(c, DAY, world.slots[0])), SAME_TEACHER_AND_TIME)
 
     def annul_and_reuse(c):
         fix = operation(c, kind='CORRECTION', actor='ADMIN', reason='Registrada por error')
@@ -430,7 +431,7 @@ def test_a_need_with_an_assignment_cannot_change_session_or_be_deleted(live):
 
 
 def test_deleting_teachers_or_sessions_never_erases_history(live):
-    refused(live.engine, lambda c: c.execute(text('DELETE FROM teachers WHERE id=:id'), {'id': live.teachers[1]}), 'duty_assignments')
+    refused(live.engine, lambda c: c.execute(text('DELETE FROM teachers WHERE id=:id'), {'id': live.teachers[1]}), 'still referenced from table "(duty_assignments|absences)"')
     refused(live.engine, lambda c: c.execute(text('DELETE FROM timeslots WHERE id=:id'), {'id': live.slots[0]}), 'violates foreign key')
     # corridor posts and availability no longer cascade away with their session
     accepted(live.engine, lambda c: (post(c, DAY, live.slots[1]), c.execute(text(

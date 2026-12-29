@@ -1,0 +1,187 @@
+"""Projection of the old columns by migration 015 (design 1.7, D-28) and the service
+``commitments`` on a real PostgreSQL 16 (2.2, 2.3, 7.2). Synthetic data only."""
+import subprocess
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+
+from app.models import Absence, DutyAssignment, HallwayDuty
+from app.services import commitments
+from app.services.operations import SYSTEM, Actor, Recorder
+from .conftest import run_alembic
+from .history_helpers import absence, assign, close, one, operation, post
+from .test_history_backfill import FUTURE
+from .test_intervals_pg import MONDAY, legacy_school, school  # noqa: F401  (fixture)
+
+DIVERGENT = """
+SELECT 'absences', a.id FROM absences a WHERE a.substitute_teacher_id IS DISTINCT FROM
+    (SELECT d.teacher_id FROM duty_assignments d WHERE d.absence_id = a.id AND d.status IN ('ASSIGNED','COMPLETED'))
+UNION ALL SELECT 'hallway_posts', h.id FROM hallway_posts h WHERE h.teacher_id IS DISTINCT FROM
+    (SELECT d.teacher_id FROM duty_assignments d WHERE d.hallway_post_id = h.id AND d.status IN ('ASSIGNED','COMPLETED'))"""
+
+
+def divergent(conn): return conn.execute(text(DIVERGENT)).all()
+
+
+def substitute(conn, need): return one(conn, 'SELECT substitute_teacher_id FROM absences WHERE id = :i', i=need)
+
+
+def corridor(conn, row): return tuple(conn.execute(text('SELECT teacher_id, weight FROM hallway_posts WHERE id = :i'), {'i': row}).one())
+
+
+# ------------------------------------------------------------------ 1.7: every event of the table
+
+@pytest.mark.parametrize('status', ['RELEASED', 'CANCELLED', 'ANNULLED'])
+def test_opening_projects_the_teacher_and_closing_empties_the_column(clean_db, status):
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        need, row = absence(conn, MONDAY, p1, t[0]), post(conn, MONDAY, p1)
+        held = assign(conn, operation(conn), t[1], absence_id=need)
+        guard = assign(conn, operation(conn), t[2], post_id=row, weight=1.5)
+        assert substitute(conn, need) == t[1] and corridor(conn, row) == (t[2], 1.5)
+    with clean_db.begin() as conn:
+        op = operation(conn, 'CORRECTION', 'ADMIN', 'synthetic')
+        extra = ', annulled_operation_id = :o, annulled_reason = \'NOT_PERFORMED\'' if status == 'ANNULLED' else ''
+        for row_id in (held, guard):
+            conn.execute(text(f"UPDATE duty_assignments SET status = :s, closed_operation_id = :o, end_reason = 'CORRECTION'{extra} WHERE id = :i"),
+                         {'s': status, 'o': op, 'i': row_id})
+        assert substitute(conn, need) is None and corridor(conn, row)[0] is None
+
+
+def test_completing_and_confirming_keep_the_teacher_and_annulling_afterwards_empties_it(clean_db):
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        need = absence(conn, MONDAY, p1, t[0])
+        held = assign(conn, operation(conn), t[1], absence_id=need)
+        close(conn, held, 'COMPLETED', operation(conn, 'SESSION_CLOSE', 'SCHEDULER'), evidence='SESSION_ENDED')
+        assert substitute(conn, need) == t[1]
+        conn.execute(text("UPDATE duty_assignments SET completion_evidence = 'ADMIN_CONFIRMED', confirmed_operation_id = :o WHERE id = :i"),
+                     {'o': operation(conn, 'COMPLETION_CONFIRM', 'ADMIN'), 'i': held})
+        assert substitute(conn, need) == t[1]
+        conn.execute(text("UPDATE duty_assignments SET status = 'ANNULLED', annulled_operation_id = :o, annulled_reason = 'NOT_PERFORMED' WHERE id = :i"),
+                     {'o': operation(conn, 'CORRECTION', 'ADMIN', 'synthetic'), 'i': held})
+        assert substitute(conn, need) is None
+
+
+def test_the_projection_never_writes_the_columns_that_define_a_need(clean_db):
+    (p1, _), t = school(clean_db)
+    defining = 'SELECT date, timeslot_id, absent_teacher_id, class_group_id, classroom_id, task_left, observations, status, source FROM absences WHERE id = :i'
+    with clean_db.begin() as conn:
+        need = absence(conn, MONDAY, p1, t[0], source='MANUAL')
+        before = conn.execute(text(defining), {'i': need}).one()
+        close(conn, assign(conn, operation(conn), t[1], absence_id=need), 'RELEASED', operation(conn), end_reason='REASSIGNED')
+        assert conn.execute(text(defining), {'i': need}).one() == before
+
+
+def test_the_projection_runs_as_the_owner_and_nobody_can_call_it(clean_db, app_engine):
+    """D-28: SECURITY DEFINER with a fixed search_path; the triggers run it, no role does."""
+    with clean_db.connect() as conn:
+        row = conn.execute(text("SELECT prosecdef, proconfig, pg_get_userbyid(proowner), prorettype::regtype::text FROM pg_proc WHERE proname = 'project_assignment'")).one()
+        assert tuple(row) == (True, ['search_path=pg_catalog, public'], 'sustituye_migrator', 'trigger')
+        assert conn.execute(text("SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosecdef ORDER BY 1")).scalars().all() == ['project_assignment']
+        for role in ('public', 'sustituye_app', 'sustituye_diag', 'sustituye_backup'):
+            assert one(conn, "SELECT has_function_privilege(:r, 'project_assignment()', 'EXECUTE')", r=role) is False, role
+    with app_engine.connect() as conn:
+        with pytest.raises(DBAPIError) as error: conn.execute(text('SELECT project_assignment()'))
+    assert error.value.orig.sqlstate in ('42501', '0A000')
+
+
+def test_dt03_the_old_column_is_always_the_live_assignment(clean_db):
+    """The query of 011 kept in the ABSENT branch and the one over duty_assignments agree."""
+    (p1, p2), t = school(clean_db)
+    with clean_db.begin() as conn:
+        needs = [absence(conn, MONDAY, s, t[0]) for s in (p1, p2)]
+        first = assign(conn, operation(conn), t[1], absence_id=needs[0])
+        assign(conn, operation(conn), t[1], post_id=post(conn, MONDAY, p2))
+        close(conn, first, 'RELEASED', operation(conn), end_reason='REASSIGNED')
+        assign(conn, operation(conn), t[2], absence_id=needs[0], replaces=first, mode='CASCADE')
+        assert divergent(conn) == [] and substitute(conn, needs[0]) == t[2] and substitute(conn, needs[1]) is None
+
+
+def test_the_backfilled_history_already_agrees_and_015_refuses_a_database_that_does_not(legacy_school, pg_engine):  # noqa: F811
+    with pg_engine.connect() as conn: assert divergent(conn) == [] and one(conn, 'SELECT count(*) FROM duty_assignments') > 0
+    run_alembic('downgrade', '014_assignment_intervals')
+    with pg_engine.begin() as conn:  # what the 1B code did: the old column, without an assignment
+        drift = absence(conn, FUTURE + timedelta(days=7), legacy_school['slots'][0], legacy_school['t'][0])
+        conn.execute(text('UPDATE absences SET substitute_teacher_id = :t WHERE id = :i'), {'t': legacy_school['t'][4], 'i': drift})
+    with pytest.raises(subprocess.CalledProcessError) as error: run_alembic('upgrade', 'head')
+    assert '015_projection_and_ledgers refused' in error.value.stderr and f'absences {drift}' in error.value.stderr, error.value.stderr
+    with pg_engine.begin() as conn:
+        assert one(conn, 'SELECT version_num FROM alembic_version') == '014_assignment_intervals'
+        conn.execute(text('UPDATE absences SET substitute_teacher_id = NULL WHERE id = :i'), {'i': drift})
+    run_alembic('upgrade', 'head')
+
+
+# ------------------------------------------------------------------ the service on PostgreSQL
+
+def prepare(clean_db, factory):
+    (p1, p2), t = school(clean_db, teachers=5)
+    with clean_db.begin() as conn: ids = [absence(conn, MONDAY, p1, t[0]), absence(conn, MONDAY, p2, t[0]), post(conn, MONDAY, p1)]
+    db = factory()
+    return db, (p1, p2), t, [db.get(Absence, ids[0]), db.get(Absence, ids[1]), db.get(HallwayDuty, ids[2])]
+
+
+def cover(db, need, teacher, recorder=None, **more):
+    return commitments.open_assignment(db, recorder or Recorder(db, 'AUTO_ASSIGN', SYSTEM), need, teacher,
+                                       **{'mode': 'AUTO', 'availability_type': 'GUARD', 'weight': 1.0, **more})
+
+
+def test_the_service_sees_what_the_trigger_projected(clean_db, pg_sessionmaker):
+    db, (p1, _), t, (first, second, corridor_post) = prepare(clean_db, pg_sessionmaker)
+    with db:
+        held, guard = cover(db, first, t[1]), cover(db, corridor_post, t[2], weight=2.0)
+        assert first.substitute_teacher_id == t[1] and (corridor_post.teacher_id, corridor_post.weight) == (t[2], 2.0)
+        recorder = Recorder(db, 'ABSENCE_CREATE', Actor('ADMIN'))
+        assert commitments.make_teacher_available_for(db, recorder, t[2], MONDAY, p1, 'TEACHER_ABSENT') == [guard]
+        assert corridor_post.teacher_id is None and first.substitute_teacher_id == t[1]
+        again = cover(db, corridor_post, t[3], recorder, mode='CASCADE', replaces=guard)
+        db.commit()
+        assert again.replaces_assignment_id == guard.id and corridor_post.teacher_id == t[3]
+    with clean_db.connect() as conn: assert divergent(conn) == []
+
+
+def test_the_service_cancels_a_need_with_its_assignment(clean_db, pg_sessionmaker):
+    db, _, t, (first, _, _) = prepare(clean_db, pg_sessionmaker)
+    with db:
+        held = cover(db, first, t[1]); db.commit()
+        recorder = Recorder(db, 'ABSENCE_CANCEL', Actor('ADMIN'))
+        assert commitments.cancel_need(db, recorder, first) is held
+        db.commit()
+    with clean_db.connect() as conn:
+        row = conn.execute(text('SELECT status, end_reason, closed_operation_id FROM duty_assignments')).one()
+        assert tuple(row) == ('CANCELLED', 'NEED_CANCELLED', recorder.id) and substitute(conn, first.id) is None and divergent(conn) == []
+
+
+def test_a_legacy_assignment_blocks_the_service_without_writing(legacy_school, pg_engine, pg_sessionmaker):  # noqa: F811
+    """7.6: t3 holds a future LEGACY substitution of the backfill."""
+    ids = legacy_school
+    with pg_engine.connect() as conn: before = conn.execute(text('SELECT * FROM duty_assignments ORDER BY id')).all()
+    with pg_sessionmaker() as db:
+        need = db.get(Absence, ids['abs']['future_sub'])
+        with pytest.raises(commitments.CommitmentRequiresAdmin) as error:
+            commitments.make_teacher_available_for(db, Recorder(db, 'ABSENCE_CREATE', Actor('ADMIN')), need.substitute_teacher_id, need.date, need.timeslot_id, 'TEACHER_ABSENT')
+        assert error.value.ids['assignment_ids'] == [commitments.assignment_of(db, need).id]
+        with pytest.raises(commitments.CommitmentRequiresAdmin): commitments.cancel_need(db, Recorder(db, 'ABSENCE_CANCEL', Actor('ADMIN')), need)
+        db.commit()
+    with pg_engine.connect() as conn:
+        assert conn.execute(text('SELECT * FROM duty_assignments ORDER BY id')).all() == before
+        assert one(conn, "SELECT count(*) FROM operations WHERE kind <> 'LEGACY_MIGRATION'") == 0
+
+
+def test_a_failure_halfway_leaves_nothing(clean_db, pg_sessionmaker):
+    """A-01/A-02 at the service: the refusal comes at COMMIT, after closing and opening rows."""
+    db, (p1, _), t, (first, _, corridor_post) = prepare(clean_db, pg_sessionmaker)
+    with db: cover(db, first, t[1]); db.commit()
+    with pg_sessionmaker() as db:
+        recorder = Recorder(db, 'ABSENCE_CREATE', Actor('ADMIN'))
+        need = db.get(Absence, first.id)
+        [held] = commitments.make_teacher_available_for(db, recorder, t[1], MONDAY, p1, 'REASSIGNED')
+        cover(db, need, t[2], recorder, mode='CASCADE', replaces=held)
+        cover(db, db.get(HallwayDuty, corridor_post.id), t[0], recorder)  # t[0] is the absent teacher of that session
+        with pytest.raises(DBAPIError) as error: db.commit()
+        assert error.value.orig.diag.constraint_name == 'ex_teacher_real_time'
+    with clean_db.connect() as conn:
+        assert [tuple(r) for r in conn.execute(text('SELECT teacher_id, status FROM duty_assignments'))] == [(t[1], 'ASSIGNED')]
+        assert substitute(conn, first.id) == t[1] and one(conn, 'SELECT count(*) FROM operations') == 1 and divergent(conn) == []
