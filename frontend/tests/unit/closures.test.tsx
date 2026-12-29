@@ -1,4 +1,4 @@
-import {render,screen,waitFor} from '@testing-library/react';
+import {act,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {describe,expect,it} from 'vitest';
 import {HallwayToday} from '../../src/components/HallwayToday';
@@ -23,6 +23,15 @@ describe('the days without class (017)',()=>{
     expect(await screen.findByText('Marcados 2 días sin clase.')).toBeInTheDocument();
     expect(screen.getAllByText('Festivo local')).toHaveLength(2);
     expect(api.sent('POST')[0].body).toEqual({starts_on:FUTURE,ends_on:'2099-09-08',reason:'Festivo local'});
+  });
+  it('does not send a range that ends before it starts or is too long',async()=>{
+    server({'GET /school-closures':{body:[]}});
+    render(<Closures/>);
+    await fill(/^Desde/,FUTURE);await fill(/^Motivo/,'Obras');await fill(/^Hasta/,PAST);
+    expect(screen.getByText('Es anterior a «Desde»')).toBeInTheDocument();
+    expect(screen.getByRole('button',{name:'Marcar'})).toBeDisabled();
+    await user.clear(screen.getByLabelText(/^Hasta/));await fill(/^Hasta/,'2100-06-30');
+    expect(screen.getByText('Como mucho, 120 días')).toBeInTheDocument();
   });
   it('says why a day cannot be marked and keeps what was written',async()=>{
     server({'GET /school-closures':{body:[]},'POST /school-closures':{status:409,body:{detail:'Hay ausencias o guardias de pasillo en estos días',code:'day_has_activity'}}});
@@ -64,6 +73,7 @@ describe('the corridors of a day without class',()=>{
     await user.click(screen.getByRole('button',{name:'Anular pasillos'}));
     expect(await screen.findByText('Anulado')).toBeInTheDocument();
     expect(screen.queryByText('Sin cubrir')).toBeNull();
+    expect(screen.getByText('Anuladas')).toBeInTheDocument();
     await waitFor(()=>expect(screen.queryByRole('button',{name:'Anular los pasillos del día'})).toBeNull());
   });
   it('offers to correct the duty that prevents it, and goes on',async()=>{
@@ -74,6 +84,27 @@ describe('the corridors of a day without class',()=>{
     await user.type(await screen.findByLabelText(/^Motivo/),'Festivo');
     await user.click(screen.getByRole('button',{name:'Liberar'}));
     await waitFor(()=>expect(api.sent('DELETE')).toHaveLength(2));
+  });
+  it('offers to cover a post left empty after generating the day',async()=>{
+    const api=await open([{body:roster({},[post({teacher_id:null})])},{body:roster({},[post()])}],{[`POST /hallway-duties/generate?day=${FUTURE}`]:{body:{}}});
+    await user.click(await screen.findByRole('button',{name:'Cubrir los puestos vacíos'}));
+    expect(await screen.findByText('Todo cubierto')).toBeInTheDocument();
+    expect(api.sent('POST')).toHaveLength(1);
+    expect(screen.queryByRole('button',{name:'Cubrir los puestos vacíos'})).toBeNull();
+  });
+  it('ignores the late answer of a day no longer chosen',async()=>{
+    let late:(r:Response)=>void=()=>{};
+    const json=(body:object)=>new Response(JSON.stringify(body),{status:200,headers:{'Content-Type':'application/json'}});
+    const real=globalThis.fetch;
+    globalThis.fetch=((url:any)=>String(url).endsWith(FUTURE)?Promise.resolve(json(roster({closed_reason:'Festivo local'}))):new Promise<Response>(r=>{late=r})) as any;
+    try{
+      render(<Hallway admin teachers={teachers} slots={slots}/>);
+      fireEvent.change(screen.getByLabelText('Día'),{target:{value:FUTURE}});
+      await screen.findByText('Ese día no hay clase: Festivo local.');
+      await act(async()=>{late(json(roster({},[post()])));await new Promise(r=>setTimeout(r,20))});
+      expect(screen.getByText('Ese día no hay clase: Festivo local.')).toBeInTheDocument();
+      expect(screen.queryByRole('button',{name:'Anular los pasillos del día'})).toBeNull();
+    }finally{globalThis.fetch=real}
   });
   it('is said in the summary of today',()=>{
     render(<HallwayToday day={FUTURE} closedReason="Festivo local" duties={[]} teachers={teachers} slots={slots} onGenerated={()=>{}}/>);

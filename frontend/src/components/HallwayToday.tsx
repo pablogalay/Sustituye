@@ -10,13 +10,14 @@ export function HallwayToday({day,closedReason,duties,teachers,slots,onGenerated
   const daySlots=slots.filter(s=>duties.some(d=>d.timeslot_id===s.id)).sort((a,b)=>a.period_number-b.period_number);
   const labels=duties.filter((d,i)=>duties.findIndex(x=>x.post===d.post)===i);
   const uncovered=duties.filter(d=>d.generated&&!d.cancelled&&d.teacher_id===null).length;
+  const live=duties.some(d=>!d.cancelled);
   const pending=duties.filter(d=>!d.generated).length;
   return <Paper sx={{p:{xs:2,sm:3},borderRadius:3}}>
     <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{mb:2.5}}>
       <Box><Typography variant="h6">Guardias de pasillo de hoy</Typography><Typography variant="body2" color="text.secondary">Se cubren tras las sustituciones, de la planta baja hacia arriba.</Typography></Box>
-      {duties.length>0&&(pending?<Chip size="small" variant="outlined" label={`${pending} sin generar`}/>:<Chip size="small" color={uncovered?'warning':'success'} label={uncovered?`${uncovered} sin cubrir`:'Todo cubierto'}/>)}
+      {duties.length>0&&(pending?<Chip size="small" variant="outlined" label={`${pending} sin generar`}/>:<Chip size="small" color={uncovered?'warning':live?'success':'default'} label={uncovered?`${uncovered} sin cubrir`:live?'Todo cubierto':'Anuladas'}/>)}
     </Stack>
-    {pending>0&&<Box sx={{mb:2}}><GenerateHallwayButton day={day} onGenerated={onGenerated}/></Box>}
+    {(pending>0||uncovered>0)&&<Box sx={{mb:2}}><GenerateHallwayButton day={day} refill={pending===0} onGenerated={onGenerated}/></Box>}
     {daySlots.length===0?<Empty icon={<MeetingRoomRounded/>} text={closedReason?`Hoy no hay clase: ${closedReason}.`:"Hoy no hay sesiones lectivas."}/>:
       <Box sx={{overflowX:'auto'}}>
         <Box component="table" sx={{width:'100%',borderCollapse:'collapse',minWidth:640,'th':{p:1.25,bgcolor:'#f8f9fc',fontSize:12,color:'text.secondary',fontWeight:800,whiteSpace:'nowrap',borderBottom:'1px solid #e9eaf2',textAlign:'left'},'td':{p:1.25,borderBottom:'1px solid #f0f1f5'},'td:first-of-type':{fontWeight:700,whiteSpace:'nowrap'}}}>

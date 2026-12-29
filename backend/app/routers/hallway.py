@@ -7,11 +7,11 @@ from sqlalchemy.orm import Session
 from ..core.clock import today_local
 from ..core.deps import require_admin
 from ..database import get_db
-from ..models import HallwayDuty
+from ..models import HallwayDuty,TimeSlot
 from ..services.closures import closure_of, require_open_day
-from ..services.commitments import academic_year_id, cancel_need
+from ..services.commitments import SessionEnded, academic_year_id, cancel_need
 from ..services.operations import Recorder, actor_of
-from ..services.sessions import DAY_NAMES_ES, WEEKDAYS, weekday_name
+from ..services.sessions import DAY_NAMES_ES, WEEKDAYS, session_ended, weekday_name
 from ..services import HALLWAY_POST_LABELS, HALLWAY_POSTS, ensure_hallway_duties_for_date, lock_loads, lock_sessions, retried, read_hallway_roster, school_slots_for
 
 router=APIRouter()
@@ -65,12 +65,16 @@ def generate_hallway_duties(request:Request,day:date|None=None,db:Session=Depend
 def cancel_hallway_duties(day:date,request:Request,db:Session=Depends(get_db)):
     """Cancels every corridor post of a day, with its duties, before marking it as without class:
     all of them or none. Refused if a session has ended or a duty needs a correction first. A
-    cancelled post is never in force again, so that day is left without corridors for good."""
+    cancelled post is never in force again; the ones not generated yet can still be, until the
+    day is marked."""
     require_admin(request)
     if day<today_local(): raise HTTPException(409,'No se pueden anular guardias de pasillo de fechas pasadas')
     posts=select(HallwayDuty).where(HallwayDuty.date==day,HallwayDuty.status.is_distinct_from('CANCELLED')).order_by(HallwayDuty.id)
     sessions={(day,slot.id) for slot in school_slots_for(db,day)}|{(day,x.timeslot_id) for x in db.scalars(posts)}
     lock_sessions(db,*sessions); lock_loads(db,sessions)
+    held=db.scalars(posts).all()
+    # First of all: correcting a duty would be for nothing if the day cannot be cancelled anyway.
+    if any(session_ended(day,db.get(TimeSlot,post.timeslot_id).end_time) for post in held): raise SessionEnded()
     recorder=Recorder(db,'HALLWAY_CANCEL',actor_of(request.state.user))
-    for post in db.scalars(posts).all(): cancel_need(db,recorder,post)
+    for post in held: cancel_need(db,recorder,post)
     db.commit()

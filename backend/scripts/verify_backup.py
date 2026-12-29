@@ -57,7 +57,7 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path: sys.path.insert(0, str(BACKEND_DIR))
 
-from app.backup_format import EXPORT_TABLES, FORMAT, FORMAT_VERSION, global_sha256, sha256_of  # noqa: E402  (stdlib only)
+from app.backup_format import EXPORT_TABLES, FORMAT, FORMAT_VERSION, global_sha256, sha256_of, tables_at  # noqa: E402  (stdlib only)
 
 VALID, INVALID, ERROR = 0, 2, 4
 AGE_HEADERS = (b'age-encryption.org/v1', b'-----BEGIN AGE ENCRYPTED FILE-----')
@@ -281,10 +281,11 @@ def _check_manifest(document, report) -> bool:
 def _check_tables(document, report) -> dict:
     """Structure, counts, nullability, primary keys and hashes. Returns {table: primary key}."""
     manifest, tables = document['manifest'], document['tables']
-    if list(manifest.get('table_order') or []) != list(EXPORT_TABLES) or set(manifest['tables']) != set(EXPORT_TABLES) or set(tables) != set(EXPORT_TABLES):
-        report.error('V-TABLES', 'the set of tables differs from the 17 of revision 017')
+    expected = tables_at(manifest.get('alembic_revision'))
+    if list(manifest.get('table_order') or []) != list(expected) or set(manifest['tables']) != set(expected) or set(tables) != set(expected):
+        report.error('V-TABLES', f'the set of tables differs from the {len(expected)} of its revision')
     keys = {}
-    for name in EXPORT_TABLES:
+    for name in expected:
         entry, rows = manifest['tables'].get(name), tables.get(name)
         if not isinstance(entry, dict) or not isinstance(rows, list):
             continue  # already reported as V-TABLES
@@ -404,6 +405,7 @@ def _check_sequences(document, report) -> None:
             report.error('V-SEQUENCE', 'a sequence entry lacks fields'); continue
         by_table[entry['table']] = entry
     for table in SEQUENCE_TABLES:
+        if table not in tables_at(document['manifest'].get('alembic_revision')): continue
         entry = by_table.get(table)
         if entry is None:
             report.error('V-SEQUENCE', f'{table}: no sequence in the file'); continue

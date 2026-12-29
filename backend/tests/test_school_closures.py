@@ -4,7 +4,7 @@ from datetime import date
 import pytest
 from sqlalchemy import select
 
-from app.models import AcademicYear, HallwayDuty, Operation, SchoolClosure
+from app.models import AcademicYear, DutyAssignment, HallwayDuty, Operation, SchoolClosure
 from test_history_routes import DAY, admin, available, client, login, register, sessions  # noqa: F401 (fixtures)
 
 TUESDAY = '2099-09-08'
@@ -98,6 +98,20 @@ def test_cancelled_corridors_are_shown_as_such_and_never_come_back(client, admin
     roster = client.post(f'/hallway-duties/generate?day={DAY}', headers=admin).json()
     assert [(x['cancelled'], x['generated'], x['teacher_id']) for x in roster['duties']] == [(True, True, None)] * 3
     with sessions() as db: assert len(db.scalars(select(HallwayDuty)).all()) == 3
+
+
+def test_once_a_session_has_ended_nobody_is_sent_to_correct_a_duty_for_nothing(client, admin, sessions, monkeypatch):
+    available(sessions, 2, 3, 4)
+    client.post(f'/hallway-duties/generate?day={DAY}', headers=admin)
+    with sessions() as db:
+        for duty in db.scalars(select(DutyAssignment)): duty.mode = 'LEGACY'
+        db.commit()
+    asked = client.delete(f'/hallway-duties?day={DAY}', headers=admin).json()
+    assert asked['code'] == 'COMMITMENT_REQUIRES_ADMIN' and asked['assignment_ids']
+    monkeypatch.setattr('app.routers.hallway.session_ended', lambda day, end: True)
+    answer = client.delete(f'/hallway-duties?day={DAY}', headers=admin)
+    assert answer.status_code == 409 and answer.json()['code'] == 'session_ended' and 'assignment_ids' not in answer.json()
+    with sessions() as db: assert {x.status for x in db.scalars(select(DutyAssignment))} == {'ASSIGNED'}
 
 
 def test_corridors_of_the_past_are_not_cancelled(client, admin):

@@ -38,7 +38,8 @@ Las tareas programadas no se desactivan: ellas mismas comprueban el calendario.
 las ausencias en **Sustituciones** y los pasillos en **Guardias de pasillo**, con «Anular los
 pasillos del día». Así ninguna guardia de ese día cuenta en la carga. Dos límites:
 
-- unos pasillos anulados no se recuperan: si después se quita la marca, ese día sigue sin pasillos;
+- los puestos anulados no se recuperan, aunque después se quite la marca. Los de sesiones que aún no
+  se habían generado sí se crean mientras el día no esté marcado: márquelo justo después de anular;
 - si hoy ya ha terminado alguna sesión con guardias, el día no se puede marcar.
 
 Un festivo que **no** se haya marcado genera pasillos como cualquier día lectivo.
@@ -46,8 +47,9 @@ Un festivo que **no** se haya marcado genera pasillos como cualquier día lectiv
 ## Dónde se ve el resultado
 
 - El **resumen** de la administración avisa de las tareas fallidas, de una generación hecha sin la
-  sincronización y de las guardias que solo puede corregir un administrador. El aviso desaparece al
-  resolverse: otra ejecución correcta, los pasillos generados a mano o el fin de ese día.
+  sincronización y de las guardias que solo puede corregir un administrador. El aviso
+  desaparece con otra ejecución correcta, con los pasillos generados a mano o al acabar ese día; el
+  de las guardias por corregir, solo al acabar el día.
 - `GET /admin/scheduler-runs` devuelve las ejecuciones de los últimos siete días.
 - El motivo técnico de un fallo está en la salida del comando.
 

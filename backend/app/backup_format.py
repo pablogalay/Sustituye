@@ -47,7 +47,16 @@ EXPORT_TABLES = (
     'record_changes', 'duty_assignments', 'load_adjustments', 'idempotency_keys', 'scheduler_runs',
     'school_closures',
 )
+# Number of the revision that added each table later than the first v2 export.
+ADDED_IN = {'idempotency_keys': 12, 'scheduler_runs': 16, 'school_closures': 17}
 NOT_EXPORTED_AS_DATA = ('alembic_version',)  # its value is the manifest's alembic_revision
+
+
+def tables_at(revision) -> tuple[str, ...]:
+    """The tables a file exported at ``revision`` must have, so that older copies stay verifiable.
+    An unknown revision is held to the current ones."""
+    number = int(revision[:3]) if isinstance(revision, str) and revision[:3].isdigit() else max(ADDED_IN.values())
+    return tuple(name for name in EXPORT_TABLES if ADDED_IN.get(name, 0) <= number)
 
 
 def canonical_value(value):

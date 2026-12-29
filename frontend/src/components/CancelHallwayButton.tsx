@@ -4,7 +4,7 @@ import {api} from '../services/api';
 import {formatActivityDate} from '../utils/dates';
 import {ResolveDuties} from './ResolveDuties';
 
-// Leaves a day without corridor posts, for good: needed before marking it as without class.
+// Cancels the posts a day already has, for good: needed before marking it as without class.
 export function CancelHallwayButton({day,onCancelled}:{day:string;onCancelled:()=>void}){
   const [open,setOpen]=useState(false),[saving,setSaving]=useState(false),[error,setError]=useState(''),[blockedBy,setBlockedBy]=useState<number[]>([]);
   const start=()=>{setError('');setBlockedBy([]);setOpen(true)};
@@ -15,7 +15,7 @@ export function CancelHallwayButton({day,onCancelled}:{day:string;onCancelled:()
       <DialogTitle>Anular los pasillos del día</DialogTitle>
       <DialogContent>
         <DialogContentText>Se anulan todas las guardias de pasillo del {formatActivityDate(day)} y dejan de contar en la carga del profesorado.</DialogContentText>
-        <DialogContentText sx={{mt:1.5}}>No se puede deshacer: ese día no se podrán volver a generar.</DialogContentText>
+        <DialogContentText sx={{mt:1.5}}>No se puede deshacer: estos puestos no se recuperan. Si es un día sin clase, márcalo después en «Días sin clase» para que no se generen otros.</DialogContentText>
         {error&&<Alert severity="error" sx={{mt:2}}>{error}</Alert>}
         {blockedBy.length>0&&<ResolveDuties assignmentIds={blockedBy} onResolved={confirm}/>}
       </DialogContent>

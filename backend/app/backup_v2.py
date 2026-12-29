@@ -1,6 +1,6 @@
 """Backup export, format v2 (design v3.1, 8.3 and 8.6; D-22 a; step b10).
 
-* Content: the 16 application tables with ALL their columns (reflected from the database, so
+* Content: the 17 application tables with ALL their columns (reflected from the database, so
   a column the models do not map is exported too), ``alembic_version`` as the manifest's
   ``alembic_revision``, and the state of every sequence of schema public.
 * Snapshot: ONE transaction ``REPEATABLE READ, READ ONLY`` (PostgreSQL); nothing is written.

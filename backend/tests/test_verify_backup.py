@@ -172,14 +172,14 @@ def test_b06_a_format_1_file_is_incomplete_and_invalid(tmp_path, capsys):
 
 # ------------------------------------------------------------------ history invariants
 def test_projection_different_from_the_live_assignment_is_invalid_since_015(document):
-    document['manifest']['alembic_revision'] = '015_projection_and_ledgers'
+    as_of(document, '015_projection_and_ledgers', ['scheduler_runs', 'school_closures'])
     document['tables']['absences'][0]['substitute_teacher_id'] = 1
     rehash(document)
     assert verify_document(document).codes == {'V-PROJECTION'}
 
 
 def test_h06_a_weight_that_is_not_the_one_of_the_live_assignment_is_invalid(document):
-    document['manifest']['alembic_revision'] = '015_projection_and_ledgers'
+    as_of(document, '015_projection_and_ledgers', ['scheduler_runs', 'school_closures'])
     live = document['tables']['duty_assignments'][0]
     post = {'id': 9, 'date': live['session_date'], 'timeslot_id': 1, 'post': 'GROUND', 'teacher_id': 1, 'weight': 1.5,
             'academic_year_id': document['tables']['absences'][0]['academic_year_id'], 'status': 'ACTIVE', 'source': 'GENERATED'}
@@ -193,9 +193,28 @@ def test_h06_a_weight_that_is_not_the_one_of_the_live_assignment_is_invalid(docu
     assert 'V-PROJECTION' not in verify_document(document).codes
 
 
-@pytest.mark.parametrize('revision', ['014_assignment_intervals', None])
-def test_before_015_it_is_only_a_warning(document, tmp_path, capsys, revision):
+def as_of(document, revision, missing):
+    """The document an older version exported: without the tables that did not exist yet."""
     document['manifest']['alembic_revision'] = revision
+    document['manifest']['table_order'] = [t for t in document['manifest']['table_order'] if t not in missing]
+    document['sequences'] = [s for s in document['sequences'] if s['table'] not in missing]
+    for name in missing: del document['tables'][name], document['manifest']['tables'][name]
+    return rehash(document)
+
+
+@pytest.mark.parametrize('revision, missing', [
+    ('016_scheduler_runs', ['school_closures']), ('015_projection_and_ledgers', ['scheduler_runs', 'school_closures']),
+    ('011_operational_integrity', ['idempotency_keys', 'scheduler_runs', 'school_closures'])])
+def test_a_copy_of_an_older_revision_is_held_to_its_own_tables(document, revision, missing):
+    as_of(document, revision, missing)
+    assert verify_document(document).errors == []
+    document['manifest']['alembic_revision'] = '017_school_closures'  # now they are missing
+    assert 'V-TABLES' in verify_document(rehash(document)).codes
+
+
+@pytest.mark.parametrize('revision, missing', [('014_assignment_intervals', ['scheduler_runs', 'school_closures']), (None, [])])
+def test_before_015_it_is_only_a_warning(document, tmp_path, capsys, revision, missing):
+    as_of(document, revision, missing)
     document['tables']['absences'][0]['substitute_teacher_id'] = 1
     rehash(document)
     report = verify_document(document)

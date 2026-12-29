@@ -22,6 +22,7 @@ export function Closures(){
     return marked.length===1?'Día marcado como día sin clase.':`Marcados ${marked.length} días sin clase.`;
   });
   const remove=(row:SchoolClosure)=>send(async()=>{await api('/school-closures/'+row.id,{method:'DELETE'});return `El ${formatActivityDate(row.date,LONG)} vuelve a tener clase.`});
+  const wrongEnd=!!start&&!!end&&(end<start?'Es anterior a «Desde»':Date.parse(end)-Date.parse(start)>120*86400000?'Como mucho, 120 días':'');
   const today=todayIso(),upcoming=rows?.filter(x=>x.date>=today)??[],past=rows?.filter(x=>x.date<today)??[];
   return <Stack spacing={3}>
     <Paper sx={{p:{xs:2,sm:3},borderRadius:3}}>
@@ -29,9 +30,9 @@ export function Closures(){
       <Typography variant="body2" color="text.secondary">Esos días no se generan pasillos ni se registran ausencias. Los fines de semana no hace falta marcarlos.</Typography>
       <Stack direction={{xs:'column',md:'row'}} spacing={2} sx={{mt:2.5}} alignItems={{md:'flex-start'}}>
         <TextField required label="Desde" type="date" value={start} onChange={e=>setStart(e.target.value)} slotProps={{inputLabel:{shrink:true},htmlInput:{min:today}}}/>
-        <TextField label="Hasta" type="date" value={end} onChange={e=>setEnd(e.target.value)} helperText="Vacío: un solo día" slotProps={{inputLabel:{shrink:true},htmlInput:{min:start||today}}}/>
+        <TextField label="Hasta" type="date" value={end} onChange={e=>setEnd(e.target.value)} error={!!wrongEnd} helperText={wrongEnd||'Vacío: un solo día'} slotProps={{inputLabel:{shrink:true},htmlInput:{min:start||today}}}/>
         <TextField required label="Motivo" value={reason} onChange={e=>setReason(e.target.value)} helperText="Lo ve todo el profesorado" slotProps={{htmlInput:{maxLength:200}}} sx={{flex:1}}/>
-        <Button variant="contained" onClick={mark} disabled={saving||!start||!reason.trim()} sx={{mt:{md:1}}}>Marcar</Button>
+        <Button variant="contained" onClick={mark} disabled={saving||!start||!!wrongEnd||!reason.trim()} sx={{mt:{md:1}}}>Marcar</Button>
       </Stack>
       {error&&<Alert severity="error" sx={{mt:2}}>{error}</Alert>}
       {done&&<Alert severity="success" sx={{mt:2}}>{done}</Alert>}
