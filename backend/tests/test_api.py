@@ -64,7 +64,7 @@ def test_delete_absence_and_block_teacher_delete(monkeypatch):
 def test_delete_absence_notifies_the_substitute_of_the_cancellation(monkeypatch):
     monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
     notified={}
-    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.update(substitute_teacher_id=substitute_teacher_id, class_group=absence.class_group, classroom=absence.classroom) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.update(substitute_teacher_id=substitute_teacher_id, class_group=absence.class_group_name, classroom=absence.classroom_name) or True)
 
     substitute_teacher=client.post('/teachers',headers=auth(),json={'first_name':'Notif','last_name':'Icado','email':'notificado@example.com','active':True,'password':'password123'})
     assert substitute_teacher.status_code==201

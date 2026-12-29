@@ -368,7 +368,7 @@ def test_correcting_an_ended_session_needs_a_reason_and_annuls(client, admin, se
 def test_force_assign_twice_is_one_assignment_and_an_ended_session_needs_a_reason(client, admin, sessions, monkeypatch):
     absence_id = register(client, admin).json()['id']
     url, sent = f'/absences/{absence_id}/force-assign', []
-    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, who: sent.append(who))
+    monkeypatch.setattr('app.routers.absences.send_history_corrected_email', lambda db, who, *what, covered: sent.append(who))
     after_the_session(monkeypatch)
     assert client.patch(url, headers=admin, json={'substitute_id': 2}).json()['code'] == 'reason_required'
     for _ in range(2): assert client.patch(url, headers=admin, json={'substitute_id': 2, 'reason': 'La cubrió'}).json()['substitute_teacher_id'] == 2
@@ -476,3 +476,67 @@ def test_the_external_reference_belongs_to_the_sync_service(client, admin, sync,
     assert register(client, sync).status_code == 422
     assert imported(client, sync, ref='with space').status_code == 422
     assert stored(sessions)[0] == 0
+
+
+# ------------------------------------------------------------------ emails (D-15, H-08)
+
+@pytest.fixture()
+def mails(monkeypatch):
+    sent = []
+    for name, kind in (('send_substitution_email', 'new'), ('send_substitution_cancelled_email', 'cancelled'), ('send_absence_updated_email', 'updated')):
+        monkeypatch.setattr(f'app.routers.absences.{name}', lambda db, absence, who, kind=kind: sent.append((kind, absence.id, who)))
+    monkeypatch.setattr('app.routers.absences.send_history_corrected_email',
+                        lambda db, who, day, slot, what, *, covered: sent.append(('corrected', what, who, covered)))
+    return sent
+
+
+def test_who_loses_a_substitution_in_a_cascade_is_told(client, admin, sessions, mails):
+    covered = register(client, admin).json()['id']
+    client.patch(f'/absences/{covered}/force-assign', headers=admin, json={'substitute_id': 2})
+    available(sessions, 3)
+    mails.clear()
+    own = register(client, admin, teacher=2).json()['id']  # teacher 2 is absent too: 3 takes over
+    assert mails == [('cancelled', covered, 2), ('new', covered, 3)]
+    mails.clear()
+    client.patch(f'/absences/{own}/force-assign', headers=admin, json={'substitute_id': 3})  # nobody else is left for the first
+    assert mails == [('cancelled', covered, 3), ('new', own, 3)]
+
+
+def test_a_correction_of_an_ended_session_is_not_announced_as_a_duty_to_come(client, admin, sessions, mails, monkeypatch):
+    absence_id = register(client, admin).json()['id']
+    client.patch(f'/absences/{absence_id}/force-assign', headers=admin, json={'substitute_id': 2})
+    after_the_session(monkeypatch); mails.clear()
+    what = 'sustitución en G, aula R'
+    client.put(f'/absences/{absence_id}', headers=admin, json=edited(substitute_id=3, reason='x'))
+    assert mails == [('corrected', what, 2, False), ('corrected', what, 3, True)]
+    with sessions() as db: duty = db.scalar(select(DutyAssignment.id).where(DutyAssignment.teacher_id == 3))
+    mails.clear()
+    for _ in range(2): client.post(f'/assignments/{duty}/annul', headers=admin, json={'annulled_reason': 'NOT_PERFORMED', 'reason': 'x'})
+    assert mails == [('corrected', what, 3, False)]
+
+
+def test_emails_go_to_whom_the_operation_assigned_and_not_to_whoever_is_there_later(client, admin, sessions, monkeypatch):
+    """H-08: sending is slow, and another administrator changes the substitute meanwhile."""
+    covered = register(client, admin).json()['id']
+    client.patch(f'/absences/{covered}/force-assign', headers=admin, json={'substitute_id': 2})
+    available(sessions, 3)
+    sent = []
+
+    def slow(db, absence, who):
+        sent.append(who)
+        with sessions() as other: other.get(Absence, covered).substitute_teacher_id = 1; other.commit()
+    for name in ('send_substitution_email', 'send_substitution_cancelled_email'): monkeypatch.setattr(f'app.routers.absences.{name}', slow)
+    register(client, admin, teacher=2)
+    assert sent == [2, 3]
+
+
+def test_the_correction_email_says_what_changed_and_not_why(client, sessions, monkeypatch):
+    from datetime import date
+    from app.services import send_history_corrected_email
+    delivered = []
+    monkeypatch.setattr('app.services.notifications._deliver_email', lambda db, message, context: delivered.append(message) or True)
+    with sessions() as db:
+        for covered in (True, False): assert send_history_corrected_email(db, 1, date(2099, 9, 7), 1, 'pasillo, Planta baja', covered=covered)
+        assert not send_history_corrected_email(db, 999, date(2099, 9, 7), 1, 'x', covered=True)
+    texts = [m.get_content() for m in delivered]
+    assert 'figura ahora como hecha por ti' in texts[0] and 'ya no figura como hecha por ti' in texts[1] and '2099-09-07' in delivered[0]['Subject']

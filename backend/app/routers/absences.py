@@ -13,12 +13,12 @@ from ..core.clock import today_local
 from ..core.deps import require_admin
 from ..core.history import OCCUPYING_STATUSES
 from ..database import get_db
-from ..models import Absence, Availability, ClassGroup, Classroom, DutyAssignment, Teacher, TimeSlot
+from ..models import Absence, Availability, ClassGroup, Classroom, DutyAssignment, HallwayDuty, Teacher, TimeSlot
 from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdateIn, AdminAbsenceUpdateIn, AssignmentAnnulIn
 from ..services.commitments import ReasonRequired, SessionStarted, academic_year_id, annul, assignment_of, cancel_need, make_teacher_available_for, open_academic_year_id, undo_assignment
 from ..services.operations import Recorder, actor_of, snapshot
 from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, require_session, session_ended, session_is_valid, session_problem, session_started, teacher_absent_in
-from ..services import assign_hallway_duties, assign_manually, assign_substitute, lock_candidates, lock_sessions, refill, send_absence_updated_email, send_substitution_cancelled_email, send_substitution_email
+from ..services import HALLWAY_POST_LABELS, assign_hallway_duties, assign_manually, assign_substitute, lock_candidates, lock_sessions, refill, send_absence_updated_email, send_history_corrected_email, send_substitution_cancelled_email, send_substitution_email
 
 router=APIRouter()
 log=logging.getLogger('sustituye.absences')
@@ -58,10 +58,34 @@ def _restaff_corridors(db:Session,recorder:Recorder,day:date,*timeslot_ids:int)-
     for timeslot_id in dict.fromkeys(timeslot_ids):
         if session_is_valid(db,day,timeslot_id): assign_hallway_duties(db,recorder,day,timeslot_id)
 
-def _notify_refilled(db:Session,absences:list[Absence])->None:
-    for absence in absences:
-        db.refresh(absence)
-        if absence.substitute_teacher_id is not None: send_substitution_email(db,absence,absence.substitute_teacher_id)
+def _as_told(db:Session,absence:Absence)->SimpleNamespace:
+    """What an email says of the absence. Frozen before COMMIT, like whom it is for: sending is
+    slow, and by then another request may have changed the row (H-08)."""
+    group=db.get(ClassGroup,absence.class_group_id); classroom=db.get(Classroom,absence.classroom_id)
+    return SimpleNamespace(id=absence.id,date=absence.date,timeslot_id=absence.timeslot_id,absent_teacher_id=absence.absent_teacher_id,
+        class_group_name=group.name if group else None,classroom_name=classroom.name if classroom else None,
+        task_left=absence.task_left,observations=absence.observations)
+
+def _cascade(db:Session,released:list[DutyAssignment])->list[tuple[SimpleNamespace,int,int|None]]:
+    """Before COMMIT: each absence that lost its substitute in passing, who had it and who has
+    it now, if anybody. Corridor posts are not announced (they never were, D-15)."""
+    found=[]
+    for assignment in released:
+        if assignment.absence_id is None: continue
+        absence=db.get(Absence,assignment.absence_id); held=assignment_of(db,absence)
+        found.append((_as_told(db,absence),assignment.teacher_id,held.teacher_id if held is not None else None))
+    return found
+
+def _tell_cascade(db:Session,cascade:list[tuple[SimpleNamespace,int,int|None]])->None:
+    for absence,before,now in cascade:
+        send_substitution_cancelled_email(db,absence,before)
+        if now is not None: send_substitution_email(db,absence,now)
+
+def _tell_corrected(db:Session,absence:SimpleNamespace,teacher_id:int,covered:bool)->None:
+    send_history_corrected_email(db,teacher_id,absence.date,absence.timeslot_id,
+                                 f'sustitución en {absence.class_group_name or "grupo no disponible"}, aula {absence.classroom_name or "no disponible"}',covered=covered)
+
+def _ended(db:Session,absence)->bool: return session_ended(absence.date,db.get(TimeSlot,absence.timeslot_id).end_time)
 
 def _correction(db:Session,request:Request,reason:str|None,kind:str,*sessions:tuple[date,int])->Recorder:
     """The operation of an administrator's change. If any of ``sessions`` has ended it is a
@@ -100,12 +124,9 @@ def delete_absence(absence_id:int,request:Request,db:Session=Depends(get_db)):
     # The teacher who was absent (or covering this class) is free again, so the
     # corridor posts of that session are staffed once more with everyone available.
     _restaff_corridors(db,recorder,item.date,item.timeslot_id)
+    told=_as_told(db,item)
     db.commit()
-    if held is not None:
-        group=db.get(ClassGroup,item.class_group_id); classroom=db.get(Classroom,item.classroom_id)
-        cancelled=SimpleNamespace(id=item.id,date=item.date,timeslot_id=item.timeslot_id,absent_teacher_id=item.absent_teacher_id,
-            class_group=group.name if group else None,classroom=classroom.name if classroom else None)
-        send_substitution_cancelled_email(db,cancelled,held.teacher_id)
+    if held is not None: send_substitution_cancelled_email(db,told,held.teacher_id)
 @router.post('/absences',response_model=AbsenceOut,status_code=201)
 def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db)):
     user=request.state.user
@@ -164,8 +185,8 @@ def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db))
     recorder.created(absence)
     # Resolved before picking a substitute for the new absence itself so it doesn't
     # compete with (and starve) this higher-priority reassignment.
-    refilled=refill(db,recorder,released)
-    assign_substitute(db,recorder,absence)
+    refill(db,recorder,released)
+    substitute_id=assign_substitute(db,recorder,absence)
     # Covering a class always wins over a corridor post, so the posts of this
     # session are recomputed only after every substitution has been resolved.
     _restaff_corridors(db,recorder,payload.date,payload.timeslot_id,*(a.timeslot_id for a in released))
@@ -176,10 +197,10 @@ def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db))
         db.flush(); db.refresh(absence)
         body=AbsenceOut.model_validate(absence).model_dump(mode='json')
         idempotency.complete(db,owned,201,body,operation_id=recorder.id)
+    told,cascade=_as_told(db,absence),_cascade(db,released)
     db.commit(); db.refresh(absence)
-    if absence.substitute_teacher_id is not None:
-        send_substitution_email(db, absence, absence.substitute_teacher_id)
-    _notify_refilled(db,refilled)
+    _tell_cascade(db,cascade)
+    if substitute_id is not None: send_substitution_email(db,told,substitute_id)
     if body is not None: return JSONResponse(status_code=201,content=body)
     return absence
 @router.patch('/absences/{absence_id}/force-assign',response_model=AbsenceOut)
@@ -228,14 +249,16 @@ def force_assign_absence(absence_id:int,payload:AbsenceManualAssignIn,request:Re
     recorder=_correction(db,request,payload.reason,'MANUAL_ASSIGN',(absence.date,absence.timeslot_id))
     released=make_teacher_available_for(db,recorder,substitute.id,absence.date,absence.timeslot_id,'REASSIGNED')
     assign_manually(db,recorder,absence,substitute)
-    refilled=refill(db,recorder,released)
+    refill(db,recorder,released)
     # Covering a class always wins over a corridor post, so the posts of this
     # session are recomputed in case the substitute (or whoever backfills the
     # freed-up absence) was staffing one.
     _restaff_corridors(db,recorder,absence.date,absence.timeslot_id)
+    told,cascade,ended=_as_told(db,absence),_cascade(db,released),_ended(db,absence)
     db.commit(); db.refresh(absence)
-    send_substitution_email(db,absence,substitute.id)
-    _notify_refilled(db,refilled)
+    _tell_cascade(db,cascade)
+    if ended: _tell_corrected(db,told,substitute.id,True)
+    else: send_substitution_email(db,told,substitute.id)
     return absence
 @router.get('/sessions/{day}/{timeslot_id}/teachers-status')
 def teachers_status(day:date,timeslot_id:int,request:Request,db:Session=Depends(get_db)):
@@ -285,9 +308,9 @@ def update_absence(absence_id:int,payload:AbsenceUpdateIn,request:Request,db:Ses
     if classroom_name is not None: absence.classroom_id=_named(db,Classroom,classroom_name).id
     db.flush()
     Recorder(db,'ABSENCE_UPDATE',actor_of(user)).changed(absence,'UPDATE',before)
+    told,held=_as_told(db,absence),assignment_of(db,absence)
     db.commit(); db.refresh(absence)
-    if absence.substitute_teacher_id is not None:
-        send_absence_updated_email(db,absence,absence.substitute_teacher_id)
+    if held is not None: send_absence_updated_email(db,told,held.teacher_id)
     return absence
 @router.put('/absences/{absence_id}',response_model=AbsenceOut)
 def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Request,db:Session=Depends(get_db)):
@@ -335,9 +358,7 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     old_date,old_timeslot_id=absence.date,absence.timeslot_id
     held=assignment_of(db,absence)
     old_substitute_id=held.teacher_id if held is not None else None
-    old_group=db.get(ClassGroup,absence.class_group_id); old_classroom=db.get(Classroom,absence.classroom_id)
-    old_snapshot=SimpleNamespace(id=absence.id,date=old_date,timeslot_id=old_timeslot_id,absent_teacher_id=absence.absent_teacher_id,
-        class_group=old_group.name if old_group else None,classroom=old_classroom.name if old_classroom else None)
+    old_told=_as_told(db,absence)
 
     session_changed=payload.date!=old_date or payload.timeslot_id!=old_timeslot_id
     substitute_changed=payload.substitute_id!=old_substitute_id
@@ -389,24 +410,30 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
             details_changed=recorder.changed(absence,'UPDATE',before)
         if new_substitute is not None and (session_changed or substitute_changed):
             assign_manually(db,recorder,absence,new_substitute,replaces=None if session_changed else held)
-        refilled=refill(db,recorder,released)
+        refill(db,recorder,released)
         # Corridor posts may need restaffing on both the old and the new session (they
         # only differ when the date/session actually changed).
         _restaff_corridors(db,recorder,old_date,old_timeslot_id)
         if session_changed: _restaff_corridors(db,recorder,payload.date,payload.timeslot_id,*(a.timeslot_id for a in released))
+        told,cascade=_as_told(db,absence),_cascade(db,released)
+        old_ended,new_ended=_ended(db,old_told),_ended(db,told)
         db.commit()
     except Exception:
         db.rollback()
         raise
     db.refresh(absence)
 
+    # Each teacher is told once per duty they lose or get: of a session still to come, that they
+    # must or must not go; of one already ended, that its history was corrected.
     if (session_changed or substitute_changed) and old_substitute_id is not None:
-        send_substitution_cancelled_email(db,old_snapshot,old_substitute_id)
+        if old_ended: _tell_corrected(db,old_told,old_substitute_id,False)
+        else: send_substitution_cancelled_email(db,old_told,old_substitute_id)
+    _tell_cascade(db,cascade)
     if (session_changed or substitute_changed) and new_substitute is not None:
-        send_substitution_email(db,absence,new_substitute.id)
-    elif new_substitute and details_changed:
-        send_absence_updated_email(db,absence,new_substitute.id)
-    _notify_refilled(db,refilled)
+        if new_ended: _tell_corrected(db,told,new_substitute.id,True)
+        else: send_substitution_email(db,told,new_substitute.id)
+    elif new_substitute and details_changed and not new_ended:
+        send_absence_updated_email(db,told,new_substitute.id)
     return absence
 @router.post('/assignments/{assignment_id}/annul',status_code=204)
 def annul_assignment(assignment_id:int,payload:AssignmentAnnulIn,request:Request,db:Session=Depends(get_db)):
@@ -423,7 +450,11 @@ def annul_assignment(assignment_id:int,payload:AssignmentAnnulIn,request:Request
     if not session_ended(item.session_date,item.session_end):
         return _conflict('La sesión todavía no ha terminado: reasigna o anula la sustitución en lugar de corregirla.','session_not_ended')
     annul(db,Recorder(db,'CORRECTION',actor_of(request.state.user),payload.reason),item,payload.annulled_reason)
+    if item.absence_id is not None: told=_as_told(db,db.get(Absence,item.absence_id))
+    else: told,post=None,db.get(HallwayDuty,item.hallway_post_id).post
     db.commit()
+    if told is not None: _tell_corrected(db,told,item.teacher_id,False)
+    else: send_history_corrected_email(db,item.teacher_id,item.session_date,item.timeslot_id,f'pasillo, {HALLWAY_POST_LABELS.get(post,post)}',covered=False)
 @router.get('/absences',response_model=list[AbsenceOut])
 def absences(request:Request,date_from:date|None=None,date_to:date|None=None,teacher_id:int|None=None,substitute_id:int|None=None,group_id:int|None=None,db:Session=Depends(get_db)):
     # A cancelled absence is history (its record stays), not something to cover: as when it was erased, it is not listed.

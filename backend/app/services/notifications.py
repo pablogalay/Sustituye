@@ -97,8 +97,8 @@ def send_substitution_email(db:Session, absence:Absence, substitute_teacher_id:i
     return _deliver_email(db, message, f'substitution absence_id={absence.id}')
 
 def send_substitution_cancelled_email(db:Session, absence, substitute_teacher_id:int) -> bool:
-    """Notifies a teacher that a substitution they had assigned no longer exists,
-    because the absence behind it was deleted from the schedule."""
+    """Notifies a teacher that a substitution is no longer theirs: the absence was cancelled
+    or moved, or somebody else covers it now (also when a cascade released it, D-15)."""
     substitute=db.get(Teacher, substitute_teacher_id)
     absent=db.get(Teacher, absence.absent_teacher_id)
     time_slot=db.get(TimeSlot, absence.timeslot_id)
@@ -160,3 +160,29 @@ def send_absence_updated_email(db:Session, absence, substitute_teacher_id:int) -
         ])
     )
     return _deliver_email(db, message, f'absence update absence_id={absence.id}')
+
+def send_history_corrected_email(db:Session, teacher_id:int, day, timeslot_id:int, what:str, *, covered:bool) -> bool:
+    """Tells a teacher that an administrator corrected the history of an ended session: a duty
+    is recorded as theirs, or no longer is (D-15). It asks for nothing. The reason is not sent:
+    it is free text of the administration and may mention other people."""
+    teacher=db.get(Teacher, teacher_id)
+    time_slot=db.get(TimeSlot, timeslot_id)
+    if not teacher or not time_slot:
+        logger.warning('Skipping correction email because related records are missing for teacher_id=%s', teacher_id)
+        return False
+    message=EmailMessage()
+    message['Subject']=f'[CORRECCIÓN] Historial de guardias: {day.isoformat()} sesión {time_slot.period_number}'
+    message['To']=teacher.email
+    message.set_content(
+        '\n'.join([
+            f'Hola {teacher.first_name} {teacher.last_name},',
+            '',
+            'Se ha corregido el historial de una sesión que ya terminó. '+('Esta guardia figura ahora como hecha por ti:' if covered else 'Esta guardia ya no figura como hecha por ti:'),
+            f'- Fecha: {day.isoformat()}',
+            f'- Sesión: {time_slot.weekday} sesión {time_slot.period_number} ({time_slot.start_time.strftime("%H:%M")}-{time_slot.end_time.strftime("%H:%M")})',
+            f'- Guardia: {what}',
+            '',
+            'No tienes que hacer nada. Si no es correcto, avisa a la administración del centro.',
+        ])
+    )
+    return _deliver_email(db, message, f'history correction teacher_id={teacher_id}')

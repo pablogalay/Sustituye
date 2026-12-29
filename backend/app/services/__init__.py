@@ -4,8 +4,8 @@ from .assignment import assign_manually, assign_substitute, refill
 from .hallway import HALLWAY_POST_LABELS, HALLWAY_POSTS, WEEKDAYS, assign_hallway_duties, ensure_hallway_duties_for_date, read_hallway_roster, school_slots_for
 from .locking import lock_candidates, lock_sessions
 from .sessions import InvalidSession, require_session, session_is_valid
-from .notifications import _deliver_email, _place_names, send_absence_updated_email, send_substitution_cancelled_email, send_substitution_email
+from .notifications import _deliver_email, _place_names, send_absence_updated_email, send_history_corrected_email, send_substitution_cancelled_email, send_substitution_email
 
 __all__ = ['assign_substitute', 'assign_manually', 'refill', 'HALLWAY_POST_LABELS', 'HALLWAY_POSTS', 'WEEKDAYS',
            'assign_hallway_duties', 'ensure_hallway_duties_for_date', 'read_hallway_roster', 'school_slots_for', 'lock_candidates', 'lock_sessions', 'InvalidSession', 'require_session', 'session_is_valid', '_deliver_email', '_place_names',
-           'send_absence_updated_email', 'send_substitution_cancelled_email', 'send_substitution_email']
+           'send_absence_updated_email', 'send_history_corrected_email', 'send_substitution_cancelled_email', 'send_substitution_email']
