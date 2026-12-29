@@ -9,7 +9,7 @@ from ..database import get_db
 from ..services.commitments import academic_year_id
 from ..services.operations import Recorder, actor_of
 from ..services.sessions import DAY_NAMES_ES, WEEKDAYS, weekday_name
-from ..services import HALLWAY_POST_LABELS, HALLWAY_POSTS, ensure_hallway_duties_for_date, lock_sessions, read_hallway_roster, school_slots_for
+from ..services import HALLWAY_POST_LABELS, HALLWAY_POSTS, ensure_hallway_duties_for_date, lock_loads, lock_sessions, retried, read_hallway_roster, school_slots_for
 
 router=APIRouter()
 
@@ -30,6 +30,7 @@ def hallway_duties(request:Request,day:date|None=None,db:Session=Depends(get_db)
 
 
 @router.post('/hallway-duties/generate')
+@retried
 def generate_hallway_duties(request:Request,day:date|None=None,db:Session=Depends(get_db)):
     """Explicit write: creates the missing posts of a school day (default: today in
     Madrid), releases whoever became absent or now covers a class, and fills the empty
@@ -47,7 +48,8 @@ def generate_hallway_duties(request:Request,day:date|None=None,db:Session=Depend
         else:
             detail,code=f'La fecha {target.isoformat()} es {day_name}, pero no hay ninguna sesión configurada para ese día de la semana','no_sessions_configured'
         return JSONResponse(status_code=422,content={'detail':detail,'code':code})
-    lock_sessions(db,*[(target,slot.id) for slot in school_slots_for(db,target)])
+    sessions=[(target,slot.id) for slot in school_slots_for(db,target)]
+    lock_sessions(db,*sessions); lock_loads(db,sessions)
     academic_year_id(db,target)  # 422 if no academic year contains the date
     ensure_hallway_duties_for_date(db,Recorder(db,'HALLWAY_GENERATE',actor_of(request.state.user)),target)
     db.commit()

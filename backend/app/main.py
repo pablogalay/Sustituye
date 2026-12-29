@@ -14,6 +14,7 @@ from .core.history import is_history_protection
 from .core.idempotency import IdempotencyError
 from .database import engine
 from .services.commitments import CommitmentError
+from .services.locking import NotLocked
 from .routers import absences, admin, auth, catalog, hallway, reports, statistics, teachers
 
 log=logging.getLogger('sustituye.api')
@@ -117,9 +118,16 @@ async def insufficient_privilege(request:Request, error:ProgrammingError):
     return JSONResponse(status_code=500, content={'detail': 'Error interno del servidor. No se ha guardado ningún cambio.', 'code': 'insufficient_privilege'})
 
 
+@app.exception_handler(NotLocked)
+async def write_without_its_lock(request:Request, error:NotLocked):
+    """Design 4.4, step 10: a bug of the application. Nothing was saved."""
+    log.error('%s %s refused: %s', request.method, request.url.path, error)
+    return JSONResponse(status_code=500, content={'detail': 'Error interno del servidor. No se ha guardado ningún cambio.', 'code': 'not_locked'})
+
+
 @app.exception_handler(CommitmentError)
 async def commitment_error(request:Request, error:CommitmentError):
-    return JSONResponse(status_code=error.status, content={'detail': error.detail, 'code': error.code, **error.ids})
+    return JSONResponse(status_code=error.status, content={'detail': error.detail, 'code': error.code, **error.ids}, headers=getattr(error, 'headers', None))
 
 
 @app.exception_handler(IdempotencyError)

@@ -15,6 +15,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.models import Absence, HallwayDuty
+from app.services.locking import lock_loads
 from app.services import assign_substitute
 from app.services.operations import SYSTEM, Recorder
 from app.services.hallway import _free_teachers
@@ -225,6 +226,7 @@ def test_partial_overlap_with_a_legacy_record_blocks_new_activities(clean_db, pg
         assert teachers[1] not in free and teachers[2] in free
         need = Absence(date=MONDAY, timeslot_id=p2, absent_teacher_id=teachers[0], class_group_id=1, classroom_id=1, task_left='x', source='MANUAL')
         db.add(need); db.flush()
+        lock_loads(db, [(MONDAY, p2)], teachers[0])
         assert assign_substitute(db, Recorder(db, 'AUTO_ASSIGN', SYSTEM), need) not in (None, teachers[1])
         db.rollback()
 

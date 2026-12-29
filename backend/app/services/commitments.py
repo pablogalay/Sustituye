@@ -9,7 +9,7 @@ The old columns (``absences.substitute_teacher_id``, ``hallway_posts.teacher_id`
 ``weight``) are a projection of the live assignment, written by a trigger of migration 015.
 SQLite (unit tests) has no triggers, so ``_project`` does the same there, and only there.
 
-Callers hold the date lock (``lock_sessions``) and follow the order of design 2.4: closings,
+Callers hold the date and load locks (``lock_sessions``, ``lock_loads``) and follow the order of design 2.4: closings,
 changes of needs, new assignments, ``record_changes``. Nothing here commits.
 """
 from collections.abc import Iterable
@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from ..core.history import OCCUPYING_STATUSES
 from ..models import Absence, AcademicYear, DutyAssignment, HallwayDuty, TimeSlot
 from .operations import Recorder, snapshot
+from .locking import require_locked
 from .sessions import current_day, session_ended
 
 
@@ -153,6 +154,7 @@ def _need_of(db: Session, assignment: DutyAssignment):
 def open_assignment(db: Session, recorder: Recorder, need, teacher_id: int, *, mode: str, availability_type: str, weight: float,
                     replaces: DutyAssignment | None = None) -> DutyAssignment:
     db.flush()
+    require_locked(db, teacher_id, need.date, need.timeslot_id)
     slot = db.get(TimeSlot, need.timeslot_id)
     operation = recorder.operation
     assignment = DutyAssignment(
@@ -169,6 +171,7 @@ def open_assignment(db: Session, recorder: Recorder, need, teacher_id: int, *, m
 
 def close_assignment(db: Session, recorder: Recorder, assignment: DutyAssignment, status: str, end_reason: str) -> None:
     """RELEASED or CANCELLED. The caller has checked ``requires_admin``."""
+    require_locked(db, assignment.teacher_id, assignment.session_date, assignment.timeslot_id)
     operation = recorder.operation
     assignment.status, assignment.end_reason = status, end_reason
     assignment.closed_operation_id, assignment.closed_at = operation.id, operation.occurred_at
@@ -196,6 +199,7 @@ def annul(db: Session, recorder: Recorder, assignment: DutyAssignment, annulled_
     """What was recorded did not happen, or not so (2.2): ANNULLED, by a CORRECTION of an
     administrator with a reason. Its load goes with it. The LEGACY ones wait for Phase 1C.5."""
     if assignment.mode == 'LEGACY': raise CommitmentRequiresAdmin([assignment])
+    require_locked(db, assignment.teacher_id, assignment.session_date, assignment.timeslot_id)
     operation = recorder.operation
     if assignment.status == 'ASSIGNED':  # still open: closed by the same operation
         assignment.closed_operation_id, assignment.closed_at, assignment.end_reason = operation.id, operation.occurred_at, 'CORRECTION'

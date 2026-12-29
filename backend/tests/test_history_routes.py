@@ -540,3 +540,22 @@ def test_the_correction_email_says_what_changed_and_not_why(client, sessions, mo
         assert not send_history_corrected_email(db, 999, date(2099, 9, 7), 1, 'x', covered=True)
     texts = [m.get_content() for m in delivered]
     assert 'figura ahora como hecha por ti' in texts[0] and 'ya no figura como hecha por ti' in texts[1] and '2099-09-07' in delivered[0]['Subject']
+
+
+@pytest.mark.parametrize('failures, status', [(1, 201), (2, 201), (3, 503)])
+def test_a_request_that_loses_a_deadlock_runs_again_whole(client, sessions, admin, monkeypatch, failures, status):
+    """Design 4.4: twice more at most, then 503; the lost attempts leave nothing behind."""
+    from sqlalchemy.exc import OperationalError
+    import app.routers.absences as routes
+    available(sessions, 2)
+    lost = Exception('x'); lost.sqlstate = '40P01'
+    real, calls = routes.assign_hallway_duties, []
+    def fails(*args):
+        real(*args); calls.append(1)
+        if len(calls) <= failures: raise OperationalError('x', None, lost)
+    monkeypatch.setattr(routes, 'assign_hallway_duties', fails)
+    answer = TestClient(app, raise_server_exceptions=False).post('/absences', headers=admin, json={
+        'date': DAY, 'timeslot_id': 1, 'absent_teacher_id': 1, 'class_group': 'G', 'classroom': 'R', 'task_left': 'x'})
+    assert answer.status_code == status and len(calls) == min(failures + 1, 3)
+    with sessions() as db: assert db.scalar(select(func.count()).select_from(Absence)) == (status == 201)
+    if status == 503: assert (answer.json()['code'], answer.headers['Retry-After']) == ('CONCURRENT_CHANGE', '2')

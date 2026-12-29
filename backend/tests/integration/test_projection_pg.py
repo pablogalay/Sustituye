@@ -8,6 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from app.models import Absence, DutyAssignment, HallwayDuty
+from app.services.locking import lock_loads
 from app.services import commitments
 from app.services.operations import SYSTEM, Actor, Recorder
 from .conftest import run_alembic
@@ -146,6 +147,7 @@ def prepare(clean_db, factory):
     (p1, p2), t = school(clean_db, teachers=5)
     with clean_db.begin() as conn: ids = [absence(conn, MONDAY, p1, t[0]), absence(conn, MONDAY, p2, t[0]), post(conn, MONDAY, p1)]
     db = factory()
+    lock_loads(db, [(MONDAY, p1), (MONDAY, p2)], *t)
     return db, (p1, p2), t, [db.get(Absence, ids[0]), db.get(Absence, ids[1]), db.get(HallwayDuty, ids[2])]
 
 
@@ -169,9 +171,10 @@ def test_the_service_sees_what_the_trigger_projected(clean_db, pg_sessionmaker):
 
 
 def test_the_service_cancels_a_need_with_its_assignment(clean_db, pg_sessionmaker):
-    db, _, t, (first, _, _) = prepare(clean_db, pg_sessionmaker)
+    db, (p1, _), t, (first, _, _) = prepare(clean_db, pg_sessionmaker)
     with db:
         held = cover(db, first, t[1]); db.commit()
+        lock_loads(db, [(MONDAY, p1)])  # the locks ended with the first transaction
         recorder = Recorder(db, 'ABSENCE_CANCEL', Actor('ADMIN'))
         assert commitments.cancel_need(db, recorder, first) is held
         db.commit()
@@ -202,6 +205,7 @@ def test_a_failure_halfway_leaves_nothing(clean_db, pg_sessionmaker):
     with db: cover(db, first, t[1]); db.commit()
     with clean_db.connect() as conn: before = one(conn, 'SELECT count(*) FROM operations')
     with pg_sessionmaker() as db:
+        lock_loads(db, [(MONDAY, p1)], *t)
         recorder = Recorder(db, 'ABSENCE_CREATE', Actor('ADMIN'))
         need = db.get(Absence, first.id)
         [held] = commitments.make_teacher_available_for(db, recorder, t[1], MONDAY, p1, 'REASSIGNED')

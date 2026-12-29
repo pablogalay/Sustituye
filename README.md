@@ -214,9 +214,10 @@ Para cada ausencia registrada, la API:
 3. Entre las personas elegibles, elige **al azar** entre las que tienen el **contador
    ponderado más bajo** para esa sesión (ver [peso de guardia](#peso-de-guardia-media-jornada)
    más abajo).
-4. Incrementa ese contador **de forma atómica** en la misma transacción (`SELECT ... FOR
-   UPDATE`), sumando el **peso de guardia** de la persona elegida (1 por defecto) en vez de
-   siempre sumar 1, de modo que dos ausencias simultáneas no compitan por la misma persona.
+4. Guarda la asignación con el **peso de guardia** de la persona elegida (1 por defecto). El
+   contador no se guarda: se calcula sumando los pesos. Mientras dura la operación, la carga de
+   todas las personas candidatas queda bloqueada, de modo que dos ausencias simultáneas, aunque
+   sean de fechas distintas, no eligen con datos anticuados.
 5. Si nadie es elegible, la ausencia queda **sin asignar** y aparece como *pendiente*.
 
 Si la persona ausente ya estaba asignada como sustituta en esa misma franja, esa cobertura
@@ -582,6 +583,18 @@ sin publicar), probada con las mismas baterías:
   no recibe el `.env` completo;
 - correos de las cascadas y de las correcciones (D-15), enviados a quien asignó cada operación.
 
+**Subfase 1C.4 — pasillos y carga: implementada** (sin migración, rama `fase-1c3`, sin publicar),
+probada con las mismas baterías:
+
+- bloqueo por profesor (`app/services/locking.py`, diseño 4.4): las operaciones que asignan o
+  liberan bloquean la carga de todos los candidatos y vuelven a leerlos; los cambios de
+  disponibilidad, peso o baja esperan a que terminen;
+- una escritura fuera de lo bloqueado es un error del programa: 500 y nada guardado;
+- si una operación pierde una carrera (interbloqueo, espera de más de 5 segundos o candidatos que
+  cambian), se repite entera hasta dos veces; después, 503 `CONCURRENT_CHANGE` con `Retry-After`;
+- `/statistics` y el reparto leen la misma vista, `v_teacher_load`; generar los pasillos de un día
+  dos veces no cambia nada.
+
 **Antes de cualquier despliegue falta**, como mínimo:
 
 - comprobar en el servidor que producción define un `JWT_SECRET` propio y qué revisión de
@@ -592,7 +605,7 @@ sin publicar), probada con las mismas baterías:
   anterior (D-18 y D-30, documentadas en [docs/rollback.md](docs/rollback.md));
 - probar el frontend en el navegador;
 - definir `SYNC_API_TOKEN` en el servidor (el preflight HOST lo comprueba, E-15);
-- completar las subfases 1C.4 a 1C.6 y el ensayo integral con autorización expresa.
+- completar las subfases 1C.5 y 1C.6 y el ensayo integral con autorización expresa.
 
 ---
 

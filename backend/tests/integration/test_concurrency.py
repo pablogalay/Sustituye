@@ -8,7 +8,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 
 from app.models import Absence, HallwayDuty
-from app.services import assign_substitute, ensure_hallway_duties_for_date, lock_sessions
+from app.services import assign_substitute, ensure_hallway_duties_for_date, lock_loads, lock_sessions
+from app.services.locking import LOAD_LOCK_BASE
 from app.services.operations import SYSTEM, Recorder
 from .history_helpers import absence, change_absence
 from .helpers import seed_school
@@ -16,19 +17,20 @@ from .helpers import seed_school
 DAY = date(2099, 9, 7)  # a Monday
 
 
-def test_candidate_rows_stay_locked_until_the_assigning_transaction_ends(clean_db, pg_sessionmaker):
-    """assign_substitute() selects its candidates FOR NO KEY UPDATE: a second transaction that
-    wants the same rows cannot read them for update until the first one finishes."""
+def test_candidates_stay_locked_until_the_assigning_transaction_ends(clean_db, pg_sessionmaker):
+    """lock_loads() takes the load lock of every candidate (Phase 1C.4): a second transaction
+    that would choose among them, or change one, waits until the first one finishes."""
     slots, teachers = seed_school(pg_sessionmaker, teachers=2)
     with pg_sessionmaker() as first:
         absence = Absence(date=DAY, timeslot_id=slots['Monday'], absent_teacher_id=teachers[0], class_group_id=1, classroom_id=1, task_left='x', source='MANUAL')
         first.add(absence); first.flush()
+        lock_loads(first, [(DAY, slots['Monday'])])
         assert assign_substitute(first, Recorder(first, 'AUTO_ASSIGN', SYSTEM), absence) == teachers[1]
 
         with pg_sessionmaker() as second:
             second.execute(text("SET LOCAL lock_timeout = '200ms'"))
             with pytest.raises(OperationalError, match='lock'):
-                second.execute(text('SELECT id FROM teachers WHERE id = :id FOR UPDATE'), {'id': teachers[1]})
+                second.execute(text('SELECT pg_advisory_xact_lock(:k)'), {'k': LOAD_LOCK_BASE + teachers[1]})
             second.rollback()
         first.rollback()
 
@@ -68,6 +70,7 @@ def test_concurrent_roster_generation_creates_each_post_once(clean_db, pg_sessio
         barrier.wait()
         with pg_sessionmaker() as db:
             try:
+                lock_sessions(db, (DAY, slots['Monday'])); lock_loads(db, [(DAY, slots['Monday'])])
                 ensure_hallway_duties_for_date(db, Recorder(db, 'HALLWAY_GENERATE', SYSTEM), DAY); db.commit()
             except Exception as error:  # recorded, asserted below
                 db.rollback(); errors.append(repr(error))

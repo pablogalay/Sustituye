@@ -30,16 +30,15 @@ def _choose(db:Session, absence:Absence) -> tuple[Teacher,str]|None:
     # unless only an administrator could release it.
     unavailable = unreleasable_teacher_ids(db, absence.date, absence.timeslot_id)
     absent = absent_teacher_ids(absence.date, absence.timeslot_id)
-    # Rows are locked in teacher-id order so two transactions locking overlapping candidate
-    # sets always queue instead of deadlocking. FOR NO KEY UPDATE is enough to queue them and
-    # does not block the foreign keys of rows that merely mention a teacher.
+    # Their load locks are held (locking.lock_loads): nobody changes who is a candidate, nor
+    # the load of any of them, until this transaction ends.
     available=db.execute(select(Teacher,Availability.duty_type).join(Availability, Availability.teacher_id==Teacher.id)
                          .where(Availability.timeslot_id==absence.timeslot_id, Teacher.active.is_(True), Teacher.id.not_in(absent), Teacher.id.not_in(unavailable))
-                         .order_by(Teacher.id).with_for_update(key_share=True)).all()
+                         .order_by(Teacher.id).execution_options(populate_existing=True)).all()
     # A Support Guard is considered only when every Guard is unavailable.
     candidates=[row for row in available if row[1]=='GUARD'] or [row for row in available if row[1]=='SUPPORT']
     if not candidates: return None
-    loads=load.substitution_loads(db,absence.timeslot_id,[teacher.id for teacher,_ in candidates])  # read after the lock
+    loads=load.substitution_loads(db,absence.timeslot_id,[teacher.id for teacher,_ in candidates])
     lowest=min(loads.get(teacher.id,0) for teacher,_ in candidates)
     teacher,kind=random.choice([row for row in candidates if loads.get(row[0].id,0)==lowest])
     return teacher,kind

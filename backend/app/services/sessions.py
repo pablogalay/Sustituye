@@ -104,7 +104,7 @@ def absent_teacher_ids(day: date, timeslot_id: int):
                                                    Absence.status.is_distinct_from('CANCELLED'))
 
 
-def _occupying(day: date, timeslot_id: int):
+def occupying(day: date, timeslot_id: int):
     """Condition: assignments that occupy their teacher at any moment of the session's real
     interval on ``day`` (Phase 1C.2: duty_assignments, not the old projected columns)."""
     me = aliased(TimeSlot)
@@ -117,7 +117,7 @@ def busy_teacher_ids(day: date, timeslot_id: int):
     """Teachers covering an absence then, or holding a corridor post of ANOTHER session that
     overlaps this one. The posts of the session itself are left out on purpose: the flows
     release them (a substitution always wins over a corridor post of the same session)."""
-    return select(DutyAssignment.teacher_id).where(_occupying(day, timeslot_id),
+    return select(DutyAssignment.teacher_id).where(occupying(day, timeslot_id),
                                                    or_(DutyAssignment.activity_type == 'SUBSTITUTION', DutyAssignment.timeslot_id != timeslot_id))
 
 
@@ -125,8 +125,8 @@ def unreleasable_teacher_ids(db: Session, day: date, timeslot_id: int):
     """The busy ones plus whoever holds a corridor post of this very session that no flow may
     release (design 2.3 and 7.6): LEGACY, already COMPLETED, or every one once it ended."""
     slot = db.get(TimeSlot, timeslot_id)
-    if session_ended(day, slot.end_time): return select(DutyAssignment.teacher_id).where(_occupying(day, timeslot_id))
-    return select(DutyAssignment.teacher_id).where(_occupying(day, timeslot_id), or_(
+    if session_ended(day, slot.end_time): return select(DutyAssignment.teacher_id).where(occupying(day, timeslot_id))
+    return select(DutyAssignment.teacher_id).where(occupying(day, timeslot_id), or_(
         DutyAssignment.activity_type == 'SUBSTITUTION', DutyAssignment.timeslot_id != timeslot_id,
         DutyAssignment.mode == 'LEGACY', DutyAssignment.status != 'ASSIGNED'))
 
@@ -135,7 +135,7 @@ def overlapping_commitments(db: Session, teacher_id: int, day: date, timeslot_id
     """Activities of ``teacher_id`` on ``day`` in OTHER sessions overlapping this one, which
     no flow can release (descriptions with internal ids, for the error message)."""
     rows = db.execute(select(DutyAssignment.absence_id, DutyAssignment.hallway_post_id).where(
-        _occupying(day, timeslot_id), DutyAssignment.teacher_id == teacher_id, DutyAssignment.timeslot_id != timeslot_id)
+        occupying(day, timeslot_id), DutyAssignment.teacher_id == teacher_id, DutyAssignment.timeslot_id != timeslot_id)
         .order_by(DutyAssignment.activity_type.desc(), DutyAssignment.id)).all()
     return [f'sustitución de la ausencia {absence}' if absence is not None else f'puesto de pasillo {post}'
             for absence, post in rows if absence is None or absence != exclude_absence_id]

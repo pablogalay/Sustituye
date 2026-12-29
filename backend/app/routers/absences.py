@@ -18,7 +18,7 @@ from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdat
 from ..services.commitments import ReasonRequired, SessionStarted, academic_year_id, annul, assignment_of, cancel_need, make_teacher_available_for, open_academic_year_id, undo_assignment
 from ..services.operations import Recorder, actor_of, snapshot
 from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, require_session, session_ended, session_is_valid, session_problem, session_started, teacher_absent_in
-from ..services import HALLWAY_POST_LABELS, assign_hallway_duties, assign_manually, assign_substitute, lock_candidates, lock_sessions, refill, send_absence_updated_email, send_history_corrected_email, send_substitution_cancelled_email, send_substitution_email
+from ..services import HALLWAY_POST_LABELS, assign_hallway_duties, assign_manually, assign_substitute, lock_loads, lock_sessions, refill, retried, send_absence_updated_email, send_history_corrected_email, send_substitution_cancelled_email, send_substitution_email
 
 router=APIRouter()
 log=logging.getLogger('sustituye.absences')
@@ -102,6 +102,7 @@ def _named(db:Session,model,name:str):
     return item
 
 @router.delete('/absences/{absence_id}',status_code=204)
+@retried
 def delete_absence(absence_id:int,request:Request,db:Session=Depends(get_db)):
     """Cancels the absence and its substitution (design 2.5): nothing is erased, and the
     lists no longer show it. Repeating it changes nothing (204 again). An absence whose
@@ -119,6 +120,7 @@ def delete_absence(absence_id:int,request:Request,db:Session=Depends(get_db)):
     if moved is not None: return moved
     if item.status=='CANCELLED': return
     if teacher and session_started(item.date,db.get(TimeSlot,item.timeslot_id).start_time): raise SessionStarted()
+    lock_loads(db,[(item.date,item.timeslot_id)])
     recorder=Recorder(db,'ABSENCE_CANCEL',actor_of(request.state.user))
     held=cancel_need(db,recorder,item)
     # The teacher who was absent (or covering this class) is free again, so the
@@ -128,6 +130,7 @@ def delete_absence(absence_id:int,request:Request,db:Session=Depends(get_db)):
     db.commit()
     if held is not None: send_substitution_cancelled_email(db,told,held.teacher_id)
 @router.post('/absences',response_model=AbsenceOut,status_code=201)
+@retried
 def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db)):
     user=request.state.user
     if user.get('role') == 'teacher' and payload.absent_teacher_id != user.get('teacher_id'): raise HTTPException(403,'Teachers can only register their own absence')
@@ -160,6 +163,7 @@ def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db))
     # Phase 1B.1: the date must fall on the session's weekday and never at a weekend.
     require_session(db,payload.date,payload.timeslot_id)
     lock_sessions(db,(payload.date,payload.timeslot_id))
+    lock_loads(db,[(payload.date,payload.timeslot_id)],payload.absent_teacher_id)
     academic_year_id(db,payload.date)  # 422 if no academic year contains the date
     group=_named(db,ClassGroup,group_name); classroom=_named(db,Classroom,classroom_name)
     duplicate=db.scalar(select(Absence).where(
@@ -204,6 +208,7 @@ def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db))
     if body is not None: return JSONResponse(status_code=201,content=body)
     return absence
 @router.patch('/absences/{absence_id}/force-assign',response_model=AbsenceOut)
+@retried
 def force_assign_absence(absence_id:int,payload:AbsenceManualAssignIn,request:Request,db:Session=Depends(get_db)):
     """Lets an administrator force-assign ANY active teacher to a pending absence,
     bypassing GUARD/SUPPORT availability entirely: classes must be covered in an
@@ -230,8 +235,8 @@ def force_assign_absence(absence_id:int,payload:AbsenceManualAssignIn,request:Re
     # untouched, but no new assignment is created on a session that does not exist.
     problem=session_problem(absence.date,db.get(TimeSlot,absence.timeslot_id))
     if problem: raise HTTPException(422,f'No se puede asignar un sustituto a esta ausencia. {problem}')
-    lock_candidates(db,[absence.timeslot_id],payload.substitute_id)
-    substitute=db.get(Teacher,payload.substitute_id,populate_existing=True)
+    lock_loads(db,[(absence.date,absence.timeslot_id)],payload.substitute_id)
+    substitute=db.get(Teacher,payload.substitute_id)
     if not substitute: raise HTTPException(404,'Teacher not found')
     if not substitute.active: raise HTTPException(422,'El profesor sustituto no está activo')
     if substitute.id==absence.absent_teacher_id: raise HTTPException(422,'El profesor ausente no puede sustituirse a sí mismo')
@@ -279,6 +284,7 @@ def teachers_status(day:date,timeslot_id:int,request:Request,db:Session=Depends(
     teachers=db.scalars(select(Teacher).where(Teacher.active.is_(True)).order_by(Teacher.last_name)).all()
     return [{'id':t.id,'first_name':t.first_name,'last_name':t.last_name,'status':status_of(t.id)} for t in teachers]
 @router.patch('/absences/{absence_id}',response_model=AbsenceOut)
+@retried
 def update_absence(absence_id:int,payload:AbsenceUpdateIn,request:Request,db:Session=Depends(get_db)):
     """Lets the teacher who reported an absence (or an administrator) correct the task
     left for the group or the classroom after the fact — for example because they
@@ -313,6 +319,7 @@ def update_absence(absence_id:int,payload:AbsenceUpdateIn,request:Request,db:Ses
     if held is not None: send_absence_updated_email(db,told,held.teacher_id)
     return absence
 @router.put('/absences/{absence_id}',response_model=AbsenceOut)
+@retried
 def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Request,db:Session=Depends(get_db)):
     """Full administrative edit: date, session, group, classroom, task, observations and
     the assigned substitute can all change in one action. Unlike the teacher-facing PATCH,
@@ -342,10 +349,10 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     group_name=payload.class_group.strip(); classroom_name=payload.classroom.strip(); task_left=payload.task_left.strip()
     if not group_name or not classroom_name or not task_left: raise HTTPException(422,'Group, classroom and task are required')
 
+    lock_loads(db,{(absence.date,absence.timeslot_id),(payload.date,payload.timeslot_id)},absence.absent_teacher_id,payload.substitute_id)
     new_substitute=None
     if payload.substitute_id is not None:
-        lock_candidates(db,{absence.timeslot_id,payload.timeslot_id},payload.substitute_id)
-        new_substitute=db.get(Teacher,payload.substitute_id,populate_existing=True)
+        new_substitute=db.get(Teacher,payload.substitute_id)
         if not new_substitute: raise HTTPException(404,'Substitute teacher not found')
         if not new_substitute.active: raise HTTPException(422,'El profesor sustituto no está activo')
         if new_substitute.id==absence.absent_teacher_id: raise HTTPException(422,'El profesor ausente no puede sustituirse a sí mismo')
@@ -436,6 +443,7 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
         send_absence_updated_email(db,told,new_substitute.id)
     return absence
 @router.post('/assignments/{assignment_id}/annul',status_code=204)
+@retried
 def annul_assignment(assignment_id:int,payload:AssignmentAnnulIn,request:Request,db:Session=Depends(get_db)):
     """An administrator corrects a duty of an ended session that nobody did, or that was
     recorded by mistake (design 2.2): it becomes ANNULLED, keeps its row, and its load is taken
@@ -449,6 +457,7 @@ def annul_assignment(assignment_id:int,payload:AssignmentAnnulIn,request:Request
     if item.status not in OCCUPYING_STATUSES: return _conflict('Esa asignación ya no está vigente. No se ha guardado ningún cambio.','assignment_not_live')
     if not session_ended(item.session_date,item.session_end):
         return _conflict('La sesión todavía no ha terminado: reasigna o anula la sustitución en lugar de corregirla.','session_not_ended')
+    lock_loads(db,[(item.session_date,item.timeslot_id)])
     annul(db,Recorder(db,'CORRECTION',actor_of(request.state.user),payload.reason),item,payload.annulled_reason)
     if item.absence_id is not None: told=_as_told(db,db.get(Absence,item.absence_id))
     else: told,post=None,db.get(HallwayDuty,item.hallway_post_id).post

@@ -43,3 +43,7 @@ def pick(monkeypatch, teacher_id) -> None:
     """The rotation always chooses this teacher (None: nobody is available)."""
     monkeypatch.setattr('app.services.assignment._choose',
                         lambda db, absence: None if teacher_id is None else (db.get(Teacher, teacher_id), 'GUARD'))
+    if teacher_id is None: return
+    from app.services import locking
+    reach = locking._reach  # and it is one of the teachers the operation locks, as any real candidate is
+    monkeypatch.setattr(locking, '_reach', lambda *args: (lambda s, p: (s, p | {teacher_id}))(*reach(*args)))

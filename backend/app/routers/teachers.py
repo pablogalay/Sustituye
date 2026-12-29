@@ -8,6 +8,7 @@ from ..core.deps import require_admin
 from ..database import get_db
 from ..models import Absence, Availability, DutyAssignment, Teacher
 from ..schemas import TeacherIn, TeacherOut
+from ..services import lock_teachers, retried
 from ..services.commitments import CommitmentError, pending_commitments
 
 router=APIRouter()
@@ -22,11 +23,13 @@ def create_teacher(payload:TeacherIn,request:Request,db:Session=Depends(get_db))
     values=payload.model_dump(exclude={'password'})
     item=Teacher(**values,password_hash=hash_password(payload.password) if payload.password else None); db.add(item); db.commit(); db.refresh(item); return item
 @router.put('/teachers/{teacher_id}',response_model=TeacherOut)
+@retried
 def update_teacher(teacher_id:int,payload:TeacherIn,request:Request,db:Session=Depends(get_db)):
     require_admin(request)
-    # The row is locked first: the automatic assignment locks its candidates too, so nobody is
-    # given a duty between the check and the change.
-    item=db.get(Teacher,teacher_id,with_for_update={'key_share':True})
+    # Locked first, like whoever gives duties: none is given between the check and the change,
+    # and nobody chooses with a weight that is being changed.
+    lock_teachers(db,teacher_id)
+    item=db.get(Teacher,teacher_id)
     if not item: raise HTTPException(404,'Teacher not found')
     if item.active and not payload.active:  # D-25
         pending=pending_commitments(db,teacher_id)
@@ -39,8 +42,10 @@ def update_teacher(teacher_id:int,payload:TeacherIn,request:Request,db:Session=D
         item.password_hash=hash_password(payload.password)
     db.commit(); return item
 @router.delete('/teachers/{teacher_id}',status_code=204)
+@retried
 def delete_teacher(teacher_id:int,request:Request,db:Session=Depends(get_db)):
     require_admin(request)
+    lock_teachers(db,teacher_id)
     item=db.get(Teacher,teacher_id)
     if not item: raise HTTPException(404,'Teacher not found')
     related_absences=db.scalar(select(Absence.id).where(Absence.absent_teacher_id==teacher_id).limit(1))

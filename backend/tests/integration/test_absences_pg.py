@@ -157,6 +157,8 @@ def test_k05_a_cascade_has_one_level(pg_client, admin_headers, clean_db, pg_sess
     another class, and nothing opened by the operation is replaced again by it. (Two sessions
     that overlap cannot exist, ex_timeslots_no_overlap: a cascade never leaves its session.)"""
     slots, t = seed_school(pg_sessionmaker, teachers=9)
+    with clean_db.begin() as conn:  # nobody chosen is then reported absent twice
+        conn.execute(text('DELETE FROM availability WHERE teacher_id = ANY(:t)'), {'t': t[:2]})
     first = pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY, slots['Monday'], t[0])).json()
     pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY, slots['Monday'], t[1])).json()
     absent = first['substitute_teacher_id']
