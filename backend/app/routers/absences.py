@@ -18,7 +18,7 @@ from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdat
 from ..services.commitments import academic_year_id, assignment_of, cancel_need, has_history, make_teacher_available_for, release
 from ..services.operations import Recorder, actor_of, snapshot
 from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, require_session, session_is_valid, session_problem, teacher_absent_in
-from ..services import assign_hallway_duties, assign_manually, assign_substitute, lock_sessions, refill, send_absence_updated_email, send_substitution_cancelled_email, send_substitution_email
+from ..services import assign_hallway_duties, assign_manually, assign_substitute, lock_candidates, lock_sessions, refill, send_absence_updated_email, send_substitution_cancelled_email, send_substitution_email
 
 router=APIRouter()
 
@@ -179,7 +179,8 @@ def force_assign_absence(absence_id:int,payload:AbsenceManualAssignIn,request:Re
     # untouched, but no new assignment is created on a session that does not exist.
     problem=session_problem(absence.date,db.get(TimeSlot,absence.timeslot_id))
     if problem: raise HTTPException(422,f'No se puede asignar un sustituto a esta ausencia. {problem}')
-    substitute=db.get(Teacher,payload.substitute_id)
+    lock_candidates(db,[absence.timeslot_id],payload.substitute_id)
+    substitute=db.get(Teacher,payload.substitute_id,populate_existing=True)
     if not substitute: raise HTTPException(404,'Teacher not found')
     if not substitute.active: raise HTTPException(422,'El profesor sustituto no está activo')
     if substitute.id==absence.absent_teacher_id: raise HTTPException(422,'El profesor ausente no puede sustituirse a sí mismo')
@@ -289,7 +290,8 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
 
     new_substitute=None
     if payload.substitute_id is not None:
-        new_substitute=db.get(Teacher,payload.substitute_id)
+        lock_candidates(db,{absence.timeslot_id,payload.timeslot_id},payload.substitute_id)
+        new_substitute=db.get(Teacher,payload.substitute_id,populate_existing=True)
         if not new_substitute: raise HTTPException(404,'Substitute teacher not found')
         if not new_substitute.active: raise HTTPException(422,'El profesor sustituto no está activo')
         if new_substitute.id==absence.absent_teacher_id: raise HTTPException(422,'El profesor ausente no puede sustituirse a sí mismo')

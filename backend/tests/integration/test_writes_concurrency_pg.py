@@ -6,7 +6,7 @@ integrity failure, and an export passes the verifier. Synthetic data only.
 import json
 import random
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 
 import pyrage
 import pytest
@@ -142,3 +142,42 @@ def test_the_projection_alone_needs_no_record(clean_db):
     with clean_db.connect() as conn:
         assert one(conn, 'SELECT substitute_teacher_id FROM absences WHERE id = :i', i=need) == t[1]
         assert one(conn, "SELECT count(*) FROM record_changes WHERE entity_id = :i AND entity_type = 'ABSENCE'", i=need) == 1
+
+
+# ------------------------------------------------------------------ D-25 against every way of giving a duty
+
+@pytest.mark.parametrize('way', ['corridors', 'force', 'put'])
+def test_deactivating_a_teacher_while_a_duty_is_being_given(api, pg_client, admin_headers, clean_db, monkeypatch, way):
+    """The duty is stopped just before it is written, with the teacher already read as active;
+    the deactivation is sent then. It must wait and be refused (or, had it been first, the duty
+    be refused): never an inactive teacher with a duty still to come."""
+    from app.services import assignment, hallway
+    chosen = api.t[1]
+    with clean_db.begin() as conn:
+        conn.execute(text('DELETE FROM availability WHERE teacher_id <> :t'), {'t': chosen})
+        if way != 'corridors': conn.execute(text('DELETE FROM availability'))
+        email = one(conn, 'SELECT email FROM teachers WHERE id = :t', t=chosen)
+    need = api.create(api.t[0]).json()['id'] if way != 'corridors' else None
+    reading, go_on = Event(), Event()
+    module = hallway if way == 'corridors' else assignment
+    write = module.open_assignment
+
+    def stopped(*args, **kwargs):
+        reading.set(); go_on.wait(timeout=3)
+        return write(*args, **kwargs)
+    monkeypatch.setattr(module, 'open_assignment', stopped)
+    give = {'corridors': api.generate, 'put': lambda: api.assign(need, chosen),
+            'force': lambda: pg_client.patch(f'/absences/{need}/force-assign', headers=admin_headers, json={'substitute_id': chosen})}[way]
+
+    def deactivate():
+        assert reading.wait(timeout=30)
+        try:
+            return pg_client.put(f'/teachers/{chosen}', headers=admin_headers, json={'first_name': 'Pg', 'last_name': 'T', 'email': email, 'active': False})
+        finally: go_on.set()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        given, deactivated = (f.result(timeout=90) for f in [pool.submit(give), pool.submit(deactivate)])
+    assert given.status_code == 200, given.text
+    assert (deactivated.status_code, deactivated.json().get('code')) == (409, 'TEACHER_HAS_COMMITMENTS'), deactivated.text
+    with clean_db.connect() as conn:
+        assert one(conn, "SELECT count(*) FROM duty_assignments d JOIN teachers t ON t.id = d.teacher_id WHERE d.status = 'ASSIGNED' AND NOT t.active") == 0
+    consistent(clean_db)

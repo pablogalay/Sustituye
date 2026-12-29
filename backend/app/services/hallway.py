@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, undefer
 from ..models import Availability, HallwayDuty, Teacher, TimeSlot
 from .commitments import CommitmentRequiresAdmin, assignment_of, open_assignment, release, released_by, requires_admin
 from .load import hallway_loads
+from .locking import lock_candidates
 from .operations import Recorder
 from .sessions import WEEKDAYS, absent_teacher_ids, busy_teacher_ids, check_session, session_ended
 
@@ -33,7 +34,8 @@ def _free_teachers(db:Session, day, timeslot_id) -> list[tuple[Teacher,str]]:
     another overlapping session (Phase 1B.1: real time, not only the same timeslot)."""
     absent = absent_teacher_ids(day, timeslot_id)
     busy = busy_teacher_ids(day, timeslot_id)
-    return db.execute(select(Teacher,Availability.duty_type).join(Availability, Availability.teacher_id==Teacher.id).where(Availability.timeslot_id==timeslot_id, Teacher.active.is_(True), Teacher.id.not_in(absent), Teacher.id.not_in(busy))).all()
+    return db.execute(select(Teacher,Availability.duty_type).join(Availability, Availability.teacher_id==Teacher.id).where(Availability.timeslot_id==timeslot_id, Teacher.active.is_(True), Teacher.id.not_in(absent), Teacher.id.not_in(busy))
+                      .execution_options(populate_existing=True)).all()
 
 
 def _create_missing_posts(db:Session, recorder:Recorder, day, timeslot_id, posts_of_session) -> dict[str,HallwayDuty]:
@@ -81,6 +83,7 @@ def assign_hallway_duties(db:Session, recorder:Recorder, day, timeslot_id) -> li
     if session_ended(day,slot.end_time):
         stored={x.post:x for x in db.scalars(select(HallwayDuty).where(HallwayDuty.date==day,HallwayDuty.timeslot_id==timeslot_id))}
         return [stored[post] for post in HALLWAY_POSTS if post in stored]
+    lock_candidates(db,[timeslot_id])
     candidates=_free_teachers(db,day,timeslot_id)
     free_ids={teacher.id for teacher,_ in candidates}
     duties=_create_missing_posts(db,recorder,day,timeslot_id,
@@ -112,7 +115,9 @@ def assign_hallway_duties(db:Session, recorder:Recorder, day, timeslot_id) -> li
 
 def ensure_hallway_duties_for_date(db:Session, recorder:Recorder, day) -> list[HallwayDuty]:
     """Staff the corridor posts of every session of one school day."""
-    return [duty for slot in school_slots_for(db,day) for duty in assign_hallway_duties(db,recorder,day,slot.id)]
+    slots=school_slots_for(db,day)
+    lock_candidates(db,[slot.id for slot in slots])  # all at once: session by session, the order would not be global
+    return [duty for slot in slots for duty in assign_hallway_duties(db,recorder,day,slot.id)]
 
 
 def school_slots_for(db:Session, day) -> list[TimeSlot]:

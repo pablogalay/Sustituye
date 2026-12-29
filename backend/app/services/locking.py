@@ -18,12 +18,17 @@ Two kinds of transaction-scoped advisory locks are taken, always in the same ord
    lock spaces apart, so they never collide with the date locks). Redundant with the
    date lock today, kept so the per-session contract stays explicit.
 
+``lock_candidates`` then locks the teachers a duty may be given to. Whether a teacher is active
+and available changes without the date lock (PUT /teachers), so it is read after this one.
+
 Every lock is released automatically on commit/rollback. No-op on databases without
 advisory locks (the SQLite unit tests).
 """
+from collections.abc import Iterable
 from datetime import date
-from sqlalchemy import text
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
+from ..models import Availability, Teacher
 
 # Must match DATE_LOCK_BASE in alembic/versions/011_temporal_guards.py.
 DATE_LOCK_BASE = 7_311_000_000_000
@@ -41,3 +46,14 @@ def lock_sessions(db:Session, *sessions:tuple[date,int]) -> None:
         db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key':date_lock_key(day)})
     for day,timeslot_id in sorted(set(sessions)):
         db.execute(text('SELECT pg_advisory_xact_lock(:day, :timeslot)'), {'day':day.toordinal(),'timeslot':timeslot_id})
+
+
+def lock_candidates(db:Session, timeslot_ids:Iterable[int], *also:int) -> None:
+    """Locks the rows of every teacher available in those sessions, and of ``also``, for the
+    rest of the transaction. The deactivation of a teacher locks the same row before looking
+    for pending duties (D-25), so it waits for this transaction, or this one sees it done.
+
+    One statement in teacher-id order, so two transactions queue instead of deadlocking. FOR
+    NO KEY UPDATE does not block the foreign keys of rows that merely mention a teacher."""
+    available=select(Availability.teacher_id).where(Availability.timeslot_id.in_(list(timeslot_ids)))
+    db.execute(select(Teacher.id).where(or_(Teacher.id.in_(available),Teacher.id.in_(also))).order_by(Teacher.id).with_for_update(key_share=True)).all()
