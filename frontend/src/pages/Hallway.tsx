@@ -5,6 +5,7 @@ import type {Teacher,Slot,HallwayRoster} from '../types/index';
 import {api} from '../services/api';
 import {slotRange,todayIso} from '../utils/dates';
 import {Empty,Loading} from '../components/Feedback';
+import {CancelHallwayButton} from '../components/CancelHallwayButton';
 import {GenerateHallwayButton} from '../components/GenerateHallwayButton';
 
 export function Hallway({admin,teachers,slots,currentTeacherId}:{admin:boolean;teachers:Teacher[];slots:Slot[];currentTeacherId?:number}){
@@ -16,10 +17,11 @@ export function Hallway({admin,teachers,slots,currentTeacherId}:{admin:boolean;t
   const teacherName=(id:number|null)=>{const t=teachers.find(x=>x.id===id);return t?`${t.first_name} ${t.last_name}`:'Sin cubrir'};
   const daySlots=data?slots.filter(s=>data.duties.some(d=>d.timeslot_id===s.id)).sort((a,b)=>a.period_number-b.period_number):[];
   const dutyAt=(slotId:number,post:string)=>data!.duties.find(d=>d.timeslot_id===slotId&&d.post===post)||null;
-  const uncovered=data?data.duties.filter(d=>d.generated&&d.teacher_id===null).length:0;
+  const uncovered=data?data.duties.filter(d=>d.generated&&!d.cancelled&&d.teacher_id===null).length:0;
   const pending=data?data.pending_count:0;
   // Past days are frozen: their roster is shown exactly as stored and can no longer be generated.
   const canGenerate=admin&&pending>0&&day>=todayIso();
+  const canCancel=admin&&!!data?.duties.some(d=>d.generated&&!d.cancelled)&&day>=todayIso();
   return <Stack spacing={3}>
     <Paper sx={{p:{xs:2,sm:3},borderRadius:3}}>
       <Stack direction={{xs:'column',sm:'row'}} spacing={2} alignItems={{sm:'center'}} justifyContent="space-between">
@@ -36,14 +38,15 @@ export function Hallway({admin,teachers,slots,currentTeacherId}:{admin:boolean;t
     {error&&<Alert severity="error">{error}</Alert>}
     {canGenerate&&daySlots.length>0&&<GenerateHallwayButton day={day} onGenerated={load}/>}
     {!admin&&data&&pending>0&&daySlots.length>0&&<Alert severity="info">Jefatura de estudios aún no ha generado todas las guardias de pasillo de este día.</Alert>}
-    {!data?(error?null:<Loading/>):daySlots.length===0?<Paper sx={{borderRadius:3}}><Empty icon={<MeetingRoomRounded/>} text="Ese día no tiene sesiones lectivas."/></Paper>:
+    {!data?(error?null:<Loading/>):daySlots.length===0?<Paper sx={{borderRadius:3}}><Empty icon={<MeetingRoomRounded/>} text={data.closed_reason?`Ese día no hay clase: ${data.closed_reason}.`:"Ese día no tiene sesiones lectivas."}/></Paper>:
       <Paper sx={{borderRadius:3,overflow:'hidden'}}>
         <Box sx={{overflowX:'auto'}}>
           <Box component="table" sx={{width:'100%',borderCollapse:'collapse',minWidth:720,'th':{p:1.5,bgcolor:'#f8f9fc',fontSize:12,color:'text.secondary',fontWeight:800,whiteSpace:'nowrap',borderBottom:'1px solid #e9eaf2'},'td':{p:1.5,borderBottom:'1px solid #f0f1f5'},'td:first-of-type':{fontWeight:700,whiteSpace:'nowrap'}}}>
             <thead><tr><th style={{textAlign:'left'}}>Sesión</th>{data.posts.map(p=><th key={p.post} style={{textAlign:'left'}}>{p.label}</th>)}</tr></thead>
-            <tbody>{daySlots.map(s=><tr key={s.id}><td>{slotRange(s)}</td>{data.posts.map(p=>{const duty=dutyAt(s.id,p.post);const mine=duty?.teacher_id===currentTeacherId&&currentTeacherId!==undefined;return <td key={p.post}>{duty&&!duty.generated?<Chip size="small" variant="outlined" label="Sin generar"/>:<Chip size="small" variant={duty?.teacher_id?'filled':'outlined'} color={!duty?.teacher_id?'warning':mine?'success':'default'} label={teacherName(duty?.teacher_id??null)}/>}</td>})}</tr>)}</tbody>
+            <tbody>{daySlots.map(s=><tr key={s.id}><td>{slotRange(s)}</td>{data.posts.map(p=>{const duty=dutyAt(s.id,p.post);const mine=duty?.teacher_id===currentTeacherId&&currentTeacherId!==undefined;return <td key={p.post}>{duty&&!duty.generated?<Chip size="small" variant="outlined" label="Sin generar"/>:<Chip size="small" variant={duty?.teacher_id?'filled':'outlined'} color={duty?.cancelled?'default':!duty?.teacher_id?'warning':mine?'success':'default'} label={duty?.cancelled?'Anulado':teacherName(duty?.teacher_id??null)}/>}</td>})}</tr>)}</tbody>
           </Box>
         </Box>
       </Paper>}
+    {canCancel&&<Box><CancelHallwayButton key={day} day={day} onCancelled={load}/></Box>}
   </Stack>
 }

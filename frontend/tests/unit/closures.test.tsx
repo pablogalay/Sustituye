@@ -1,0 +1,82 @@
+import {render,screen,waitFor} from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import {describe,expect,it} from 'vitest';
+import {HallwayToday} from '../../src/components/HallwayToday';
+import {Closures} from '../../src/pages/Closures';
+import {Hallway} from '../../src/pages/Hallway';
+import {duty,FUTURE,PAST,slots,teachers} from './fixtures';
+import {server} from './server';
+
+const user=userEvent.setup();
+const closure=(over={})=>({id:5,date:FUTURE,reason:'Festivo local',...over});
+
+describe('the days without class (017)',()=>{
+  const fill=async(label:RegExp,value:string)=>{await user.type(await screen.findByLabelText(label),value)};
+
+  it('marks a range with its reason and shows it',async()=>{
+    const api=server({'GET /school-closures':[{body:[]},{body:[closure(),closure({id:6,date:'2099-09-08'})]}],'POST /school-closures':{status:201,body:[closure(),closure({id:6})]}});
+    render(<Closures/>);
+    expect(await screen.findByText('No hay días sin clase marcados.')).toBeInTheDocument();
+    expect(screen.getByRole('button',{name:'Marcar'})).toBeDisabled();
+    await fill(/^Desde/,FUTURE);await fill(/^Hasta/,'2099-09-08');await fill(/^Motivo/,'Festivo local');
+    await user.click(screen.getByRole('button',{name:'Marcar'}));
+    expect(await screen.findByText('Marcados 2 días sin clase.')).toBeInTheDocument();
+    expect(screen.getAllByText('Festivo local')).toHaveLength(2);
+    expect(api.sent('POST')[0].body).toEqual({starts_on:FUTURE,ends_on:'2099-09-08',reason:'Festivo local'});
+  });
+  it('says why a day cannot be marked and keeps what was written',async()=>{
+    server({'GET /school-closures':{body:[]},'POST /school-closures':{status:409,body:{detail:'Hay ausencias o guardias de pasillo en estos días',code:'day_has_activity'}}});
+    render(<Closures/>);
+    await fill(/^Desde/,FUTURE);await fill(/^Motivo/,'Festivo');
+    await user.click(screen.getByRole('button',{name:'Marcar'}));
+    expect(await screen.findByText(/Hay ausencias o guardias/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/^Motivo/)).toHaveValue('Festivo');
+  });
+  it('removes one still to come, never a past one',async()=>{
+    const api=server({'GET /school-closures':[{body:[closure({id:4,date:PAST}),closure()]},{body:[closure({id:4,date:PAST})]}],'DELETE /school-closures/5':{status:204}});
+    render(<Closures/>);
+    expect(await screen.findByText(/Ya pasados: 7\/9\/2020 \(Festivo local\)/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button',{name:/^Quitar/}));
+    expect(await screen.findByText(/vuelve a tener clase/)).toBeInTheDocument();
+    expect(api.sent('DELETE')).toHaveLength(1);
+  });
+});
+
+describe('the corridors of a day without class',()=>{
+  const roster=(over={},duties:object[]=[])=>({date:FUTURE,closed_reason:null,posts:[{post:'GROUND',label:'Planta baja'}],pending_count:0,duties,...over});
+  const post=(over={})=>({id:1,date:FUTURE,timeslot_id:1,post:'GROUND',label:'Planta baja',teacher_id:2,generated:true,cancelled:false,...over});
+  const open=async(answers:object|object[],more={})=>{
+    const today=/^GET \/hallway-duties\?day=/,api=server(new Proxy({[`GET /hallway-duties?day=${FUTURE}`]:answers,...more} as any,{get:(t,k)=>typeof k==='string'&&today.test(k)&&!(k in t)?{body:roster()}:t[k as string]}));
+    render(<Hallway admin teachers={teachers} slots={slots}/>);
+    const day=await screen.findByLabelText('Día');await user.clear(day);await user.type(day,FUTURE);
+    return api;
+  };
+
+  it('says why there are none and offers nothing',async()=>{
+    await open({body:roster({closed_reason:'Festivo local'})});
+    expect(await screen.findByText('Ese día no hay clase: Festivo local.')).toBeInTheDocument();
+    expect(screen.queryByRole('button',{name:/pasillo/})).toBeNull();
+  });
+  it('cancels those of the day after confirming it',async()=>{
+    const api=await open([{body:roster({},[post()])},{body:roster({},[post({teacher_id:null,cancelled:true})])}],{[`DELETE /hallway-duties?day=${FUTURE}`]:{status:204}});
+    await user.click(await screen.findByRole('button',{name:'Anular los pasillos del día'}));
+    expect(api.sent('DELETE')).toHaveLength(0);
+    await user.click(screen.getByRole('button',{name:'Anular pasillos'}));
+    expect(await screen.findByText('Anulado')).toBeInTheDocument();
+    expect(screen.queryByText('Sin cubrir')).toBeNull();
+    await waitFor(()=>expect(screen.queryByRole('button',{name:'Anular los pasillos del día'})).toBeNull());
+  });
+  it('offers to correct the duty that prevents it, and goes on',async()=>{
+    const api=await open([{body:roster({},[post()])},{body:roster()}],{[`DELETE /hallway-duties?day=${FUTURE}`]:[{status:409,body:{detail:'Hay asignaciones importadas',assignment_ids:[31]}},{status:204}],
+      'GET /assignments?ids=31':{body:[duty({ended:false,resolution:'RELEASE'})]},'POST /assignments/31/release':{status:204}});
+    await user.click(await screen.findByRole('button',{name:'Anular los pasillos del día'}));
+    await user.click(screen.getByRole('button',{name:'Anular pasillos'}));
+    await user.type(await screen.findByLabelText(/^Motivo/),'Festivo');
+    await user.click(screen.getByRole('button',{name:'Liberar'}));
+    await waitFor(()=>expect(api.sent('DELETE')).toHaveLength(2));
+  });
+  it('is said in the summary of today',()=>{
+    render(<HallwayToday day={FUTURE} closedReason="Festivo local" duties={[]} teachers={teachers} slots={slots} onGenerated={()=>{}}/>);
+    expect(screen.getByText('Hoy no hay clase: Festivo local.')).toBeInTheDocument();
+  });
+});
