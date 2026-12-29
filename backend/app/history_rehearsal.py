@@ -1,6 +1,6 @@
 """Rehearsal of the history migrations (009/010) on a restored copy of production.
 
-    python -m app.history_rehearsal --database-url postgresql+psycopg://sustituye:sustituye@localhost:55433/sustituye_rehearsal \\
+    python -m app.history_rehearsal --database-url postgresql+psycopg://sustituye:sustituye@localhost:45434/sustituye_rehearsal \\
         [--load-json copia.json] --report informe.md
 
 The target must be a disposable database whose name ends in ``_rehearsal`` or ``_test``

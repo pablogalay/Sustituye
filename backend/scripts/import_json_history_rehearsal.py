@@ -5,7 +5,7 @@ empties tables) and never touches backup.py, the migrations or the JSON file.
 
     # one run per fresh, empty database (docker-compose.rehearsal.yml)
     python scripts/import_json_history_rehearsal.py run --json C:/SustituyeEnsayo/copia.json \\
-        --database-url postgresql+psycopg://sustituye:sustituye@localhost:55433/sustituye_rehearsal \\
+        --database-url postgresql+psycopg://sustituye:sustituye@localhost:45434/sustituye_rehearsal \\
         --clock export --label "A (autoritativa)" --report C:/SustituyeEnsayo/informe-ensayo-json-A.md
 
     # comparison of two runs made from the same JSON
@@ -89,7 +89,7 @@ def guard_url(url: str) -> sa.engine.URL:
     if parsed.host not in LOCAL_HOSTS: problems.append(f'host {parsed.host!r} is not localhost/127.0.0.1/::1')
     if not (name.endswith('_rehearsal') or name.endswith('_test')): problems.append(f'database {name!r} does not end in _rehearsal or _test')
     if name in PRODUCTION_DATABASES or parsed.host == 'db': problems.append('production database name/host')
-    if parsed.port in (None, 5432): problems.append('an explicit port other than 5432 is required (rehearsal stack publishes 55433)')
+    if parsed.port in (None, 5432): problems.append('an explicit port other than 5432 is required (rehearsal stack publishes 45434)')
     if problems: raise Abort('Refusing to run: ' + '; '.join(problems))
     return parsed
 

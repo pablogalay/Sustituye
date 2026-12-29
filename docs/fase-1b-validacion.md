@@ -144,7 +144,7 @@ Compare-Object (Get-Content (Get-ChildItem "$dir\manifiesto-2*.txt")[0]) (Get-Co
 ```powershell
 cd backend
 python -m app.history_rehearsal `
-  --database-url postgresql+psycopg://sustituye:sustituye@localhost:55433/sustituye_rehearsal `
+  --database-url postgresql+psycopg://sustituye:sustituye@localhost:45434/sustituye_rehearsal `
   --report C:\SustituyeEnsayo\informe-ensayo-1b.md
 ```
 
@@ -169,7 +169,7 @@ La herramienta hace, en orden:
 |---|---|
 | Conectar con producción | La base de producción no publica puertos y está en otro equipo; la herramienta exige host `localhost`/`127.0.0.1`/`::1` y nombre terminado en `_rehearsal` o `_test`, y rechaza `substitutions` y el host `db`. |
 | Escribir en el servidor | R2 fuerza `default_transaction_read_only`; `pg_dump` solo lee; la salida va a una carpeta nueva del host, no al contenedor ni al volumen. |
-| Sobrescribir volúmenes o backups locales | `docker-compose.rehearsal.yml` no declara volúmenes (datos en `tmpfs`), usa su propio proyecto (`sustituye-rehearsal`), puerto `127.0.0.1:55433` y base `sustituye_rehearsal`. No toca el proyecto `appgema` ni el de pruebas. Los archivos recibidos solo se leen. |
+| Sobrescribir volúmenes o backups locales | `docker-compose.rehearsal.yml` no declara volúmenes (datos en `tmpfs`), usa su propio proyecto (`sustituye-rehearsal`), puerto `127.0.0.1:45434` y base `sustituye_rehearsal`. No toca el proyecto `appgema` ni el de pruebas. Los archivos recibidos solo se leen. |
 | Archivo corrupto o incompleto | Huella SHA-256, `pg_restore --list`, restauración `--single-transaction --exit-on-error` y comparación del manifiesto. |
 | Revisión equivocada | El informe muestra la revisión detectada; debe coincidir con `alembic_version` del manifiesto. Si no es 007 u 008 la herramienta se detiene sin migrar. |
 | Datos personales | Fuera del repositorio, ignorados por git, transferencia cifrada fuera del centro; `docker compose -f docker-compose.rehearsal.yml down` borra la copia restaurada (RAM). |
@@ -337,7 +337,7 @@ no diga nada de ellas. Por eso:
 docker compose -f docker-compose.rehearsal.yml up -d --wait
 docker compose -f docker-compose.rehearsal.yml exec -T rehearsal-db psql -U sustituye -d sustituye_rehearsal -c "CREATE DATABASE sustituye_realclock_rehearsal"
 cd backend
-$J = "C:\SustituyeEnsayo\copia.json"; $U = "postgresql+psycopg://sustituye:sustituye@localhost:55433"
+$J = "C:\SustituyeEnsayo\copia.json"; $U = "postgresql+psycopg://sustituye:sustituye@localhost:45434"
 $N = "class_groups=54,classrooms=53,teachers=68,timeslots=35,availability=182,assignment_statistics=76,absences=82,hallway_duties=288"
 python scripts/import_json_history_rehearsal.py run --json $J --database-url "$U/sustituye_rehearsal" --clock export --label "A (autoritativa)" --report C:\SustituyeEnsayo\informe-ensayo-json-A.md --expected-counts $N
 python scripts/import_json_history_rehearsal.py run --json $J --database-url "$U/sustituye_realclock_rehearsal" --clock real --label "B (diagnóstica)" --report C:\SustituyeEnsayo\informe-ensayo-json-B.md --expected-counts $N
