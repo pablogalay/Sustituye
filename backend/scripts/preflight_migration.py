@@ -382,7 +382,7 @@ def check_application_role(ctx: Context) -> Finding:
     finally:
         engine.dispose()
     if any(problem.startswith('[0]') for problem in problems): raise ToolError(f'No se puede conectar o consultar con el rol {APPLICATION}.')
-    return Finding(bool(problems), [], {'problemas': problems, 'aviso': 'la comprobación 5 de 6.7 (columnas proyectadas) está aplazada a 1C.2'}, len(problems))
+    return Finding(bool(problems), [], {'problemas': problems}, len(problems))
 
 
 def check_secrets(ctx: Context) -> Finding:

@@ -24,10 +24,10 @@ Checks, in order (each finding has a stable code):
    teacher overlapping in real time, [session_start, session_end) on the same date
    (V-REAL-TIME, the offline equivalent of ex_duty_assignments_real_time, migration 014),
    at most one ACTIVE academic year (V-ACTIVE-YEAR),
-   absences and corridor posts inside their academic year (V-YEAR-RANGE); and, as WARNINGS
-   that do not make the file invalid, the projection (absences.substitute_teacher_id,
-   hallway_posts.teacher_id) different from the live assignment (W-PROJECTION): the pre-1C
-   code still writes only the projection, so the difference is expected drift, not damage;
+   absences and corridor posts inside their academic year (V-YEAR-RANGE), and the projection
+   (absences.substitute_teacher_id, hallway_posts.teacher_id) equal to the live assignment
+   (V-PROJECTION). In a file exported before revision 015 the last one is only a WARNING
+   (W-PROJECTION): the code of then wrote the projection alone;
 7. sequences (V-SEQUENCE): one per table with a serial id; if ``is_called``,
    ``last_value >= MAX(id)``; if not called, the table is empty or ``MAX(id) < start_value``.
 
@@ -331,7 +331,12 @@ def _check_constraints(tables, keys, report) -> None:
                     report.error('V-CHECK', f'{name} {_label(table, row, keys.get(table, ["id"]))}')
 
 
-def _check_history(tables, report) -> None:
+def _projected(revision) -> bool:
+    """Revisions whose triggers keep the projection (015 onwards); the ids start with their number."""
+    return isinstance(revision, str) and revision[:3].isdigit() and int(revision[:3]) >= 15
+
+
+def _check_history(tables, report, projected: bool) -> None:
     assignments = tables.get('duty_assignments', [])
     live = [a for a in assignments if a.get('status') in LIVE]
     for (kind, need), count in Counter((a['activity_type'], a.get('absence_id') or a.get('hallway_post_id')) for a in live).items():
@@ -363,7 +368,9 @@ def _check_history(tables, report) -> None:
     for table, column in (('absences', 'substitute_teacher_id'), ('hallway_posts', 'teacher_id')):
         for row in tables.get(table, []):
             if row.get(column) != holder[table, row['id']]:
-                report.warn('W-PROJECTION', f"{table}[id={row['id']}]: {column} is not the live assignment (pre-1C drift)")
+                detail = f"{table}[id={row['id']}]: {column} is not the live assignment"
+                if projected: report.error('V-PROJECTION', detail)
+                else: report.warn('W-PROJECTION', detail + ' (exported before revision 015)')
 
 
 def _check_sequences(document, report) -> None:
@@ -393,7 +400,7 @@ def verify_document(document) -> Report:
     tables = {name: rows for name, rows in document['tables'].items() if isinstance(rows, list) and all(isinstance(r, dict) for r in rows)}
     _check_references(tables, keys, report)
     _check_constraints(tables, keys, report)
-    _check_history(tables, report)
+    _check_history(tables, report, _projected(document['manifest'].get('alembic_revision')))
     _check_sequences(document, report)
     return report
 

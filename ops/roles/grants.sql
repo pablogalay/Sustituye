@@ -29,6 +29,16 @@ BEGIN;
 -- 0. Start from nothing (self-correcting).
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM sustituye_app, sustituye_diag;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM sustituye_app, sustituye_diag;
+-- Functions with the privileges of their owner: for nobody (they run as triggers). 015 already
+-- revokes it; a dump restored without privileges gives PUBLIC its default EXECUTE back.
+DO $$
+DECLARE f regprocedure;
+BEGIN
+    FOR f IN SELECT p.oid::regprocedure FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef
+    LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, sustituye_app, sustituye_diag', f);
+    END LOOP;
+END $$;
 DO $$
 DECLARE r record;
 BEGIN

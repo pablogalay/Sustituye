@@ -76,7 +76,6 @@ def populated(pg_engine):
         need = absence(conn, day, slot, ids['t'][0], source='MANUAL')
         opened = operation(conn)
         assign(conn, opened, ids['t'][1], absence_id=need)
-        conn.execute(text('UPDATE assignment_statistics SET assignment_count = assignment_count + 1 WHERE teacher_id = :t AND timeslot_id = :s'), {'t': ids['t'][1], 's': slot})
         conn.execute(text("INSERT INTO idempotency_keys (actor_scope, route, key, request_hash, operation_id, response_status, response_body, completed_at) "
                           "VALUES ('admin', 'POST /absences', 'synthetic', repeat('a', 64), :o, 201, '{\"id\": 1}', now())"), {'o': opened})
     yield pg_engine
@@ -205,7 +204,7 @@ def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_dat
 
     history = subprocess.run([sys.executable, '-m', 'app.history_check'], cwd=BACKEND_DIR, capture_output=True, text=True, encoding='utf-8', timeout=120,
                              env={**os.environ, 'DATABASE_URL': url_for(RESTORE_DB, 'sustituye_diag'), 'PYTHONIOENCODING': 'utf-8'})
-    assert history.returncode == 0 and '== INTEGRITY FAILURES: 0' in history.stdout and '== DRIFT (to reconcile in Phase 1C): 0' in history.stdout, history.stdout + history.stderr
+    assert history.returncode == 0 and '== INTEGRITY FAILURES: 0' in history.stdout and '== DRIFT (frozen counters): 0' in history.stdout, history.stdout + history.stderr
     assert '== LEGACY ANOMALIES (kept as history, informative): 1' in history.stdout  # the impossible date was restored as it was
 
     problems = application_problems()

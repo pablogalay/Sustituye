@@ -527,7 +527,23 @@ ensayo, del que solo se conservan recuentos:
 - `history_check`, el preflight (E-12) y el verificador de copias (`V-REAL-TIME`) conocen los
   intervalos nuevos.
 
-La aplicación todavía no escribe `duty_assignments`: eso llega con la subfase 1C.2.
+**Subfase 1C.2 — escritura y proyección: implementada** (migración `015_projection_and_ledgers`,
+rama `fase-1c2`, sin publicar), probada con las mismas baterías:
+
+- `duty_assignments` es la fuente de quién cubre qué. `absences.substitute_teacher_id`,
+  `hallway_posts.teacher_id` y `hallway_posts.weight` son una **proyección** que solo escribe un
+  trigger de la base; nadie más puede escribirlas, tampoco el propietario por descuido;
+- cada petición que cambia algo deja una fila en `operations` y cada ausencia o puesto que crea,
+  modifica o anula, su `record_changes`; la base rechaza al confirmar un cambio sin él;
+- borrar una ausencia es **anularla**: se conserva con estado `CANCELLED`, nunca se reactiva y las
+  listas no la muestran; lo LEGACY, lo completado y las sesiones terminadas solo los puede deshacer
+  una corrección de administrador (409 mientras no exista: 1C.3);
+- la carga de cada profesor se calcula (vista `v_teacher_load`: saldos de apertura más pesos);
+  `assignment_statistics` queda congelada;
+- permisos definitivos de la aplicación (`ops/roles/grants.sql`) y comprobación `[5]` al arrancar:
+  la API no arranca si al rol le sobra o le falta uno solo;
+- cada exportación queda registrada como operación `BACKUP_EXPORT`; el verificador da por
+  inválida (`V-PROJECTION`) una copia cuya proyección no coincida con la asignación viva.
 
 **Antes de cualquier despliegue falta**, como mínimo:
 
@@ -538,7 +554,7 @@ La aplicación todavía no escribe `duty_assignments`: eso llega con la subfase 
 - decidir la estrategia de rollback tras reabrir el servicio y el rol que usaría la versión
   anterior (D-18 y D-30, documentadas en [docs/rollback.md](docs/rollback.md));
 - probar el frontend en el navegador;
-- completar las subfases 1C.2 a 1C.6 y el ensayo integral con autorización expresa.
+- completar las subfases 1C.3 a 1C.6 y el ensayo integral con autorización expresa.
 
 ---
 

@@ -158,3 +158,55 @@ def test_checks_flag_an_extra_truncate_grant(clean_db):
     finally:
         with clean_db.begin() as conn:
             conn.execute(text('REVOKE TRUNCATE ON email_logs FROM sustituye_app'))
+
+
+# Check 5: the privileges are exactly those of design 6.3 (Phase 1C.2) ---------------------------
+@pytest.mark.parametrize('statement, expected', [
+    ('GRANT UPDATE (substitute_teacher_id) ON absences TO sustituye_app', 'UPDATE en absences.substitute_teacher_id'),
+    ('GRANT UPDATE (teacher_id) ON hallway_posts TO sustituye_app', 'UPDATE en hallway_posts.teacher_id'),
+    ('GRANT INSERT ON absences TO sustituye_app', 'INSERT en absences'),
+    ('GRANT DELETE ON absences TO sustituye_app', 'DELETE en absences'),
+    ('GRANT UPDATE ON assignment_statistics TO sustituye_app', 'UPDATE en assignment_statistics'),
+    ('GRANT UPDATE ON record_changes TO sustituye_app', 'UPDATE en record_changes'),
+    ('GRANT UPDATE ON SEQUENCE operations_id_seq TO sustituye_app', 'UPDATE en operations_id_seq'),
+    ('GRANT EXECUTE ON FUNCTION project_assignment() TO PUBLIC', 'EXECUTE en project_assignment()'),  # as pg_restore without privileges leaves it
+    ('GRANT DELETE ON operations TO PUBLIC', 'DELETE en operations'),  # effective, whoever it was granted to
+])
+def test_one_privilege_too_many_of_each_kind_is_refused(clean_db, statement, expected):
+    from .conftest import apply_grants
+    try:
+        with clean_db.begin() as conn: conn.execute(text(statement))
+        problems = problems_for(role_url('sustituye_app'))
+        assert len(problems) == 1 and problems[0].startswith('[5]') and 'le sobran' in problems[0] and expected in problems[0], problems
+    finally:
+        with clean_db.begin() as conn: conn.execute(text(statement.replace('GRANT', 'REVOKE').replace(' TO ', ' FROM ')))
+        apply_grants()
+    assert problems_for(role_url('sustituye_app')) == []
+
+
+def test_a_missing_privilege_is_refused_too(clean_db):
+    from .conftest import apply_grants
+    try:
+        with clean_db.begin() as conn: conn.execute(text('REVOKE SELECT ON v_teacher_load FROM sustituye_app'))
+        problems = problems_for(role_url('sustituye_app'))
+        assert len(problems) == 1 and problems[0].startswith('[5]') and 'le faltan' in problems[0] and 'v_teacher_load' in problems[0], problems
+    finally: apply_grants()
+
+
+def test_the_diagnostics_role_finds_the_same_differences_with_history_check(clean_db):
+    """Design 6.7: the same check is an INTEGRITY check of history_check."""
+    from .conftest import apply_grants
+    def check():
+        return subprocess.run([sys.executable, '-m', 'app.history_check'], cwd=BACKEND_DIR, capture_output=True, text=True, encoding='utf-8', timeout=120,
+                              env={**os.environ, 'DATABASE_URL': role_url('sustituye_diag'), 'PYTHONIOENCODING': 'utf-8'})
+    with clean_db.begin() as conn:
+        conn.execute(text("INSERT INTO academic_years (code, name, starts_on, ends_on, status, is_legacy, activated_at) "
+                          "VALUES ('2026-2027', 'Curso 2026-2027', '2026-09-01', '2027-08-31', 'ACTIVE', false, now())"))
+    assert check().returncode == 0
+    try:
+        with clean_db.begin() as conn: conn.execute(text('GRANT UPDATE (substitute_teacher_id) ON absences TO sustituye_app'))
+        done = check()
+        assert done.returncode == 1 and 'privileges of sustituye_app' in done.stdout and 'absences.substitute_teacher_id' in done.stdout, done.stdout + done.stderr
+    finally:
+        with clean_db.begin() as conn: conn.execute(text('REVOKE UPDATE (substitute_teacher_id) ON absences FROM sustituye_app'))
+        apply_grants()

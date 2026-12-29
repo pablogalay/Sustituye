@@ -170,11 +170,12 @@ def test_export_v2_manifest_structure_and_hashes(identity):
     assert document['sequences'] == []  # SQLite has no sequences; PostgreSQL is covered in tests/integration
 
 
-def test_two_exports_without_writes_have_the_same_hashes(identity):
+def test_two_exports_without_writes_differ_only_in_their_own_record(identity):
     first, second = export_v2(identity), export_v2(identity)
     assert first[0].content != second[0].content  # age encrypts with a fresh key every time
-    assert first[1]['manifest']['sha256'] == second[1]['manifest']['sha256']
-    assert {n: e['sha256'] for n, e in first[1]['manifest']['tables'].items()} == {n: e['sha256'] for n, e in second[1]['manifest']['tables'].items()}
+    one, two = ({n: e['sha256'] for n, e in document['manifest']['tables'].items()} for _, document in (first, second))
+    assert {name for name in one if one[name] != two[name]} == {'operations'}  # the BACKUP_EXPORT of the first (8.6)
+    assert [row['kind'] for row in second[1]['tables']['operations']][-1] == 'BACKUP_EXPORT'
 
 
 def test_export_v2_is_logged_without_personal_data(identity, caplog):
@@ -183,7 +184,7 @@ def test_export_v2_is_logged_without_personal_data(identity, caplog):
     lines = [r.getMessage() for r in caplog.records if r.name == 'sustituye.backup' and r.getMessage().startswith('BACKUP_EXPORT')]
     assert len(lines) == 1
     line = lines[0]
-    assert 'user=admin' in line and f"sha256={document['manifest']['sha256']}" in line and 'teachers=2' in line and 'bytes=' in line
+    assert re.match(r'BACKUP_EXPORT operation=\d+ user=admin ', line) and f"sha256={document['manifest']['sha256']}" in line and 'teachers=2' in line and 'bytes=' in line
     assert 'x.test' not in line and 'Teacher' not in line and 'pbkdf2' not in line and 'admin@' not in line
 
 

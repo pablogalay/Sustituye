@@ -169,9 +169,10 @@ SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND rel
 | Paso 5 | Va en una transacción: corrige la causa y repítelo |
 | Recuentos distintos | No uses la base restaurada. Conserva el volcado y averigua la diferencia |
 | `history_check` con `INTEGRITY FAILURES` | No uses la base. No corrijas datos a mano: conserva la salida y consulta |
-| `history_check` con `DRIFT` | Cambios hechos por la versión actual de la API que aún no pasan al historial. Compáralo con la base original: debe ser igual |
+| `history_check` con `DRIFT` | Los contadores congelados (`assignment_statistics`) no son los de la migración: algo escribió en esa tabla. Compáralo con la base original: debe ser igual |
+| `history_check` con `privileges of sustituye_app` | Falta el paso 5 o hay un permiso añadido a mano: repite el paso 5 |
 | `history_check` con `LEGACY ANOMALIES` | Informativo: anomalías antiguas que se conservan |
-| Autocomprobación de arranque | El mensaje dice qué falta. `[1]` revisión o permisos (pasos 3 y 5); `[2]` atributos del rol (paso 2); `[3]` la URL usa un rol propietario; `[4]` permisos de más (pasos 2 y 5) |
+| Autocomprobación de arranque | El mensaje dice qué falta. `[1]` revisión o permisos (pasos 3 y 5); `[2]` atributos del rol (paso 2); `[3]` la URL usa un rol propietario; `[4]` y `[5]` permisos de más o de menos (pasos 2 y 5) |
 
 Mientras no se complete el paso 7, la aplicación sigue con la base de siempre: abandonar la
 restauración no tiene efecto sobre el servicio.

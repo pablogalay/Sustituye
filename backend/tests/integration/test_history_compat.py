@@ -68,11 +68,14 @@ def test_get_endpoints_keep_their_contract_and_write_nothing(migrated, monkeypat
     for path in ('/availability', '/teachers', '/timeslots', '/admin/email-logs'):
         assert client.get(path, headers=headers).status_code == 200, path
     # Step b10: format 1 is retired (410); the encrypted format 2 export is the GET that must
-    # still answer and write nothing, on the migrated database with history (as sustituye_app).
+    # still answer, on the migrated database with history (as sustituye_app). It writes only its
+    # own operation BACKUP_EXPORT (design 8.6).
+    assert history_state(engine) == before
     assert client.get('/backup/export', headers=headers).status_code == 410
     export = client.get('/backup/export/v2', headers=headers)
     assert export.status_code == 200, export.text
     assert json.loads(pyrage.decrypt(export.content, [key]))['manifest']['tables']['absences']['row_count'] == len(ids['abs'])
+    before[1]['operations'] += 1
     assert history_state(engine) == before
 
 

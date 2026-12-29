@@ -539,6 +539,7 @@ def test_history_check_reports_real_time_overlaps_of_assignments_not_legacy(clea
             f"availability_type,weight,assigned_at,opened_operation_id) "
             f"SELECT a.academic_year_id,'SUBSTITUTION',a.id,a.date,a.timeslot_id,ts.start_time,ts.end_time,:t,:m,{known},:o "
             f"FROM absences a JOIN timeslots ts ON ts.id = a.timeslot_id WHERE a.date = :d", t=t[2], m=mode, o=opened, d=MONDAY)
+    replica('UPDATE absences a SET substitute_teacher_id = d.teacher_id FROM duty_assignments d WHERE d.absence_id = a.id')  # as the projection
     replica(new_absence, d=MONDAY, s=p1, a=t[2], y=year_id, src=source)  # t2 absent in P1 too
     with clean_db.connect() as conn:
         assert one(conn, 'SELECT count(*) FROM duty_assignments WHERE teacher_id = :t', t=t[2]) == 2

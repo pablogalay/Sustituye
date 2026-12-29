@@ -11,14 +11,14 @@ the database it was given and REFUSES TO START (uvicorn exits with a non-zero co
    alter or drop the protected tables.
 4. The role holds TRUNCATE, TRIGGER or REFERENCES on any table in ``public``, CREATE on
    the ``public`` schema, or CREATE / TEMPORARY on the database (design 6.3).
+5. The privileges of the role on the tables, columns, sequences and SECURITY DEFINER
+   functions of ``public`` are not exactly those of ops/roles/grants.sql (design 6.3,
+   ``WRITES`` below). One too many could write the projected columns or erase history; one
+   missing means grants.sql was not run after the last migration or restore.
 6. ``session_replication_role`` is not ``origin`` (triggers would not fire).
 7. Only with SUSTITUYE_ENV=production: ``JWT_SECRET`` is missing, is one of the public
    placeholders of this repository or is shorter than 32 characters (D-JWT): anyone could
    sign administrator tokens.
-
-Check 5 of 6.7 (UPDATE privilege on the projected columns) belongs to the final 1C
-privilege model and is deferred to Phase 1C.2, together with the withdrawal of the
-definitive grants (ops/roles/grants.sql).
 
 Checks 1 to 6 run for EVERY PostgreSQL connection, whatever SUSTITUYE_ENV says (stricter
 than 6.7, which only required them in production): a developer runs the API with the
@@ -131,6 +131,71 @@ ORDER BY 1
 """
 
 
+# Check 5: everything the application role may write (design 6.3), as ops/roles/grants.sql
+# grants it. {table: {privilege: None for the whole table, or its columns}}. SELECT is held on
+# every table and view; whatever is not here is not held.
+WRITES = {
+    'teachers': {'INSERT': None, 'UPDATE': None, 'DELETE': None},
+    'class_groups': {'INSERT': None, 'UPDATE': None},
+    'classrooms': {'INSERT': None, 'UPDATE': None},
+    'timeslots': {'UPDATE': None},
+    'availability': {'INSERT': None, 'UPDATE': None, 'DELETE': None},
+    'absences': {
+        'INSERT': {'date', 'timeslot_id', 'absent_teacher_id', 'class_group_id', 'classroom_id', 'task_left', 'observations', 'created_at',
+                   'status', 'source', 'external_ref', 'created_operation_id', 'replaces_absence_id'},
+        'UPDATE': {'date', 'timeslot_id', 'absent_teacher_id', 'class_group_id', 'classroom_id', 'task_left', 'observations',
+                   'status', 'cancelled_operation_id'}},
+    'hallway_posts': {'INSERT': {'date', 'timeslot_id', 'post', 'status', 'source', 'generated_operation_id', 'generated_at'},
+                      'UPDATE': {'status'}},
+    'operations': {'INSERT': None},
+    'record_changes': {'INSERT': None},
+    'load_adjustments': {'INSERT': None},
+    'duty_assignments': {'INSERT': None, 'UPDATE': None},
+    'academic_years': {'UPDATE': None},
+    'email_logs': {'INSERT': None},
+    'idempotency_keys': {'INSERT': None, 'UPDATE': None, 'DELETE': None},
+}
+
+# One row per privilege held (effective: whatever way it was obtained). Column '' = whole table.
+HELD_SQL = """
+SELECT c.relname, p.privilege, '' AS column_name
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS p(privilege)
+ WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm') AND has_table_privilege(CAST(:role AS name), c.oid, p.privilege)
+UNION ALL
+SELECT c.relname, p.privilege, a.attname
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped,
+       unnest(ARRAY['INSERT', 'UPDATE']) AS p(privilege)
+ WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm') AND NOT has_table_privilege(CAST(:role AS name), c.oid, p.privilege)
+   AND has_column_privilege(CAST(:role AS name), c.oid, a.attnum, p.privilege)
+UNION ALL
+SELECT c.relname, p.privilege, ''
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS p(privilege)
+ WHERE n.nspname = 'public' AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(CAST(:role AS name), c.oid, p.privilege) ELSE false END
+UNION ALL
+SELECT p.proname || '()', 'EXECUTE', '' FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'public' AND p.prosecdef AND has_function_privilege(CAST(:role AS name), p.oid, 'EXECUTE')
+"""
+
+OBJECTS_SQL = """
+SELECT c.relname, c.relkind = 'S' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+"""
+
+
+def privilege_differences(connection, role: str | None = None) -> tuple[list[str], list[str]]:
+    """(held but not in the design, in the design but not held) by ``role``, or by the connected one."""
+    expected = set()
+    for name, is_sequence in connection.execute(text(OBJECTS_SQL)):
+        expected |= {(name, p, '') for p in (('USAGE', 'SELECT') if is_sequence else ('SELECT',))}
+    for table, writes in WRITES.items():
+        for privilege, columns in writes.items():
+            expected |= {(table, privilege, column) for column in (columns or ('',))}
+    held = {tuple(row) for row in connection.execute(text(HELD_SQL), {'role': role or connection.execute(text('SELECT current_user')).scalar_one()})}
+    def describe(rows): return [f'{privilege} en {name}{"." + column if column else ""}' for name, privilege, column in sorted(rows)]
+    # A privilege on the whole table covers those of its columns: too many, not one missing.
+    return describe(held - expected), describe(row for row in expected - held if (*row[:2], '') not in held)
+
+
 def _role_problems(connection) -> list[str]:
     problems = []
     role = connection.execute(text(ROLE_SQL)).one()
@@ -151,6 +216,12 @@ def _role_problems(connection) -> list[str]:
     if privileges:
         sample = '; '.join(privileges[:10]) + (f' y {len(privileges) - 10} más' if len(privileges) > 10 else '')
         problems.append(f'[4] El rol {role.rolname} tiene privilegios que el rol de aplicación no debe tener: {sample}.')
+    # An owner or a superuser holds everything: already reported above, in fewer words.
+    if not (role.rolsuper or owned):
+        for title, rows in zip(('le sobran', 'le faltan'), privilege_differences(connection)):
+            if rows:
+                sample = ', '.join(rows[:10]) + (f' y {len(rows) - 10} más' if len(rows) > 10 else '')
+                problems.append(f'[5] Al rol {role.rolname} {title} privilegios: {sample}. Aplique ops/roles/grants.sql con el rol de migraciones.')
     replication_role = connection.execute(text("SELECT current_setting('session_replication_role')")).scalar_one()
     if replication_role != 'origin':
         problems.append(f'[6] session_replication_role = {replication_role}: los triggers de protección no se ejecutarían.')

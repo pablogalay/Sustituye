@@ -190,3 +190,32 @@ def test_a_failure_halfway_leaves_nothing(clean_db, pg_sessionmaker):
     with clean_db.connect() as conn:
         assert [tuple(r) for r in conn.execute(text('SELECT teacher_id, status FROM duty_assignments'))] == [(t[1], 'ASSIGNED')]
         assert substitute(conn, first.id) == t[1] and one(conn, 'SELECT count(*) FROM operations') == before and divergent(conn) == []
+
+
+# ------------------------------------------------------------------ history_check (J6)
+def integrity(engine):
+    from app.history_check import run
+    with engine.connect() as conn: return run(conn)
+
+
+@pytest.mark.parametrize('damage, check', [
+    ('UPDATE absences SET substitute_teacher_id = NULL WHERE substitute_teacher_id IS NOT NULL', 'the old column of every need'),
+    ('UPDATE absences SET source = NULL', 'every need has a source'),
+    ("INSERT INTO operations (kind, actor_type) VALUES ('ABSENCE_UPDATE', 'SYSTEM')", 'every operation has an effect'),
+])
+def test_history_check_finds_each_damage_of_1c2(clean_db, pg_sessionmaker, damage, check):
+    from .conftest import admin_engine
+    from .helpers import seed_school
+    slots, teachers = seed_school(pg_sessionmaker)
+    with clean_db.begin() as conn:
+        assign(conn, operation(conn), teachers[1], absence_id=absence(conn, MONDAY, slots['Monday'], teachers[0]))
+        conn.execute(text("INSERT INTO operations (kind, actor_type) VALUES ('BACKUP_EXPORT', 'SYSTEM')"))  # the declared exception
+    failures, drift = integrity(clean_db)
+    assert failures == {} and drift == {}
+    with admin_engine().begin() as conn:  # no trigger: only the bootstrap superuser, in the test database
+        conn.execute(text('SET LOCAL session_replication_role = replica'))
+        if 'SET source' in damage: conn.execute(text('ALTER TABLE absences DROP CONSTRAINT IF EXISTS ck_absences_source_present'))
+        conn.execute(text(damage))
+        failures, _ = __import__('app.history_check', fromlist=['run']).run(conn)
+        conn.rollback()
+    assert [name for name in failures if name.startswith(check)] and len(failures) == 1, failures

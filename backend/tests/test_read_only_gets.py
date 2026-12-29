@@ -12,7 +12,7 @@ from datetime import date, time, timedelta
 import pyrage
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -72,6 +72,7 @@ with TestingSessionLocal() as _db:
 
 def _snapshot():
     with TestingSessionLocal() as db:
+        db.execute(text("DELETE FROM operations WHERE kind = 'BACKUP_EXPORT'"))  # rolled back: only this reading ignores them
         return {table.name: sorted(tuple(row) for row in db.execute(select(table)).all()) for table in Base.metadata.sorted_tables}
 
 
@@ -99,7 +100,8 @@ def test_every_get_route_of_the_app_is_covered():
 
 
 # Format 1 export is retired (step b10): 410 for an administrator. Format 2 is a real export
-# here (a recipient key is configured), so it is checked as a read like every other GET.
+# here (a recipient key is configured): the only GET that writes, one operation BACKUP_EXPORT
+# with every other table untouched (design 8.6).
 EXPECTED_STATUS = {'/backup/export': (410, 403)}
 
 

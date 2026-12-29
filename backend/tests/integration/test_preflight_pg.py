@@ -343,7 +343,7 @@ def test_a_clean_migrated_copy_gives_0(migrated, run):
     add_posts(migrated, 'LEGACY', 'GROUND', 'FIRST')  # a LEGACY overlap does not block
     report = run('POST', code=0)
     assert {c: report['by_code'][c]['status'] for c in POST_CODES} == dict.fromkeys(POST_CODES, 'CORRECTO')
-    assert '1C.2' in report['by_code']['E-14']['data']['aviso'] and report['by_code']['L-01']['status'] == 'NO_EVALUADO'
+    assert report['by_code']['E-14']['data'] == {'problemas': []} and report['by_code']['L-01']['status'] == 'NO_EVALUADO'
 
 
 def test_e12_a_real_overlap_with_records_that_are_not_legacy(migrated, run):
@@ -404,7 +404,8 @@ def test_e03_objects_and_privileges_of_the_migrations_role(migrated, run):
     finally:
         database_create(True)
         with admin_engine().begin() as conn: conn.execute(text('DROP TABLE public.not_transferred'))
-    assert report['detected'] == {'E-03'}
+    # the application cannot read it either: grants.sql is run after every new object
+    assert report['detected'] == {'E-03', 'E-14'} and 'SELECT en not_transferred' in report['by_code']['E-14']['data']['problemas'][0]
     assert report['by_code']['E-03']['ids'] == ['relation not_transferred'] and report['by_code']['E-03']['count'] == 2
     assert report['database_fingerprint']['rows']['not_transferred'] == 'sin permiso de lectura'  # and it does not stop the report
 

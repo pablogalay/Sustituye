@@ -171,7 +171,16 @@ def test_b06_a_format_1_file_is_incomplete_and_invalid(tmp_path, capsys):
 
 
 # ------------------------------------------------------------------ history invariants
-def test_projection_different_from_the_live_assignment_is_only_a_warning(document, tmp_path, capsys):
+def test_projection_different_from_the_live_assignment_is_invalid_since_015(document):
+    document['manifest']['alembic_revision'] = '015_projection_and_ledgers'
+    document['tables']['absences'][0]['substitute_teacher_id'] = 1
+    rehash(document)
+    assert verify_document(document).codes == {'V-PROJECTION'}
+
+
+@pytest.mark.parametrize('revision', ['014_assignment_intervals', None])
+def test_before_015_it_is_only_a_warning(document, tmp_path, capsys, revision):
+    document['manifest']['alembic_revision'] = revision
     document['tables']['absences'][0]['substitute_teacher_id'] = 1
     rehash(document)
     report = verify_document(document)

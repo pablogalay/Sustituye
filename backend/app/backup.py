@@ -87,7 +87,9 @@ def export_database_v2(request: Request, db: Session = Depends(get_db)):
         body = backup_v2.encrypt(export.plaintext, recipient)
     except backup_v2.BackupExportError as error:
         return JSONResponse(status_code=error.status, content={'detail': error.detail, 'code': error.code})
-    backup_v2.log_export(current_user(request), export.manifest, len(body))
+    user = current_user(request)
+    operation = backup_v2.record_export(db, user)  # after the snapshot, in another transaction (8.6)
+    backup_v2.log_export(user, export.manifest, len(body), operation)
     filename = backup_v2.filename(export.manifest)
     return Response(content=body, media_type=backup_v2.MEDIA_TYPE, headers={'Content-Disposition': f'attachment; filename="{filename}"'})
 

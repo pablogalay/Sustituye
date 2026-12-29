@@ -13,7 +13,9 @@
 * Encryption (D-22 a, Q1): always, with age (X25519) for the public key in BACKUP_RECIPIENT.
   Without a valid recipient nothing is read and the answer is 503 BACKUP_RECIPIENT_MISSING:
   the backup is never served in clear.
-* Record (Q4): one line in the application log (BACKUP_EXPORT); no table is written.
+* Record (8.6): an operation BACKUP_EXPORT, in a transaction of its own once the snapshot is
+  closed and the file encrypted, and one line in the application log with its id. If the
+  operation cannot be written the file is not delivered. An export never contains itself.
 
 The canonical form and the hash rules are in app/backup_format.py.
 """
@@ -28,6 +30,7 @@ from sqlalchemy.orm import Session
 from .backup_format import (EXPORT_TABLES, FORMAT, FORMAT_VERSION, NOT_EXPORTED_AS_DATA, TIMEZONE, canonical_dumps,
                             canonical_value, global_sha256, sha256_of)
 from .core.clock import now_utc
+from .services.operations import Recorder, actor_of
 
 log = logging.getLogger('sustituye.backup')
 
@@ -189,9 +192,15 @@ def filename(manifest: dict) -> str:
     return f"sustituye-backup-v2-{stamp}-{manifest['alembic_revision'] or 'sin-revision'}.json.age"
 
 
-def log_export(user: dict, manifest: dict, size: int) -> None:
-    """Q4: the record of the export is this line of the application log (no table written).
-    Internal ids, counts and hashes only: no personal data."""
+def record_export(db: Session, user: dict) -> int:
+    """The operation BACKUP_EXPORT (design 8.6), committed on its own. Returns its id."""
+    operation = Recorder(db, 'BACKUP_EXPORT', actor_of(user)).id
+    db.commit()
+    return operation
+
+
+def log_export(user: dict, manifest: dict, size: int, operation: int) -> None:
+    """The line of the application log. Internal ids, counts and hashes only: no personal data."""
     who = f"teacher:{user['teacher_id']}" if user.get('teacher_id') is not None else str(user.get('role') or 'unknown')
     counts = ','.join(f"{name}={entry['row_count']}" for name, entry in manifest['tables'].items())
-    log.info('BACKUP_EXPORT user=%s revision=%s rows=%s sha256=%s bytes=%d', who, manifest['alembic_revision'], counts, manifest['sha256'], size)
+    log.info('BACKUP_EXPORT operation=%d user=%s revision=%s rows=%s sha256=%s bytes=%d', operation, who, manifest['alembic_revision'], counts, manifest['sha256'], size)
