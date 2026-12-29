@@ -1,5 +1,6 @@
 """Service ``commitments`` (Phase 1C.2, design 2.1 to 2.4) on SQLite, where the projection of
-the old columns is done in Python. The same service on PostgreSQL: test_commitments_pg.py."""
+the old columns is done in Python. The same service on PostgreSQL:
+integration/test_projection_pg.py, test_history_compat.py and test_writes_concurrency_pg.py."""
 import os
 os.environ.setdefault('JWT_SECRET', 'test-secret')
 

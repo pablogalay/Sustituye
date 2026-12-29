@@ -178,6 +178,21 @@ def test_projection_different_from_the_live_assignment_is_invalid_since_015(docu
     assert verify_document(document).codes == {'V-PROJECTION'}
 
 
+def test_h06_a_weight_that_is_not_the_one_of_the_live_assignment_is_invalid(document):
+    document['manifest']['alembic_revision'] = '015_projection_and_ledgers'
+    live = document['tables']['duty_assignments'][0]
+    post = {'id': 9, 'date': live['session_date'], 'timeslot_id': 1, 'post': 'GROUND', 'teacher_id': 1, 'weight': 1.5,
+            'academic_year_id': document['tables']['absences'][0]['academic_year_id'], 'status': 'ACTIVE', 'source': 'GENERATED'}
+    held = {**live, 'id': 99, 'activity_type': 'HALLWAY', 'absence_id': None, 'hallway_post_id': 9, 'teacher_id': 1, 'weight': 1.5}
+    document['tables']['hallway_posts'].append(post); document['tables']['duty_assignments'].append(held)
+    rehash(document)
+    assert 'V-PROJECTION' not in verify_document(document).codes
+    post['weight'] = 2.0; rehash(document)
+    assert 'V-PROJECTION' in verify_document(document).codes
+    held['weight'] = None; rehash(document)  # unknown, as in the old history
+    assert 'V-PROJECTION' not in verify_document(document).codes
+
+
 @pytest.mark.parametrize('revision', ['014_assignment_intervals', None])
 def test_before_015_it_is_only_a_warning(document, tmp_path, capsys, revision):
     document['manifest']['alembic_revision'] = revision

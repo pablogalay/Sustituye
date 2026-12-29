@@ -193,12 +193,17 @@ def test_a_teacher_with_pending_duties_cannot_be_deactivated(client, admin, sess
 
 
 def test_the_substitution_of_an_ended_session_cannot_be_undone(client, admin, sessions, monkeypatch):
-    """Design 7.6: only the corrections of an administrator (1C.3) change what already happened."""
+    """Design 7.6: only the corrections of an administrator (1C.3) change what already happened:
+    neither cancelling, nor another substitute, nor none."""
     available(sessions, 2)
     absence_id = register(client, admin).json()['id']
     monkeypatch.setattr('app.services.sessions.now_utc', lambda: datetime(2099, 9, 7, 12, tzinfo=timezone.utc))
     last = history(sessions)[0][-1][0]
     assert client.delete(f'/absences/{absence_id}', headers=admin).status_code == 409
+    body = {'date': DAY, 'timeslot_id': 1, 'class_group': 'G', 'classroom': 'R', 'task_left': 'x'}
+    for substitute in (3, None):
+        refused = client.put(f'/absences/{absence_id}', headers=admin, json={**body, 'substitute_id': substitute})
+        assert (refused.status_code, refused.json()['code']) == (422, 'reason_required')
     assert history(sessions, last) == ([], [])
 
 

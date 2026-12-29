@@ -117,7 +117,7 @@ def test_host_with_its_own_secrets_and_nothing_pending_gives_0(host):
     ('JWT_SECRET', '', 'ausente'), ('JWT_SECRET', 'change-this-secret-in-production', 'por defecto'),
     ('JWT_SECRET', ' Replace-With-A-Long-Random-Secret ', 'por defecto'), ('JWT_SECRET', 'short-value', 'menos de 32 caracteres'),
     ('SYNC_TRIGGER_TOKEN', 'change-this-token-in-production', 'por defecto'), ('SYNC_TRIGGER_TOKEN', 'replace-with-a-long-random-secret', 'por defecto'),
-    ('SYNC_TRIGGER_TOKEN', '', 'ausente'), ('SYNC_API_TOKEN', '', 'ausente'), ('SYNC_API_TOKEN', 'replace-with-a-long-random-secret', 'por defecto'), ('ADMIN_PASSWORD', 'admin123', 'por defecto'), ('ADMIN_PASSWORD', ' ', 'ausente')])
+    ('SYNC_TRIGGER_TOKEN', '', 'ausente'), ('SYNC_TRIGGER_TOKEN', 'x' * 31, 'menos de 32 caracteres'), ('SYNC_API_TOKEN', 'x' * 31, 'menos de 32 caracteres'), ('SYNC_API_TOKEN', '', 'ausente'), ('SYNC_API_TOKEN', 'replace-with-a-long-random-secret', 'por defecto'), ('ADMIN_PASSWORD', 'admin123', 'por defecto'), ('ADMIN_PASSWORD', ' ', 'ausente')])
 def test_e15_default_or_missing_secrets_block_without_showing_the_value(host, name, value, state):
     code, checks, _ = host({**GOOD, name: value})
     assert code == 2 and checks['E-15']['ids'] == [name] and checks['E-15']['data'][name].startswith(state)

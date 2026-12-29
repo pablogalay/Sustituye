@@ -149,15 +149,12 @@ def test_c01_two_conflicting_assignments_committed_together_one_gets_23p01(clean
             needs.append([first, second])
     for k, day in enumerate(days):
         if k % 2: needs[k][1] = incoherent_absence(day, odd, t[1])
-    mechanisms = set()
     for k, (first, second) in enumerate(needs):
         results = race(clean_db, *(lambda c, n=n: assign(c, operation(c), t[2], **n) for n in ({'absence_id': first}, {'post_id' if k % 2 == 0 else 'absence_id': second})),
                        lock=(days[k], p1) if writer == 'application' else None)
-        sqlstate, constraint, _ = one_committed_one_refused(results, ANY_MECHANISM if k % 2 == 0 else ANY_MECHANISM - {'ex_duty_assignments_teacher_session'},
-                                                            deadlock_allowed=writer == 'direct_sql')
-        mechanisms.add(constraint if sqlstate == CONFLICT else sqlstate)
+        one_committed_one_refused(results, ANY_MECHANISM if k % 2 == 0 else ANY_MECHANISM - {'ex_duty_assignments_teacher_session'},
+                                  deadlock_allowed=writer == 'direct_sql')
     assert occupied(clean_db, t[2]) == {day: 1 for day in days}
-    assert mechanisms <= ANY_MECHANISM | ({DEADLOCK} if writer == 'direct_sql' else set()), mechanisms
 
 
 # ------------------------------------------------------------------ C-02
@@ -338,8 +335,8 @@ def test_d04_relocating_a_teacher_checks_the_new_assignment_against_the_rest(cle
 
 def test_d05_repeated_events_of_one_row_give_the_same_result(clean_db):
     """An absence updated several times in one transaction queues one deferred event per
-    statement: with a conflict all of them refuse (one 23P01, nothing kept); without one, the
-    repeated checks are idempotent and the COMMIT succeeds."""
+    statement: with a conflict the COMMIT is refused (the first error ends it, so only one 23P01
+    is seen) and nothing is kept; without one, the repeated checks pass and it succeeds."""
     (p1, p2), t = school(clean_db)
     with clean_db.begin() as conn:
         assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))

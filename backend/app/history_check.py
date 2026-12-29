@@ -57,6 +57,11 @@ INTEGRITY = {
         UNION ALL SELECT 'hallway_post', h.id, h.teacher_id, d.teacher_id
         FROM hallway_posts h LEFT JOIN duty_assignments d ON d.hallway_post_id = h.id AND d.status IN ('ASSIGNED','COMPLETED')
         WHERE h.teacher_id IS DISTINCT FROM d.teacher_id""",
+    # H-06. The weight of a record of the old history may be unknown (NULL): the column keeps its own.
+    'the weight of every corridor post is the one of its live assignment (projection)': """
+        SELECT h.id, h.weight AS projected, d.weight AS live FROM hallway_posts h
+        JOIN duty_assignments d ON d.hallway_post_id = h.id AND d.status IN ('ASSIGNED','COMPLETED')
+        WHERE d.weight IS NOT NULL AND h.weight IS DISTINCT FROM d.weight""",
     'every need has a source': """
         SELECT 'absence' AS kind, id, date FROM absences WHERE source IS NULL
         UNION ALL SELECT 'hallway_post', id, date FROM hallway_posts WHERE source IS NULL""",

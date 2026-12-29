@@ -378,6 +378,11 @@ def _check_history(tables, report, projected: bool) -> None:
                 detail = f"{table}[id={row['id']}]: {column} is not the live assignment"
                 if projected: report.error('V-PROJECTION', detail)
                 else: report.warn('W-PROJECTION', detail + ' (exported before revision 015)')
+    corridor = {row['id']: row for row in tables.get('hallway_posts', [])}
+    for a in live:  # H-06; the weight of a record of the old history may be unknown (null)
+        row = corridor.get(a.get('hallway_post_id'))
+        if projected and row is not None and a.get('weight') is not None and row.get('weight') != a['weight']:
+            report.error('V-PROJECTION', f"hallway_posts[id={row['id']}]: weight is not the one of the live assignment")
 
 
 def _check_sequences(document, report) -> None:

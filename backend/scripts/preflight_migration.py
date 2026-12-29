@@ -40,6 +40,7 @@ from sqlalchemy.engine import make_url  # noqa: E402
 
 from app.core.startup_checks import (EXPECTED_ALEMBIC_REVISION, KNOWN_JWT_SECRETS, MIN_JWT_SECRET_LENGTH,  # noqa: E402
                                      collect_problems)
+from app.auth import MIN_SYNC_API_TOKEN_LENGTH  # noqa: E402
 from app.core.temporal import assignment_queries, temporal_queries  # noqa: E402
 from app.history_rehearsal import (ACCEPTED_START_REVISIONS, BLOCKING, SQL_AFTER_ACTIVE_YEAR, SQL_DOUBLE_COMMITMENT,  # noqa: E402
                                    SQL_DUPLICATED_ABSENCES, SQL_SELF_SUBSTITUTION, WARNINGS)
@@ -59,6 +60,8 @@ SEVERITY = {'E': ('Bloqueante', EXIT_BLOCKING), 'M': ('Intervención manual', EX
 LOWER = 'posible corrección manual; revisar'
 
 # Values published in this repository (docker-compose.yml, .env.example, sync/README.md).
+# O-2: nobody types these two; the API refuses a SYNC_API_TOKEN under this length (app/auth.py).
+SERVICE_TOKENS, MIN_TOKEN_LENGTH = ('SYNC_TRIGGER_TOKEN', 'SYNC_API_TOKEN'), MIN_SYNC_API_TOKEN_LENGTH
 PUBLIC_VALUES = {
     'SYNC_TRIGGER_TOKEN': frozenset({'change-this-token-in-production', 'replace-with-a-long-random-secret', 'un-secreto-largo-y-aleatorio'}),
     'SYNC_API_TOKEN': frozenset({'replace-with-a-long-random-secret'}),  # Phase 1C.3 (D-17)
@@ -192,7 +195,8 @@ def secret_states(environ) -> dict[str, str]:
     for name, public in PUBLIC_VALUES.items():
         value = (environ.get(name) or '').strip()
         # docker-compose.yml applies the default value to a missing or empty variable.
-        states[name] = 'ausente (Compose aplica el valor por defecto)' if not value else 'por defecto' if value.lower() in public else 'propio'
+        states[name] = ('ausente (Compose aplica el valor por defecto)' if not value else 'por defecto' if value.lower() in public
+                        else f'menos de {MIN_TOKEN_LENGTH} caracteres' if name in SERVICE_TOKENS and len(value) < MIN_TOKEN_LENGTH else 'propio')
     return states
 
 

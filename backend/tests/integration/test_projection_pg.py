@@ -11,7 +11,7 @@ from app.models import Absence, DutyAssignment, HallwayDuty
 from app.services.locking import lock_loads
 from app.services import commitments
 from app.services.operations import SYSTEM, Actor, Recorder
-from .conftest import run_alembic
+from .conftest import admin_engine, run_alembic
 from .history_helpers import absence, assign, close, one, operation, post
 from .test_history_backfill import FUTURE
 from .test_intervals_pg import MONDAY, PAST_MONDAY, legacy_school, school  # noqa: F401  (fixture)
@@ -20,7 +20,9 @@ DIVERGENT = """
 SELECT 'absences', a.id FROM absences a WHERE a.substitute_teacher_id IS DISTINCT FROM
     (SELECT d.teacher_id FROM duty_assignments d WHERE d.absence_id = a.id AND d.status IN ('ASSIGNED','COMPLETED'))
 UNION ALL SELECT 'hallway_posts', h.id FROM hallway_posts h WHERE h.teacher_id IS DISTINCT FROM
-    (SELECT d.teacher_id FROM duty_assignments d WHERE d.hallway_post_id = h.id AND d.status IN ('ASSIGNED','COMPLETED'))"""
+    (SELECT d.teacher_id FROM duty_assignments d WHERE d.hallway_post_id = h.id AND d.status IN ('ASSIGNED','COMPLETED'))
+UNION ALL SELECT 'weight', h.id FROM hallway_posts h JOIN duty_assignments d ON d.hallway_post_id = h.id AND d.status IN ('ASSIGNED','COMPLETED')
+    WHERE d.weight IS NOT NULL AND h.weight IS DISTINCT FROM d.weight"""
 
 
 def divergent(conn): return conn.execute(text(DIVERGENT)).all()
@@ -86,6 +88,22 @@ def test_the_projection_converges_after_a_correction(clean_db):
             for assignment in held.values(): close(conn, assignment, 'COMPLETED', op, evidence='SESSION_ENDED')
         with clean_db.connect() as conn:
             assert divergent(conn) == [] and substitute(conn, need) == who and corridor(conn, row) == (guard, weight)
+
+
+def test_h06_the_checks_see_a_weight_that_is_not_the_one_of_the_assignment(clean_db):
+    """Written as no role can: without triggers, by the bootstrap superuser."""
+    from app.history_check import run
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        row = post(conn, MONDAY, p1)
+        assign(conn, operation(conn), t[1], post_id=row, weight=1.5)
+    named = 'the weight of every corridor post is the one of its live assignment (projection)'
+    with clean_db.connect() as conn: assert named not in run(conn)[0] and divergent(conn) == []
+    with admin_engine().begin() as conn:
+        conn.execute(text('SET LOCAL session_replication_role = replica'))
+        conn.execute(text('UPDATE hallway_posts SET weight = 2 WHERE id = :i'), {'i': row})
+    with clean_db.connect() as conn:
+        assert [tuple(r) for r in run(conn)[0][named]] == [(row, 2.0, 1.5)] and divergent(conn) == [('weight', row)]
 
 
 def test_the_projection_never_writes_the_columns_that_define_a_need(clean_db):
