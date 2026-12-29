@@ -16,6 +16,7 @@ from app.auth import hash_password
 from app.database import Base, get_db
 from app.main import app
 from app.models import Absence, Availability, DutyAssignment, HallwayDuty, Operation, RecordChange, Teacher, TimeSlot
+from app.services.load import all_loads
 from sqlite_school import cover, open_year, recorder
 
 DAY = '2099-09-07'  # a Monday
@@ -305,4 +306,108 @@ def test_a_teacher_cannot_cancel_the_absence_of_another_one(client, admin, sessi
     absence_id = register(client, admin, teacher=2).json()['id']
     before = stored(sessions)
     assert client.delete(f'/absences/{absence_id}', headers=login(client, 'hist1@x.test', 'password123')).status_code == 403
+    assert stored(sessions) == before
+
+
+# ------------------------------------------------------------------ corrections (D-03, D-05)
+
+def edited(**changes):
+    return {'date': DAY, 'timeslot_id': 1, 'class_group': 'G', 'classroom': 'R', 'task_left': 'x', 'observations': None, 'substitute_id': None, **changes}
+
+
+def test_moving_an_absence_cancels_it_and_registers_a_linked_one(client, admin, sessions):
+    absence_id = register(client, admin).json()['id']
+    client.patch(f'/absences/{absence_id}/force-assign', headers=admin, json={'substitute_id': 2})
+    last = history(sessions)[0][-1][0]
+    moved = client.put(f'/absences/{absence_id}', headers=admin, json=edited(date='2099-09-14', substitute_id=2))
+    assert moved.status_code == 200 and moved.json()['id'] != absence_id
+    (operation,), changes = history(sessions, last)
+    assert operation[1:3] == ('ABSENCE_CORRECT', 'ADMIN')
+    assert [c for c in changes if c[0] == 'ABSENCE'] == [('ABSENCE', absence_id, 'CORRECT'), ('ABSENCE', moved.json()['id'], 'CORRECT')]
+    with sessions() as db:
+        old, new = db.get(Absence, absence_id), db.get(Absence, moved.json()['id'])
+        assert (old.status, old.substitute_teacher_id, old.cancelled_operation_id) == ('CANCELLED', None, operation[0])
+        assert (new.status, new.replaces_absence_id, new.created_operation_id, str(new.date)) == ('ACTIVE', absence_id, operation[0], '2099-09-14')
+    assert assignments(sessions, absence_id=absence_id) == [(2, 'CANCELLED', 'MANUAL', 'NEED_CANCELLED', False)]
+    assert assignments(sessions, absence_id=new.id) == [(2, 'ASSIGNED', 'MANUAL', None, False)]
+    assert client.put(f'/absences/{absence_id}', headers=admin, json=edited(date='2099-09-21')).json()['code'] == 'absence_cancelled'
+
+
+def test_moving_an_absence_releases_what_its_teacher_covered_in_the_new_session(client, admin, sessions):
+    """As a new absence does (2.3): the duty goes to somebody else."""
+    moving = register(client, admin, teacher=2).json()['id']
+    covered = register(client, admin, teacher=1, day='2099-09-14').json()['id']
+    client.patch(f'/absences/{covered}/force-assign', headers=admin, json={'substitute_id': 2})
+    available(sessions, 3)
+    assert client.put(f'/absences/{moving}', headers=admin, json=edited(date='2099-09-14')).status_code == 200
+    assert assignments(sessions, absence_id=covered) == [(2, 'RELEASED', 'MANUAL', 'TEACHER_ABSENT', False), (3, 'ASSIGNED', 'CASCADE', None, True)]
+
+
+@pytest.mark.parametrize('change, status', [({'substitute_id': 3}, 'ANNULLED'), ({'date': '2099-09-14'}, 'ANNULLED')], ids=['substitute', 'date'])
+def test_correcting_an_ended_session_needs_a_reason_and_annuls(client, admin, sessions, monkeypatch, change, status):
+    absence_id = register(client, admin).json()['id']
+    client.patch(f'/absences/{absence_id}/force-assign', headers=admin, json={'substitute_id': 2})
+    after_the_session(monkeypatch)
+    before, last = stored(sessions), history(sessions)[0][-1][0]
+    for reason in (None, '   '):
+        refused = client.put(f'/absences/{absence_id}', headers=admin, json=edited(**change, reason=reason))
+        assert refused.status_code == 422 and stored(sessions) == before
+    assert client.put(f'/absences/{absence_id}', headers=admin, json=edited(**change)).json()['code'] == 'reason_required'
+    response = client.put(f'/absences/{absence_id}', headers=admin, json=edited(**change, reason='No fue así'))
+    assert response.status_code == 200, response.text
+    with sessions() as db:
+        (operation,) = db.scalars(select(Operation).where(Operation.id > last)).all()
+        assert (operation.kind, operation.actor_type, operation.reason) == ('CORRECTION', 'ADMIN', 'No fue así')
+        first, *others = db.scalars(select(DutyAssignment).where(DutyAssignment.absence_id == absence_id).order_by(DutyAssignment.id)).all()
+        assert (first.status, first.annulled_reason, first.annulled_operation_id, first.closed_operation_id) == (status, 'RECORD_ERROR', operation.id, operation.id)
+        assert [(a.teacher_id, a.mode, a.replaces_assignment_id) for a in others] == ([(3, 'CORRECTION', first.id)] if 'substitute_id' in change else [])
+        load = {r.teacher_id: r.load for r in all_loads(db) if r.activity_type == 'SUBSTITUTION'}
+        assert load == ({3: 1.0} if 'substitute_id' in change else {})
+
+
+def test_force_assign_twice_is_one_assignment_and_an_ended_session_needs_a_reason(client, admin, sessions, monkeypatch):
+    absence_id = register(client, admin).json()['id']
+    url, sent = f'/absences/{absence_id}/force-assign', []
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, who: sent.append(who))
+    after_the_session(monkeypatch)
+    assert client.patch(url, headers=admin, json={'substitute_id': 2}).json()['code'] == 'reason_required'
+    for _ in range(2): assert client.patch(url, headers=admin, json={'substitute_id': 2, 'reason': 'La cubrió'}).json()['substitute_teacher_id'] == 2
+    assert assignments(sessions, absence_id=absence_id) == [(2, 'ASSIGNED', 'CORRECTION', None, False)] and sent == [2]
+    assert client.patch(url, headers=admin, json={'substitute_id': 3, 'reason': 'x'}).status_code == 400
+
+
+def test_annulling_a_duty_nobody_did_and_then_recording_the_absence(client, admin, sessions, monkeypatch):
+    """How an administrator resolves a refusal of D-19."""
+    available(sessions, 2)
+    covered = register(client, admin).json()['id']
+    with sessions() as db: duty = db.scalar(select(DutyAssignment.id).where(DutyAssignment.absence_id == covered))
+    body = {'annulled_reason': 'NOT_PERFORMED', 'reason': 'También estaba ausente'}
+    early = client.post(f'/assignments/{duty}/annul', headers=admin, json=body)
+    assert (early.status_code, early.json()['code']) == (409, 'session_not_ended')
+    after_the_session(monkeypatch)
+    refused = register(client, admin, teacher=2)
+    assert refused.status_code == 409 and duty in refused.json()['assignment_ids']
+    for wrong in ({**body, 'reason': ' '}, {**body, 'annulled_reason': 'OTHER'}, {'annulled_reason': 'NOT_PERFORMED'}):
+        assert client.post(f'/assignments/{duty}/annul', headers=admin, json=wrong).status_code == 422
+    assert client.post(f'/assignments/{duty}/annul', headers=login(client, 'hist1@x.test', 'password123'), json=body).status_code == 403
+    assert client.post('/assignments/999/annul', headers=admin, json=body).status_code == 404
+    before = stored(sessions)
+    for _ in range(2): assert client.post(f'/assignments/{duty}/annul', headers=admin, json=body).status_code == 204
+    assert stored(sessions) == [before[0], before[1], before[2] + 1, before[3]]  # once
+    assert register(client, admin, teacher=2).status_code == 201
+
+
+def test_moving_an_absence_checks_the_kept_substitute_in_the_new_session(client, admin, sessions):
+    """The substitute stays, but on the new date they have a duty that overlaps in real time."""
+    with sessions() as db:
+        slot = db.get(TimeSlot, 1)
+        other = TimeSlot(weekday='Monday', period_number=99, start_time=slot.start_time, end_time=slot.end_time)
+        db.add(other); db.commit(); other_id = other.id
+    moving = register(client, admin).json()['id']
+    client.patch(f'/absences/{moving}/force-assign', headers=admin, json={'substitute_id': 2})
+    busy = client.post('/absences', headers=admin, json={'date': '2099-09-14', 'timeslot_id': other_id, 'absent_teacher_id': 3, 'class_group': 'H',
+                                                         'classroom': 'S', 'task_left': 'y'}).json()['id']
+    assert client.patch(f'/absences/{busy}/force-assign', headers=admin, json={'substitute_id': 2}).status_code == 200
+    before = stored(sessions)
+    assert client.put(f'/absences/{moving}', headers=admin, json=edited(date='2099-09-14', substitute_id=2)).status_code == 409
     assert stored(sessions) == before

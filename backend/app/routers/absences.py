@@ -6,26 +6,20 @@ from types import SimpleNamespace
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import or_, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from ..core import idempotency
 from ..core.clock import today_local
 from ..core.deps import require_admin
-from ..core.history import is_history_protection
+from ..core.history import OCCUPYING_STATUSES
 from ..database import get_db
-from ..models import Absence, Availability, ClassGroup, Classroom, Teacher, TimeSlot
-from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdateIn, AdminAbsenceUpdateIn
-from ..services.commitments import SessionStarted, academic_year_id, assignment_of, cancel_need, has_history, make_teacher_available_for, release
+from ..models import Absence, Availability, ClassGroup, Classroom, DutyAssignment, Teacher, TimeSlot
+from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdateIn, AdminAbsenceUpdateIn, AssignmentAnnulIn
+from ..services.commitments import ReasonRequired, SessionStarted, academic_year_id, annul, assignment_of, cancel_need, make_teacher_available_for, open_academic_year_id, undo_assignment
 from ..services.operations import Recorder, actor_of, snapshot
-from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, require_session, session_is_valid, session_problem, session_started, teacher_absent_in
+from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, require_session, session_ended, session_is_valid, session_problem, session_started, teacher_absent_in
 from ..services import assign_hallway_duties, assign_manually, assign_substitute, lock_candidates, lock_sessions, refill, send_absence_updated_email, send_substitution_cancelled_email, send_substitution_email
 
 router=APIRouter()
-
-# Until corrections exist (D-03, Phase 1C.3) an absence with recorded assignments keeps its
-# date and session: they are part of its history.
-HISTORY_SESSION_CONFLICT=('No se puede cambiar la fecha o la sesión de esta ausencia: tiene una sustitución registrada en el historial '
-                          'o el cambio la sacaría de un curso cerrado. Modifica solo la tarea, el aula, el grupo o el sustituto.')
 
 # AUD-03: the date and session to lock are read before holding any lock, so another request
 # may move the absence in between; the lock held would then not protect the row.
@@ -66,6 +60,14 @@ def _notify_refilled(db:Session,absences:list[Absence])->None:
     for absence in absences:
         db.refresh(absence)
         if absence.substitute_teacher_id is not None: send_substitution_email(db,absence,absence.substitute_teacher_id)
+
+def _correction(db:Session,request:Request,reason:str|None,kind:str,*sessions:tuple[date,int])->Recorder:
+    """The operation of an administrator's change. If any of ``sessions`` has ended it is a
+    CORRECTION, and needs a reason (D-05): it rewrites what the history says that happened."""
+    if any(session_ended(day,db.get(TimeSlot,timeslot_id).end_time) for day,timeslot_id in sessions):
+        if reason is None: raise ReasonRequired()
+        kind='CORRECTION'
+    return Recorder(db,kind,actor_of(request.state.user),reason)
 
 def _named(db:Session,model,name:str):
     """The group or classroom with that name, created if it does not exist."""
@@ -175,13 +177,19 @@ def force_assign_absence(absence_id:int,payload:AbsenceManualAssignIn,request:Re
 
     If the chosen teacher is already covering a different absence in this same
     date/session, that older assignment is released so nothing is double-booked, and the
-    automatic engine gets one attempt to backfill it before it's left pending."""
+    automatic engine gets one attempt to backfill it before it's left pending.
+
+    Repeating it with the same teacher changes nothing. Once the session has ended it needs a
+    reason: it is a correction that records who covered the class."""
     require_admin(request)
     absence=db.get(Absence,absence_id)
     if not absence: raise HTTPException(404,'Absence not found')
     refused=_lock_active_absence(db,absence)
     if refused is not None: return refused
-    if assignment_of(db,absence) is not None: raise HTTPException(400,'Esta ausencia ya tiene una sustitución asignada')
+    held=assignment_of(db,absence)
+    if held is not None:
+        if held.teacher_id==payload.substitute_id: return absence  # already done: nothing to write nor to announce
+        raise HTTPException(400,'Esta ausencia ya tiene una sustitución asignada')
     # An absence stored with an incompatible date/session (before Phase 1B.1) keeps it
     # untouched, but no new assignment is created on a session that does not exist.
     problem=session_problem(absence.date,db.get(TimeSlot,absence.timeslot_id))
@@ -202,7 +210,7 @@ def force_assign_absence(absence_id:int,payload:AbsenceManualAssignIn,request:Re
     # date/session, or a corridor; that older assignment is released first. The new one is
     # written BEFORE the refill, so the engine already sees the teacher as busy and cannot
     # pick them straight back.
-    recorder=Recorder(db,'MANUAL_ASSIGN',actor_of(request.state.user))
+    recorder=_correction(db,request,payload.reason,'MANUAL_ASSIGN',(absence.date,absence.timeslot_id))
     released=make_teacher_available_for(db,recorder,substitute.id,absence.date,absence.timeslot_id,'REASSIGNED')
     assign_manually(db,recorder,absence,substitute)
     refilled=refill(db,recorder,released)
@@ -273,10 +281,11 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     this bypasses GUARD/SUPPORT availability entirely (like force-assign) and allows
     editing absences in the past, since it's a correction tool for administrators.
 
-    The date and session only change here while no assignment was ever recorded for the
-    absence (409 otherwise; corrections arrive in Phase 1C.3, D-03). A substitute whose
-    assignment is LEGACY, closed or of an ended session is not replaced here either
-    (409 COMMITMENT_REQUIRES_ADMIN).
+    A new date or session is a correction (D-03): this absence is cancelled with its
+    assignment and ANOTHER one, linked to it, takes its place; the answer is the new one, with
+    its own id. Once the session has ended, changing its substitute or moving it needs a
+    ``reason``, and the previous assignment is annulled instead of released (D-05). A LEGACY
+    one is not touched here (409 COMMITMENT_REQUIRES_ADMIN).
 
     Order (design 2.4): the previous assignment and whatever else occupied the new
     substitute are released, the absence is updated, the new assignment is written and the
@@ -322,12 +331,15 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     # classroom, group, observations): its date and session stay as they are.
     if session_changed or (substitute_changed and new_substitute is not None): require_session(db,payload.date,payload.timeslot_id)
     if session_changed:
-        if has_history(db,absence): raise HTTPException(409,HISTORY_SESSION_CONFLICT)
-        academic_year_id(db,payload.date)  # 422 if no academic year contains the date
-    if substitute_changed and new_substitute is not None:
+        for day in (old_date,payload.date): open_academic_year_id(db,day)  # 422 without one, 409 if it is closed
+    if (session_changed or substitute_changed) and new_substitute is not None:
         others=overlapping_commitments(db,new_substitute.id,payload.date,payload.timeslot_id,exclude_absence_id=absence.id)
         if others: raise HTTPException(409,f'Ese profesor ya tiene otra actividad que se solapa en el tiempo con esa sesión ({", ".join(others)})')
 
+    old,new=(old_date,old_timeslot_id),(payload.date,payload.timeslot_id)
+    corrects=[old] if session_changed or substitute_changed else []
+    if session_changed and new_substitute is not None: corrects.append(new)
+    recorder=_correction(db,request,payload.reason,'ABSENCE_CORRECT' if session_changed else 'ABSENCE_UPDATE',*corrects)
     try:
         group=_named(db,ClassGroup,group_name); classroom=_named(db,Classroom,classroom_name)
         duplicate=db.scalar(select(Absence).where(
@@ -338,45 +350,65 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
         ))
         if duplicate: raise HTTPException(409,'Ya existe una sustitución idéntica registrada')
 
-        recorder=Recorder(db,'ABSENCE_UPDATE',actor_of(request.state.user))
         released=[]
-        if substitute_changed:
-            if held is not None: release(db,recorder,[held],'REASSIGNED')
-            if new_substitute is not None:
-                released=make_teacher_available_for(db,recorder,new_substitute.id,payload.date,payload.timeslot_id,'REASSIGNED')
+        if held is not None and (session_changed or substitute_changed):
+            undo_assignment(db,recorder,held,*(('CANCELLED','NEED_CANCELLED') if session_changed else ('RELEASED','REASSIGNED')))
+        # The absent teacher may have a duty in the new session, as in a new absence.
+        if session_changed: released+=make_teacher_available_for(db,recorder,absence.absent_teacher_id,*new,'TEACHER_ABSENT')
+        if new_substitute is not None and (session_changed or substitute_changed):
+            released+=make_teacher_available_for(db,recorder,new_substitute.id,*new,'REASSIGNED')
         before=snapshot(absence)
-        absence.date=payload.date
-        absence.timeslot_id=payload.timeslot_id
-        absence.class_group_id=group.id
-        absence.classroom_id=classroom.id
-        absence.task_left=task_left
-        absence.observations=payload.observations
-        db.flush()
-        details_changed=recorder.changed(absence,'UPDATE',before)
-        if substitute_changed and new_substitute is not None: assign_manually(db,recorder,absence,new_substitute,replaces=held)
+        values={'date':payload.date,'timeslot_id':payload.timeslot_id,'class_group_id':group.id,'classroom_id':classroom.id,
+                'task_left':task_left,'observations':payload.observations}
+        if session_changed:
+            replaced,operation=absence,recorder.id  # the operation first: asking for its id flushes the session
+            replaced.status='CANCELLED'; replaced.cancelled_operation_id=operation
+            absence=Absence(**values,absent_teacher_id=replaced.absent_teacher_id,status='ACTIVE',source='MANUAL',
+                            created_operation_id=operation,replaces_absence_id=replaced.id)
+            db.add(absence); db.flush()
+            recorder.corrected(replaced,before,absence)
+            details_changed=True
+        else:
+            for column,value in values.items(): setattr(absence,column,value)
+            db.flush()
+            details_changed=recorder.changed(absence,'UPDATE',before)
+        if new_substitute is not None and (session_changed or substitute_changed):
+            assign_manually(db,recorder,absence,new_substitute,replaces=None if session_changed else held)
         refilled=refill(db,recorder,released)
         # Corridor posts may need restaffing on both the old and the new session (they
         # only differ when the date/session actually changed).
         _restaff_corridors(db,recorder,old_date,old_timeslot_id)
-        if session_changed: _restaff_corridors(db,recorder,payload.date,payload.timeslot_id)
+        if session_changed: _restaff_corridors(db,recorder,payload.date,payload.timeslot_id,*(a.timeslot_id for a in released))
         db.commit()
-    except IntegrityError as error:
-        db.rollback()
-        if is_history_protection(error): raise HTTPException(409,HISTORY_SESSION_CONFLICT)
-        raise
     except Exception:
         db.rollback()
         raise
     db.refresh(absence)
 
-    if substitute_changed and old_substitute_id is not None:
+    if (session_changed or substitute_changed) and old_substitute_id is not None:
         send_substitution_cancelled_email(db,old_snapshot,old_substitute_id)
-    if substitute_changed and new_substitute is not None:
+    if (session_changed or substitute_changed) and new_substitute is not None:
         send_substitution_email(db,absence,new_substitute.id)
     elif new_substitute and details_changed:
         send_absence_updated_email(db,absence,new_substitute.id)
     _notify_refilled(db,refilled)
     return absence
+@router.post('/assignments/{assignment_id}/annul',status_code=204)
+def annul_assignment(assignment_id:int,payload:AssignmentAnnulIn,request:Request,db:Session=Depends(get_db)):
+    """An administrator corrects a duty of an ended session that nobody did, or that was
+    recorded by mistake (design 2.2): it becomes ANNULLED, keeps its row, and its load is taken
+    back. It also resolves an absence refused because its teacher had this duty then (D-19).
+    Repeating it changes nothing. A duty still to come is reassigned or cancelled instead."""
+    require_admin(request)
+    item=db.get(DutyAssignment,assignment_id)
+    if not item: raise HTTPException(404,'Assignment not found')
+    lock_sessions(db,(item.session_date,item.timeslot_id)); db.refresh(item)  # neither of them ever changes
+    if item.status=='ANNULLED': return
+    if item.status not in OCCUPYING_STATUSES: return _conflict('Esa asignación ya no está vigente. No se ha guardado ningún cambio.','assignment_not_live')
+    if not session_ended(item.session_date,item.session_end):
+        return _conflict('La sesión todavía no ha terminado: reasigna o anula la sustitución en lugar de corregirla.','session_not_ended')
+    annul(db,Recorder(db,'CORRECTION',actor_of(request.state.user),payload.reason),item,payload.annulled_reason)
+    db.commit()
 @router.get('/absences',response_model=list[AbsenceOut])
 def absences(request:Request,date_from:date|None=None,date_to:date|None=None,teacher_id:int|None=None,substitute_id:int|None=None,group_id:int|None=None,db:Session=Depends(get_db)):
     # A cancelled absence is history (its record stays), not something to cover: as when it was erased, it is not listed.

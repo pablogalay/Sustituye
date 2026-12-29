@@ -1,11 +1,13 @@
 """Absences on a real PostgreSQL 16 (Phase 1C.3): the cascades of design 13.4 (K-01 to K-03) and
 who may cancel what (D-05, D-12), through the API as sustituye_app. Synthetic data only."""
+from datetime import timedelta
+
 import pytest
 from sqlalchemy import text
 
 from app.auth import hash_password
 from .helpers import seed_school
-from .history_helpers import one
+from .history_helpers import absence, assign, close, one, operation
 from .test_history_backfill import ACTIVE_PAST, FUTURE
 from .test_history_compat import history_state, migrated  # noqa: F401  (fixture)
 from .test_intervals_pg import MONDAY
@@ -76,3 +78,71 @@ def test_d12_a_teacher_cannot_cancel_an_absence_with_a_legacy_substitute(migrate
     assert client.delete(f"/absences/{ids['abs']['future_none']}", headers=login(2)).status_code == 204
     with engine.connect() as conn:
         assert one(conn, "SELECT actor_teacher_id FROM operations WHERE kind = 'ABSENCE_CANCEL'") == ids['t'][1]
+
+
+# ------------------------------------------------------------------ corrections (D-03, D-05, 2.2)
+
+def edited(day, slot, substitute=None, **extra):
+    return {'date': str(day), 'timeslot_id': slot, 'class_group': 'G', 'classroom': 'R', 'task_left': 'x', 'observations': None, 'substitute_id': substitute, **extra}
+
+
+def test_a_moved_absence_is_a_new_one_linked_to_the_old(pg_client, admin_headers, clean_db, pg_sessionmaker):
+    slots, t = seed_school(pg_sessionmaker, teachers=8)
+    old = pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY, slots['Monday'], t[0])).json()
+    moved = pg_client.put(f"/absences/{old['id']}", headers=admin_headers, json=edited(MONDAY + timedelta(days=1), slots['Tuesday'], old['substitute_teacher_id']))
+    assert moved.status_code == 200, moved.text
+    with clean_db.connect() as conn:
+        assert conn.execute(text('SELECT id, status, replaces_absence_id, substitute_teacher_id FROM absences ORDER BY id')).all() == [
+            (old['id'], 'CANCELLED', None, None), (moved.json()['id'], 'ACTIVE', old['id'], old['substitute_teacher_id'])]
+        assert one(conn, "SELECT count(*) FROM record_changes WHERE entity_type = 'ABSENCE' AND action = 'CORRECT'") == 2
+        # the substitute of the old session is free again, and both corridors are staffed
+        assert one(conn, "SELECT count(*) FROM duty_assignments WHERE activity_type = 'HALLWAY' AND status = 'ASSIGNED'") == 6
+    consistent(clean_db)
+
+
+def test_k04_two_substitutes_swapped_in_one_request(pg_client, admin_headers, clean_db, pg_sessionmaker):
+    """Only two teachers are available: giving the first absence to the second's substitute
+    sends the first one's to the second, without ever breaking uq_substitute_per_slot."""
+    slots, t = seed_school(pg_sessionmaker, teachers=4)
+    with clean_db.begin() as conn: conn.execute(text('DELETE FROM availability WHERE teacher_id IN (:a, :b)'), {'a': t[0], 'b': t[1]})
+    first, second = (pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY, slots['Monday'], absent)).json() for absent in t[:2])
+    x, y = first['substitute_teacher_id'], second['substitute_teacher_id']
+    assert {x, y} == set(t[2:])
+    assert pg_client.put(f"/absences/{first['id']}", headers=admin_headers, json=edited(MONDAY, slots['Monday'], y)).status_code == 200
+    assert [r.teacher_id for r in lived(clean_db, first['id']) if r.status == 'ASSIGNED'] == [y]
+    assert [(r.teacher_id, r.mode) for r in lived(clean_db, second['id']) if r.status == 'ASSIGNED'] == [(x, 'CASCADE')]
+    consistent(clean_db)
+
+
+@pytest.mark.parametrize('status', ['ASSIGNED', 'COMPLETED'])
+def test_an_ended_session_is_corrected_on_the_real_database(migrated, status):  # noqa: F811
+    """The guards of 009 and 013 accept it: ANNULLED by a CORRECTION, then who did cover it."""
+    client, headers, ids, engine = migrated
+    slot, t = ids['slots'][1], ids['t']
+    with engine.begin() as conn:
+        need = absence(conn, ACTIVE_PAST, slot, t[0])
+        held = assign(conn, operation(conn), t[2], absence_id=need)
+        if status == 'COMPLETED': close(conn, held, 'COMPLETED', operation(conn, 'SESSION_CLOSE', 'SCHEDULER'), evidence='SESSION_ENDED')
+    assert client.put(f'/absences/{need}', headers=headers, json=edited(ACTIVE_PAST, slot, t[3])).json()['code'] == 'reason_required'
+    corrected = client.put(f'/absences/{need}', headers=headers, json=edited(ACTIVE_PAST, slot, t[3], reason='synthetic'))
+    assert (corrected.status_code, corrected.json()['substitute_teacher_id']) == (200, t[3]), corrected.text
+    assert [(r.teacher_id, r.status, r.mode) for r in lived(engine, need)] == [(t[2], 'ANNULLED', 'AUTO'), (t[3], 'ASSIGNED', 'CORRECTION')]
+    # t[3] is reported absent then: refused until their duty is annulled (D-19)
+    refused = client.post('/absences', headers=headers, json=payload(ACTIVE_PAST, slot, t[3]))
+    assert refused.status_code == 409
+    (duty,) = refused.json()['assignment_ids']
+    assert client.post(f'/assignments/{duty}/annul', headers=headers, json={'annulled_reason': 'NOT_PERFORMED', 'reason': 'synthetic'}).status_code == 204
+    assert client.post('/absences', headers=headers, json=payload(ACTIVE_PAST, slot, t[3])).status_code == 201
+    moved = client.put(f'/absences/{need}', headers=headers, json=edited(FUTURE, slot, None, reason='synthetic'))
+    assert moved.status_code == 200 and moved.json()['id'] != need, moved.text
+    from app.history_check import run
+    with engine.connect() as conn: assert run(conn)[0] == {}
+
+
+def test_a_legacy_duty_is_not_annulled_yet(migrated):  # noqa: F811
+    client, headers, ids, engine = migrated
+    before = history_state(engine)
+    refused = client.post('/absences', headers=headers, json=payload(ACTIVE_PAST, ids['slots'][0], ids['t'][1])).json()
+    answer = client.post(f"/assignments/{refused['assignment_ids'][0]}/annul", headers=headers, json={'annulled_reason': 'NOT_PERFORMED', 'reason': 'x'})
+    assert (answer.status_code, answer.json()['code']) == (409, 'COMMITMENT_REQUIRES_ADMIN')
+    assert history_state(engine) == before

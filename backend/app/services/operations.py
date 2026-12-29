@@ -79,6 +79,11 @@ class Recorder:
     def created(self, need) -> None:
         self._record(need, 'CREATE', None, snapshot(need))
 
+    def corrected(self, old, before: dict, new) -> None:
+        """``new`` takes the place of ``old`` (D-03): each of them keeps its own CORRECT row."""
+        self._record(old, 'CORRECT', before, snapshot(old))
+        self._record(new, 'CORRECT', before, snapshot(new))
+
     def changed(self, need, action: str, before: dict) -> bool:
         """Records the change since ``before``; False, writing nothing, when there is none."""
         after = snapshot(need)

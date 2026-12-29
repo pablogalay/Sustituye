@@ -55,6 +55,18 @@ class SessionEnded(CommitmentError):
         super().__init__('La sesión ya ha terminado y no se puede anular. No se ha guardado ningún cambio.', 'session_ended')
 
 
+class ReasonRequired(CommitmentError):
+    status = 422
+
+    def __init__(self):
+        super().__init__('La sesión ya ha terminado: indica el motivo de la corrección. No se ha guardado ningún cambio.', 'reason_required')
+
+
+class ClosedAcademicYear(CommitmentError):
+    def __init__(self):
+        super().__init__('La fecha pertenece a un curso cerrado, cuyo historial no se modifica. No se ha guardado ningún cambio.', 'academic_year_closed')
+
+
 class SessionStarted(CommitmentError):
     def __init__(self):
         super().__init__('La sesión ya ha empezado: solo un administrador puede anular esta ausencia. No se ha guardado ningún cambio.', 'session_started')
@@ -110,6 +122,13 @@ def has_history(db: Session, need) -> bool:
 def academic_year_id(db: Session, day: date) -> int:
     found = db.scalar(select(AcademicYear.id).where(AcademicYear.starts_on <= day, AcademicYear.ends_on >= day))
     if found is None: raise NoAcademicYear(day)
+    return found
+
+
+def open_academic_year_id(db: Session, day: date) -> int:
+    """The same, refusing a CLOSED one: a correction moves nothing into it nor out of it."""
+    found = academic_year_id(db, day)
+    if db.get(AcademicYear, found).status == 'CLOSED': raise ClosedAcademicYear()
     return found
 
 
@@ -171,6 +190,26 @@ def make_teacher_available_for(db: Session, recorder: Recorder, teacher_id: int,
     caller then gives each released need ONE attempt to be covered again (step 4) and
     regenerates the corridors (step 5), once its own rows are written."""
     return release(db, recorder, commitments_of(db, teacher_id, day, db.get(TimeSlot, timeslot_id)), end_reason)
+
+
+def annul(db: Session, recorder: Recorder, assignment: DutyAssignment, annulled_reason: str) -> None:
+    """What was recorded did not happen, or not so (2.2): ANNULLED, by a CORRECTION of an
+    administrator with a reason. Its load goes with it. The LEGACY ones wait for Phase 1C.5."""
+    if assignment.mode == 'LEGACY': raise CommitmentRequiresAdmin([assignment])
+    operation = recorder.operation
+    if assignment.status == 'ASSIGNED':  # still open: closed by the same operation
+        assignment.closed_operation_id, assignment.closed_at, assignment.end_reason = operation.id, operation.occurred_at, 'CORRECTION'
+    assignment.status, assignment.annulled_operation_id, assignment.annulled_reason = 'ANNULLED', operation.id, annulled_reason
+    db.flush()
+    _project(db, _need_of(db, assignment), assignment)
+
+
+def undo_assignment(db: Session, recorder: Recorder, assignment: DutyAssignment, status: str, end_reason: str) -> None:
+    """Closes the assignment an administrator is changing: normally while its session has not
+    ended, and by annulling it afterwards (D-14 leaves no other way)."""
+    if recorder.kind == 'CORRECTION' and session_ended(assignment.session_date, assignment.session_end): return annul(db, recorder, assignment, 'RECORD_ERROR')
+    if requires_admin(assignment): raise CommitmentRequiresAdmin([assignment])
+    close_assignment(db, recorder, assignment, status, end_reason)
 
 
 def cancel_need(db: Session, recorder: Recorder, need) -> DutyAssignment | None:

@@ -1,6 +1,6 @@
 from datetime import date, time, datetime
-from typing import Annotated
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from typing import Annotated, Literal
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 from .core.clock import ensure_utc
 # An instant serialised in UTC with an explicit offset (e.g. 2026-12-05T10:00:00Z), so
 # clients never read it as local time. Activity dates stay plain ``date`` values.
@@ -34,7 +34,12 @@ class AvailabilityIn(BaseModel):
     teacher_id: int
     entries: list[AvailabilityEntryIn]
 class AbsenceIn(BaseModel): date:date; timeslot_id:int; absent_teacher_id:int; class_group:str; classroom:str; task_left:str; observations:str|None=None
-class AbsenceManualAssignIn(BaseModel): substitute_id: int
+# Why an administrator corrects something already past: kept with the operation.
+Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+class AbsenceManualAssignIn(BaseModel): substitute_id: int; reason: Reason | None = None
+class AssignmentAnnulIn(BaseModel):
+    annulled_reason: Literal['NOT_PERFORMED','RECORD_ERROR']
+    reason: Reason
 class AbsenceUpdateIn(BaseModel):
     # A teacher may only correct what doesn't affect the automatic substitute
     # assignment: the task description and the classroom. date/timeslot/class_group
@@ -56,6 +61,8 @@ class AdminAbsenceUpdateIn(BaseModel):
     task_left: str
     observations: str | None = None
     substitute_id: int | None = None
+    # Required only to correct a session that has ended.
+    reason: Reason | None = None
 class EmailLogOut(BaseModel):
     id: int
     recipient_email: str

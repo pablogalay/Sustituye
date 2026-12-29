@@ -846,26 +846,26 @@ def test_admin_put_changing_substitute_releases_old_and_credits_new(monkeypatch)
     assert ('assign', teacher_b['id']) in notified
 
 
-def test_admin_put_cannot_move_an_absence_that_already_had_a_substitute(monkeypatch):
-    """Its assignment is history of the old session. Moving it is a correction (cancel and
-    register again), which arrives with Phase 1C.3: until then it is refused, as in 1B."""
+def test_admin_put_moves_an_absence_that_already_had_a_substitute(monkeypatch):
+    """Its assignment is history of the old session: the move is a correction (D-03), a new
+    absence with a new assignment, and the substitute is told both things."""
     notified = []
     old_timeslot_id = _isolated_timeslot(14)
     new_timeslot_id = _isolated_timeslot(15)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutMove', 'last_name': 'Sub', 'email': 'putmovesub@x.test', 'active': True, 'password': 'validpassword123'}).json()
     absence = create_absence(admin_headers(), date='2099-07-08', absent_teacher_id=TEACHER_ONE, class_group='PutMoveG', classroom='PutMoveR', timeslot_id=old_timeslot_id).json()
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
-    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda *args: notified.append(args) or True)
-    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda *args: notified.append(args) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, row, who: notified.append(('cancel', str(row.date), who)) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, row, who: notified.append(('assign', str(row.date), who)) or True)
 
     response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
         date='2099-07-15', timeslot_id=new_timeslot_id, class_group='PutMoveG', classroom='PutMoveR', task_left='Trabajo', substitute_id=substitute['id'],
     ))
-    assert response.status_code == 409
+    assert response.status_code == 200 and response.json()['id'] != absence['id'] and response.json()['substitute_teacher_id'] == substitute['id']
     with TestingSessionLocal() as db:
-        assert load_of(db, substitute['id'], old_timeslot_id) == substitute['duty_weight']
-        assert load_of(db, substitute['id'], new_timeslot_id) == 0
-    assert notified == []
+        assert load_of(db, substitute['id'], old_timeslot_id) == 0
+        assert load_of(db, substitute['id'], new_timeslot_id) == substitute['duty_weight']
+    assert notified == [('cancel', '2099-07-08', substitute['id']), ('assign', '2099-07-15', substitute['id'])]
 
 
 def test_admin_put_unassigning_substitute_releases_credit_and_notifies_cancellation(monkeypatch):
@@ -979,7 +979,7 @@ def test_admin_put_releases_and_backfills_a_conflicting_absence(monkeypatch):
         assert load_of(db, shared_substitute['id'], timeslot_id) == shared_substitute['duty_weight']
         assert load_of(db, backfill_candidate['id'], timeslot_id) == backfill_candidate['duty_weight']
 
-    assert (target['id'], shared_substitute['id']) in notified_absence_ids
+    assert (response.json()['id'], shared_substitute['id']) in notified_absence_ids  # moved: a new absence (D-03)
     assert (other['id'], backfill_candidate['id']) in notified_absence_ids
 
 
@@ -1175,7 +1175,7 @@ def test_create_absence_rejects_a_date_outside_the_session_weekday(day, expected
 
 
 def test_admin_put_validates_a_new_date_or_session(monkeypatch):
-    pick(monkeypatch, None)  # never covered: an absence with a substitute cannot be moved yet
+    pick(monkeypatch, None)
     absence = create_absence(admin_headers(), date='2099-06-08', absent_teacher_id=TEACHER_ONE, class_group='SessPutG', classroom='SessPutR').json()
     body = _put_body(date='2099-06-08', timeslot_id=TIMESLOT_MONDAY, class_group='SessPutG', classroom='SessPutR', task_left='Trabajo')
     assert client.put(f"/absences/{absence['id']}", headers=admin_headers(), json={**body, 'date': '2099-06-09'}).status_code == 422

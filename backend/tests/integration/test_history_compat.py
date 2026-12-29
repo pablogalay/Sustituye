@@ -148,12 +148,15 @@ def test_date_or_session_of_an_absence_with_historical_assignment_cannot_change(
     later = str(date.fromisoformat(str(FUTURE)) + timedelta(days=7))
     for changes in ({'date': later}, {'timeslot_id': ids['slots'][1]}, {'date': later, 'timeslot_id': ids['slots'][1]}):
         response = _put(client, headers, ids['abs']['future_sub'], **changes)
-        assert response.status_code == 409, changes
-        assert 'historial' in response.json()['detail']
-    # a past one too (the admin PUT allows past dates)
-    assert _put(client, headers, ids['abs']['active_past_sub'], date='2026-10-12').status_code == 409
+        assert (response.status_code, response.json()['code']) == (409, 'COMMITMENT_REQUIRES_ADMIN'), changes
+    # a past one too, with or without the reason that a correction needs
+    past = _put(client, headers, ids['abs']['active_past_sub'], date='2026-10-12')
+    assert (past.status_code, past.json()['code']) == (422, 'reason_required')
+    past = _put(client, headers, ids['abs']['active_past_sub'], date='2026-10-12', reason='synthetic')
+    assert (past.status_code, past.json()['code']) == (409, 'COMMITMENT_REQUIRES_ADMIN')
     # moving an absence out of the closed LEGACY year is refused even without substitute
-    assert _put(client, headers, ids['abs']['august_none'], date='2026-09-07').status_code == 409
+    closed = _put(client, headers, ids['abs']['august_none'], date='2026-09-07', reason='synthetic')
+    assert (closed.status_code, closed.json()['code']) == (409, 'academic_year_closed')
     assert history_state(engine) == before
 
 
@@ -161,14 +164,14 @@ def test_other_edits_of_legacy_absences_keep_working(migrated):
     client, headers, ids, engine = migrated
     held = next(a for a in client.get('/absences', headers=headers).json() if a['id'] == ids['abs']['future_sub'])['substitute_teacher_id']
     # same date/session: task and classroom can change; the LEGACY substitute cannot be replaced
-    # until the corrections of 1C.3 (design 7.6)
+    # until the LEGACY corrections of 1C.5 (design 7.6)
     response = _put(client, headers, ids['abs']['future_sub'], task_left='otra tarea', classroom='Aula nueva')
     assert response.status_code == 200 and response.json()['substitute_teacher_id'] == held
     before = history_state(engine)
     refused = _put(client, headers, ids['abs']['future_sub'], substitute_id=ids['t'][2])
     assert refused.status_code == 409 and refused.json()['code'] == 'COMMITMENT_REQUIRES_ADMIN', refused.text
     assert history_state(engine) == before
-    # an absence without historical assignment can still move inside an open year
+    # an absence without historical assignment moves inside an open year: a new one replaces it
     later = str(date.fromisoformat(str(FUTURE)) + timedelta(days=7))
     response = _put(client, headers, ids['abs']['future_none'], date=later)
     assert response.status_code == 200 and response.json()['date'] == later

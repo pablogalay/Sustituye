@@ -61,9 +61,10 @@ def assign_substitute(db:Session, recorder:Recorder, absence:Absence, *, mode:st
 
 def assign_manually(db:Session, recorder:Recorder, absence:Absence, teacher:Teacher, *, replaces:DutyAssignment|None=None) -> None:
     """The teacher an administrator chose, whatever their availability. It counts in the
-    rotation like an automatic one. Their other commitments were released before."""
+    rotation like an automatic one. Their other commitments were released before. For a
+    session already ended it records who did cover it: a CORRECTION."""
     kind=db.scalar(select(Availability.duty_type).where(Availability.teacher_id==teacher.id,Availability.timeslot_id==absence.timeslot_id))
-    open_assignment(db,recorder,absence,teacher.id,mode='MANUAL',availability_type=kind if kind in ('GUARD','SUPPORT') else 'NONE',
+    open_assignment(db,recorder,absence,teacher.id,mode='CORRECTION' if recorder.kind=='CORRECTION' else 'MANUAL',availability_type=kind if kind in ('GUARD','SUPPORT') else 'NONE',
                     weight=teacher.duty_weight,replaces=replaces)
 
 
