@@ -15,7 +15,7 @@ changes of needs, new assignments, ``record_changes``. Nothing here commits.
 from collections.abc import Iterable
 from datetime import date
 
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from ..core.history import OCCUPYING_STATUSES
@@ -206,6 +206,28 @@ def annul(db: Session, recorder: Recorder, assignment: DutyAssignment, annulled_
     assignment.status, assignment.annulled_operation_id, assignment.annulled_reason = 'ANNULLED', operation.id, annulled_reason
     db.flush()
     _project(db, _need_of(db, assignment), assignment)
+
+
+# D-14 by the clock of PostgreSQL, the start of the transaction, as the guard of 016 reads it.
+_ENDED = "status = 'ASSIGNED' AND (session_date + session_end) AT TIME ZONE 'Europe/Madrid' <= now()"
+
+
+def days_to_complete(db: Session, only: date | None = None) -> list[date]:
+    """Dates (``only`` that one) with ended sessions whose assignments are still ASSIGNED."""
+    return list(db.scalars(text(f'SELECT DISTINCT session_date FROM duty_assignments WHERE {_ENDED} AND (CAST(:only AS date) IS NULL OR session_date = :only) '
+                                'ORDER BY 1'), {'only': only}))
+
+
+def complete_ended(db: Session, recorder: Recorder, day: date) -> int:
+    """ASSIGNED -> COMPLETED in the ended sessions of ``day`` (2.2), LEGACY included: nobody
+    confirms they were done, only that they were still assigned. PostgreSQL only. The caller
+    holds the lock of the date; no load changes, so no teacher is locked."""
+    ids = list(db.scalars(text(f'SELECT id FROM duty_assignments WHERE {_ENDED} AND session_date = :day ORDER BY id'), {'day': day}))
+    if not ids: return 0
+    operation = recorder.operation
+    return db.execute(update(DutyAssignment).where(DutyAssignment.id.in_(ids), DutyAssignment.status == 'ASSIGNED').values(
+        status='COMPLETED', end_reason='SESSION_ENDED', completion_evidence='SESSION_ENDED', closed_operation_id=operation.id,
+        closed_at=operation.occurred_at).execution_options(synchronize_session=False)).rowcount
 
 
 def undo_assignment(db: Session, recorder: Recorder, assignment: DutyAssignment, status: str, end_reason: str) -> None:

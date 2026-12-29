@@ -46,7 +46,7 @@ LOCK_TIMEOUT_MS = 5000
 HINT, LOCKS = 'load_locks_hint', 'load_locks'  # keys of Session.info
 
 
-def _limit_waiting(db: Session) -> None:
+def limit_waiting(db: Session) -> None:
     """Waiting longer than this for a lock (55P03) starts the request again (transactions.py)."""
     db.execute(text("SELECT set_config('lock_timeout', :value, true)"), {'value': f'{LOCK_TIMEOUT_MS}ms'})
 
@@ -55,13 +55,18 @@ def date_lock_key(day: date) -> int:
     return DATE_LOCK_BASE + day.toordinal()
 
 
+def lock_dates(db: Session, *days: date) -> None:
+    """The dates alone, in ascending order: for what changes no load and chooses nobody."""
+    if db.get_bind().dialect.name != 'postgresql': return
+    limit_waiting(db)
+    for day in sorted(set(days)): db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': date_lock_key(day)})
+
+
 def lock_sessions(db:Session, *sessions:tuple[date,int]) -> None:
     """Locks the dates, then each (date, timeslot_id), for the rest of the transaction,
     always in ascending order so two flows locking several of them cannot deadlock."""
     if db.get_bind().dialect.name != 'postgresql': return
-    _limit_waiting(db)
-    for day in sorted({day for day,_ in sessions}):
-        db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key':date_lock_key(day)})
+    lock_dates(db, *(day for day,_ in sessions))
     for day,timeslot_id in sorted(set(sessions)):
         db.execute(text('SELECT pg_advisory_xact_lock(:day, :timeslot)'), {'day':day.toordinal(),'timeslot':timeslot_id})
 
@@ -69,7 +74,7 @@ def lock_sessions(db:Session, *sessions:tuple[date,int]) -> None:
 def acquire(db: Session, teacher_ids: Iterable[int]) -> None:
     """The only place that takes load locks: to change to one global lock (D-26), change this."""
     if db.get_bind().dialect.name != 'postgresql': return
-    _limit_waiting(db)
+    limit_waiting(db)
     # one statement: unnest() returns the array in its order, and each row takes its lock
     db.execute(text('SELECT pg_advisory_xact_lock(:base + t) FROM unnest(CAST(:ids AS bigint[])) AS t'),
                {'base': LOAD_LOCK_BASE, 'ids': sorted(set(teacher_ids))})
