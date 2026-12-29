@@ -197,8 +197,7 @@ def make_teacher_available_for(db: Session, recorder: Recorder, teacher_id: int,
 
 def annul(db: Session, recorder: Recorder, assignment: DutyAssignment, annulled_reason: str) -> None:
     """What was recorded did not happen, or not so (2.2): ANNULLED, by a CORRECTION of an
-    administrator with a reason. Its load goes with it. The LEGACY ones wait for Phase 1C.5."""
-    if assignment.mode == 'LEGACY': raise CommitmentRequiresAdmin([assignment])
+    administrator with a reason. Its load goes with it (a LEGACY substitution has none, D-06)."""
     require_locked(db, assignment.teacher_id, assignment.session_date, assignment.timeslot_id)
     operation = recorder.operation
     if assignment.status == 'ASSIGNED':  # still open: closed by the same operation
@@ -228,6 +227,23 @@ def complete_ended(db: Session, recorder: Recorder, day: date) -> int:
     return db.execute(update(DutyAssignment).where(DutyAssignment.id.in_(ids), DutyAssignment.status == 'ASSIGNED').values(
         status='COMPLETED', end_reason='SESSION_ENDED', completion_evidence='SESSION_ENDED', closed_operation_id=operation.id,
         closed_at=operation.occurred_at).execution_options(synchronize_session=False)).rowcount
+
+
+def release_legacy(db: Session, recorder: Recorder, assignment: DutyAssignment) -> None:
+    """A LEGACY assignment still to come (7.2): only the CORRECTION of an administrator frees its
+    teacher, never a cascade. The need stays, uncovered."""
+    close_assignment(db, recorder, assignment, 'RELEASED', 'CORRECTION')
+
+
+def confirm(db: Session, recorder: Recorder, assignment: DutyAssignment) -> None:
+    """An administrator states that the duty was done (2.2). It changes no load. If nobody had
+    closed the session yet, the same operation closes it."""
+    operation = recorder.operation
+    if assignment.status == 'ASSIGNED':
+        assignment.status, assignment.end_reason = 'COMPLETED', 'SESSION_ENDED'
+        assignment.closed_operation_id, assignment.closed_at = operation.id, operation.occurred_at
+    assignment.completion_evidence, assignment.confirmed_operation_id = 'ADMIN_CONFIRMED', operation.id
+    db.flush()
 
 
 def undo_assignment(db: Session, recorder: Recorder, assignment: DutyAssignment, status: str, end_reason: str) -> None:

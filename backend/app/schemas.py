@@ -40,9 +40,22 @@ class AbsenceIn(BaseModel):
 # Why an administrator corrects something already past: kept with the operation.
 Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 class AbsenceManualAssignIn(BaseModel): substitute_id: int; reason: Reason | None = None
-class AssignmentAnnulIn(BaseModel):
-    annulled_reason: Literal['NOT_PERFORMED','RECORD_ERROR']
+def _not_zero(value: float) -> float:
+    if value == 0: raise ValueError('The amount cannot be zero')
+    return value
+LoadAmount = Annotated[float, Field(ge=-1000, le=1000, allow_inf_nan=False), AfterValidator(_not_zero)]
+class AssignmentReleaseIn(BaseModel):
     reason: Reason
+    # Only for a LEGACY substitution, whose load is in the opening balances (D-06).
+    load_adjustment: LoadAmount | None = None
+class AssignmentAnnulIn(AssignmentReleaseIn):
+    annulled_reason: Literal['NOT_PERFORMED','RECORD_ERROR']
+class AssignmentOut(BaseModel):
+    """What an administrator needs to correct or confirm a duty. ``resolution``: the correction it
+    admits now, if any; ``adjustable``: whether that correction may carry a load adjustment."""
+    id: int; activity_type: str; absence_id: int | None; hallway_post_id: int | None; session_date: date; timeslot_id: int; teacher_id: int
+    mode: str; status: str; completion_evidence: str | None
+    ended: bool; resolution: Literal['ANNUL','RELEASE'] | None; adjustable: bool
 class AbsenceUpdateIn(BaseModel):
     # A teacher may only correct what doesn't affect the automatic substitute
     # assignment: the task description and the classroom. date/timeslot/class_group

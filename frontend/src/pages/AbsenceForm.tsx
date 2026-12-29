@@ -8,7 +8,7 @@ import dayjs from 'dayjs';
 import type {Dayjs} from 'dayjs';
 import type {Teacher,Group,Classroom,Slot,Absence} from '../types/index';
 import {api,newSubmissionKey} from '../services/api';
-import {dayShort,slotRange,WEEKDAY_BY_DAY_INDEX,isWeekend,todayIso,formatActivityDate,sessionStarted,sessionEnded} from '../utils/dates';
+import {dayShort,slotRange,WEEKDAY_BY_DAY_INDEX,isWeekend,todayIso,formatActivityDate,sessionStarted} from '../utils/dates';
 import {Empty} from '../components/Feedback';
 import {CancelAbsenceDialog} from '../components/CancelAbsenceDialog';
 import {ResolveDuties} from '../components/ResolveDuties';
@@ -35,7 +35,7 @@ export function AbsenceForm({teachers,slots,groups,classrooms,currentTeacherId}:
   const genericSessions=useMemo(()=>{const byPeriod=new Map<number,Slot>();slots.forEach(s=>{if(!byPeriod.has(s.period_number))byPeriod.set(s.period_number,s)});return [...byPeriod.values()].sort((a,b)=>a.period_number-b.period_number)},[slots]);
   // Crosses the chosen date's weekday with the chosen generic period to find the exact TimeSlot id the backend expects.
   const resolvedTimeslotId=useMemo(()=>{if(!form.date||!form.period)return undefined;const weekday=WEEKDAY_BY_DAY_INDEX[dayjs(form.date).day()];return slots.find(s=>s.weekday===weekday&&s.period_number===form.period)?.id},[form.date,form.period,slots]);
-  const submit=async()=>{try{setError('');setResult(undefined);setBlockedBy([]);if(!resolvedTimeslotId){setError('La fecha elegida no tiene sesiones lectivas.');return}setSending(true);setResult(await api('/absences',{method:'POST',headers:{'Idempotency-Key':submissionKey.current},body:JSON.stringify({...form,timeslot_id:resolvedTimeslotId})}));submissionKey.current=newSubmissionKey();await refreshMine()}catch(e:any){setError(e.message);if(!currentTeacherId&&e.body?.assignment_ids&&resolvedTimeslotId&&sessionEnded(form.date,slots.find(s=>s.id===resolvedTimeslotId)))setBlockedBy(e.body.assignment_ids)}finally{setSending(false)}};
+  const submit=async()=>{try{setError('');setResult(undefined);setBlockedBy([]);if(!resolvedTimeslotId){setError('La fecha elegida no tiene sesiones lectivas.');return}setSending(true);setResult(await api('/absences',{method:'POST',headers:{'Idempotency-Key':submissionKey.current},body:JSON.stringify({...form,timeslot_id:resolvedTimeslotId})}));submissionKey.current=newSubmissionKey();await refreshMine()}catch(e:any){setError(e.message);if(!currentTeacherId&&e.body?.assignment_ids)setBlockedBy(e.body.assignment_ids)}finally{setSending(false)}};
   const groupName=(a:Absence)=>a.class_group_name||groups.find(x=>x.id===a.class_group_id)?.name||'Grupo';
   const classroomName=(a:Absence)=>a.classroom_name||classrooms.find(x=>x.id===a.classroom_id)?.name||'Aula';
   const openEdit=(a:Absence)=>{setEditTarget(a);setEditForm({classroom:classroomName(a),task_left:a.task_left});setEditError('')};
@@ -104,7 +104,7 @@ export function AbsenceForm({teachers,slots,groups,classrooms,currentTeacherId}:
       </DialogActions>
     </Dialog>
     <Snackbar open={snackbarOpen} autoHideDuration={4000} onClose={()=>setSnackbarOpen(false)} message="Ausencia actualizada correctamente."/>
-    <CancelAbsenceDialog absence={cancelTarget} summary={cancelTarget?`${formatActivityDate(cancelTarget.date)} · ${groupName(cancelTarget)} · ${classroomName(cancelTarget)}`:''} onClose={()=>setCancelTarget(null)} onCancelled={async()=>{setCancelTarget(null);await refreshMine()}}/>
+    <CancelAbsenceDialog admin={!currentTeacherId} absence={cancelTarget} summary={cancelTarget?`${formatActivityDate(cancelTarget.date)} · ${groupName(cancelTarget)} · ${classroomName(cancelTarget)}`:''} onClose={()=>setCancelTarget(null)} onCancelled={async()=>{setCancelTarget(null);await refreshMine()}}/>
   </Stack>
 }
 

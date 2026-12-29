@@ -15,5 +15,7 @@ export type EmailLogEntry={id:number;recipient_email:string;subject:string;sent_
 export type SyncPendingEntry={response_id:string;username:string|null;date:string|null;period:string|null;class_group:string|null;code:string;detail:string|null;assignment_ids:number[]};
 // One execution of a scheduled job; attention says why an administrator should look at it.
 export type SchedulerRun={id:number;job:'DAILY_GENERATION'|'SESSION_CLOSE'|'DAILY_FINALIZE'|'IDEMPOTENCY_CLEANUP';run_date:string;trigger:string;status:string;started_at:string;finished_at:string|null;detail:{code?:string;blocked_assignments?:number[]};attention:('FAILED'|'SYNC_FAILED'|'BLOCKED')[]};
+// Somebody's duty. resolution: the correction it admits now; adjustable: whether that correction may adjust the load.
+export type Assignment={id:number;activity_type:'SUBSTITUTION'|'HALLWAY';absence_id:number|null;hallway_post_id:number|null;session_date:string;timeslot_id:number;teacher_id:number;mode:string;status:string;completion_evidence:string|null;ended:boolean;resolution:'ANNUL'|'RELEASE'|null;adjustable:boolean};
 export type TeacherAvailabilityStatus='GUARD'|'SUPPORT'|'BUSY'|'ABSENT'|'UNAVAILABLE';
 export type TeacherStatusEntry={id:number;first_name:string;last_name:string;status:TeacherAvailabilityStatus};

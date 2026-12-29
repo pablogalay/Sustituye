@@ -89,7 +89,7 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
         task_left:form.task_left,observations:form.observations||null,substitute_id:newSubstituteId,reason:corrects?reason:null,
       })});
       onSaved();
-    }catch(e:any){setError(e.message);if(corrects&&e.body?.assignment_ids)setBlockedBy(e.body.assignment_ids)}finally{setSaving(false)}
+    }catch(e:any){setError(e.message);if(e.body?.assignment_ids)setBlockedBy(e.body.assignment_ids)}finally{setSaving(false)}
   };
 
   return <Dialog open={!!absence} onClose={()=>!saving&&onClose()} fullWidth maxWidth="sm">

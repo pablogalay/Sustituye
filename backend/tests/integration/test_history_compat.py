@@ -149,15 +149,27 @@ def test_date_or_session_of_an_absence_with_historical_assignment_cannot_change(
     for changes in ({'date': later}, {'timeslot_id': ids['slots'][1]}, {'date': later, 'timeslot_id': ids['slots'][1]}):
         response = _put(client, headers, ids['abs']['future_sub'], **changes)
         assert (response.status_code, response.json()['code']) == (409, 'COMMITMENT_REQUIRES_ADMIN'), changes
-    # a past one too, with or without the reason that a correction needs
+    # a past one is a correction and needs its reason
     past = _put(client, headers, ids['abs']['active_past_sub'], date='2026-10-12')
     assert (past.status_code, past.json()['code']) == (422, 'reason_required')
-    past = _put(client, headers, ids['abs']['active_past_sub'], date='2026-10-12', reason='synthetic')
-    assert (past.status_code, past.json()['code']) == (409, 'COMMITMENT_REQUIRES_ADMIN')
     # moving an absence out of the closed LEGACY year is refused even without substitute
     closed = _put(client, headers, ids['abs']['august_none'], date='2026-09-07', reason='synthetic')
     assert (closed.status_code, closed.json()['code']) == (409, 'academic_year_closed')
     assert history_state(engine) == before
+
+
+def test_a_correction_with_reason_moves_a_past_absence_and_annuls_its_legacy_assignment(migrated):
+    """D-03 and D-05, since the LEGACY corrections of 1C.5: nothing is lost, everything is linked."""
+    client, headers, ids, engine = migrated
+    old = ids['abs']['active_past_sub']
+    moved = _put(client, headers, old, date='2026-10-12', reason='synthetic')
+    assert moved.status_code == 200 and moved.json()['id'] != old, moved.text
+    with engine.connect() as conn:
+        assert conn.execute(text('SELECT status FROM absences WHERE id = :i'), {'i': old}).scalar() == 'CANCELLED'
+        assert conn.execute(text('SELECT replaces_absence_id FROM absences WHERE id = :i'), {'i': moved.json()['id']}).scalar() == old
+        assert [tuple(r) for r in conn.execute(text(
+            'SELECT d.mode, d.status, o.kind, o.reason FROM duty_assignments d JOIN operations o ON o.id = d.annulled_operation_id '
+            'WHERE d.absence_id = :i'), {'i': old})] == [('LEGACY', 'ANNULLED', 'CORRECTION', 'synthetic')]
 
 
 def test_other_edits_of_legacy_absences_keep_working(migrated):

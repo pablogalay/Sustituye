@@ -44,7 +44,7 @@ export function Substitutions({admin,teachers,slots,groups,classrooms,currentTea
       await refreshRows();
       setAssignedSnackbar(true);
       setAssignTarget(null);setSelectedSubstitute(null);
-    }catch(e:any){if(assignEnded&&e.body?.assignment_ids)setAssignBlock({message:e.message,ids:e.body.assignment_ids});else setError(e.message)}finally{setAssigning(false)}
+    }catch(e:any){if(e.body?.assignment_ids)setAssignBlock({message:e.message,ids:e.body.assignment_ids});else setError(e.message)}finally{setAssigning(false)}
   };
   const targetSlot=assignTarget&&slotOf(assignTarget);
   const assignEnded=!!assignTarget&&!!targetSlot&&sessionEnded(assignTarget.date,targetSlot);
@@ -89,7 +89,7 @@ export function Substitutions({admin,teachers,slots,groups,classrooms,currentTea
       </DialogActions>
     </Dialog>
     <Snackbar open={assignedSnackbar} autoHideDuration={4000} onClose={()=>setAssignedSnackbar(false)} message="Sustitución asignada correctamente."/>
-    <CancelAbsenceDialog absence={cancelTarget} summary={cancelTarget?summary(cancelTarget):''} onClose={()=>setCancelTarget(null)} onCancelled={async()=>{setCancelTarget(null);await refreshRows();setNotice('Ausencia anulada correctamente.')}}/>
+    <CancelAbsenceDialog admin={admin} absence={cancelTarget} summary={cancelTarget?summary(cancelTarget):''} onClose={()=>setCancelTarget(null)} onCancelled={async()=>{setCancelTarget(null);await refreshRows();setNotice('Ausencia anulada correctamente.')}}/>
     <AdminEditAbsenceDialog
       absence={editTarget}
       teachers={teachers}

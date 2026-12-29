@@ -139,13 +139,17 @@ def test_an_ended_session_is_corrected_on_the_real_database(migrated, status):  
     with engine.connect() as conn: assert run(conn)[0] == {}
 
 
-def test_a_legacy_duty_is_not_annulled_yet(migrated):  # noqa: F811
+def test_a_legacy_duty_that_prevents_an_absence_is_annulled_and_the_absence_registered(migrated):  # noqa: F811
     client, headers, ids, engine = migrated
-    before = history_state(engine)
-    refused = client.post('/absences', headers=headers, json=payload(ACTIVE_PAST, ids['slots'][0], ids['t'][1])).json()
-    answer = client.post(f"/assignments/{refused['assignment_ids'][0]}/annul", headers=headers, json={'annulled_reason': 'NOT_PERFORMED', 'reason': 'x'})
-    assert (answer.status_code, answer.json()['code']) == (409, 'COMMITMENT_REQUIRES_ADMIN')
-    assert history_state(engine) == before
+    body = payload(ACTIVE_PAST, ids['slots'][0], ids['t'][1])
+    refused = client.post('/absences', headers=headers, json=body).json()
+    assert refused['code'] == 'COMMITMENT_REQUIRES_ADMIN'
+    for held in refused['assignment_ids']:
+        answer = client.post(f'/assignments/{held}/annul', headers=headers, json={'annulled_reason': 'NOT_PERFORMED', 'reason': 'x'})
+        assert answer.status_code == 204, answer.text
+    assert client.post('/absences', headers=headers, json=body).status_code == 201
+    from app.history_check import run
+    with engine.connect() as conn: assert run(conn)[0] == {}
 
 
 # ------------------------------------------------------------------ K-05 and the same thing asked twice at once

@@ -4,7 +4,8 @@ the permanent history (Phase 1C.2), written by services.operations and services.
 import logging
 from datetime import date
 from types import SimpleNamespace
-from fastapi import APIRouter, Depends, HTTPException, Request
+from typing import Annotated
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
@@ -14,8 +15,9 @@ from ..core.deps import require_admin
 from ..core.history import OCCUPYING_STATUSES
 from ..database import get_db
 from ..models import Absence, Availability, ClassGroup, Classroom, DutyAssignment, HallwayDuty, Teacher, TimeSlot
-from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdateIn, AdminAbsenceUpdateIn, AssignmentAnnulIn
-from ..services.commitments import ReasonRequired, SessionStarted, academic_year_id, annul, assignment_of, cancel_need, make_teacher_available_for, open_academic_year_id, undo_assignment
+from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdateIn, AdminAbsenceUpdateIn, AssignmentAnnulIn, AssignmentOut, AssignmentReleaseIn
+from ..services.commitments import CommitmentRequiresAdmin, ReasonRequired, SessionStarted, academic_year_id, annul, assignment_of, cancel_need, confirm, make_teacher_available_for, open_academic_year_id, release_legacy, undo_assignment
+from ..services.load import adjust
 from ..services.operations import Recorder, actor_of, snapshot
 from ..services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, require_session, session_ended, session_is_valid, session_problem, session_started, teacher_absent_in
 from ..services import HALLWAY_POST_LABELS, assign_hallway_duties, assign_manually, assign_substitute, lock_loads, lock_sessions, refill, retried, send_absence_updated_email, send_history_corrected_email, send_substitution_cancelled_email, send_substitution_email
@@ -331,7 +333,7 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     assignment and ANOTHER one, linked to it, takes its place; the answer is the new one, with
     its own id. Once the session has ended, changing its substitute or moving it needs a
     ``reason``, and the previous assignment is annulled instead of released (D-05). A LEGACY
-    one is not touched here (409 COMMITMENT_REQUIRES_ADMIN).
+    one still to come is not touched here (409 COMMITMENT_REQUIRES_ADMIN).
 
     Order (design 2.4): the previous assignment and whatever else occupied the new
     substitute are released, the absence is updated, the new assignment is written and the
@@ -443,28 +445,98 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     elif new_substitute and details_changed and not new_ended:
         send_absence_updated_email(db,told,new_substitute.id)
     return absence
+def _assignment_out(item:DutyAssignment)->AssignmentOut:
+    ended=session_ended(item.session_date,item.session_end); live=item.status in OCCUPYING_STATUSES; legacy=item.mode=='LEGACY'
+    return AssignmentOut(ended=ended,resolution='ANNUL' if live and ended else 'RELEASE' if live and legacy else None,
+                         adjustable=legacy and item.activity_type=='SUBSTITUTION',
+                         **{name:getattr(item,name) for name in AssignmentOut.model_fields if name not in ('ended','resolution','adjustable')})
+
+def _lock_assignment(db:Session,assignment_id:int)->DutyAssignment:
+    item=db.get(DutyAssignment,assignment_id)
+    if not item: raise HTTPException(404,'Assignment not found')
+    lock_sessions(db,(item.session_date,item.timeslot_id)); db.refresh(item)  # neither of them ever changes
+    return item
+
+def _not_live()->JSONResponse: return _conflict('Esa asignación ya no está vigente. No se ha guardado ningún cambio.','assignment_not_live')
+
+def _correct_assignment(db:Session,request:Request,item:DutyAssignment,payload:AssignmentReleaseIn,correct)->JSONResponse|None:
+    """One CORRECTION: ``correct(recorder)`` and, for a LEGACY substitution, the load adjustment
+    the administrator asks for: nothing is taken from them by itself (D-06)."""
+    if payload.load_adjustment is not None and not (item.mode=='LEGACY' and item.activity_type=='SUBSTITUTION'):
+        return JSONResponse(status_code=422,content={'detail':'Solo se ajusta la carga al corregir una sustitución del historial importado: en las demás se descuenta sola. No se ha guardado ningún cambio.','code':'adjustment_not_applicable'})
+    lock_loads(db,[(item.session_date,item.timeslot_id)],item.teacher_id)
+    recorder=Recorder(db,'CORRECTION',actor_of(request.state.user),payload.reason)
+    correct(recorder)
+    if payload.load_adjustment is not None:
+        adjust(db,recorder,academic_year_id=item.academic_year_id,teacher_id=item.teacher_id,activity_type='SUBSTITUTION',timeslot_id=item.timeslot_id,amount=payload.load_adjustment)
+    return None
+
+@router.get('/assignments',response_model=list[AssignmentOut])
+def assignments(request:Request,ids:Annotated[list[int]|None,Query(max_length=100)]=None,absence_id:int|None=None,db:Session=Depends(get_db)):
+    """The assignments with those ids, or everybody who was assigned to an absence, oldest first."""
+    require_admin(request)
+    if (ids is None)==(absence_id is None): raise HTTPException(422,'Ask for ids or for absence_id')
+    return [_assignment_out(x) for x in db.scalars(select(DutyAssignment).where(
+        DutyAssignment.id.in_(ids) if ids is not None else DutyAssignment.absence_id==absence_id).order_by(DutyAssignment.id))]
 @router.post('/assignments/{assignment_id}/annul',status_code=204)
 @retried
 def annul_assignment(assignment_id:int,payload:AssignmentAnnulIn,request:Request,db:Session=Depends(get_db)):
     """An administrator corrects a duty of an ended session that nobody did, or that was
     recorded by mistake (design 2.2): it becomes ANNULLED, keeps its row, and its load is taken
     back. It also resolves an absence refused because its teacher had this duty then (D-19).
-    Repeating it changes nothing. A duty still to come is reassigned or cancelled instead."""
+    Repeating it changes nothing. A duty still to come is reassigned, cancelled or released."""
     require_admin(request)
-    item=db.get(DutyAssignment,assignment_id)
-    if not item: raise HTTPException(404,'Assignment not found')
-    lock_sessions(db,(item.session_date,item.timeslot_id)); db.refresh(item)  # neither of them ever changes
+    item=_lock_assignment(db,assignment_id)
     if item.status=='ANNULLED': return
-    if item.status not in OCCUPYING_STATUSES: return _conflict('Esa asignación ya no está vigente. No se ha guardado ningún cambio.','assignment_not_live')
+    if item.status not in OCCUPYING_STATUSES: return _not_live()
     if not session_ended(item.session_date,item.session_end):
         return _conflict('La sesión todavía no ha terminado: reasigna o anula la sustitución en lugar de corregirla.','session_not_ended')
-    lock_loads(db,[(item.session_date,item.timeslot_id)])
-    annul(db,Recorder(db,'CORRECTION',actor_of(request.state.user),payload.reason),item,payload.annulled_reason)
+    refused=_correct_assignment(db,request,item,payload,lambda recorder:annul(db,recorder,item,payload.annulled_reason))
+    if refused is not None: return refused
     if item.absence_id is not None: told=_as_told(db,db.get(Absence,item.absence_id))
     else: told,post=None,db.get(HallwayDuty,item.hallway_post_id).post
     db.commit()
     if told is not None: _tell_corrected(db,told,item.teacher_id,False)
     else: send_history_corrected_email(db,item.teacher_id,item.session_date,item.timeslot_id,f'pasillo, {HALLWAY_POST_LABELS.get(post,post)}',covered=False)
+@router.post('/assignments/{assignment_id}/release',status_code=204)
+@retried
+def release_assignment(assignment_id:int,payload:AssignmentReleaseIn,request:Request,db:Session=Depends(get_db)):
+    """An administrator frees the teacher of a LEGACY assignment still to come (design 7.2), which
+    no other change does on its own (409 COMMITMENT_REQUIRES_ADMIN). What it covered is left
+    uncovered. Repeating it changes nothing."""
+    require_admin(request)
+    item=_lock_assignment(db,assignment_id)
+    if item.status=='RELEASED': return
+    if item.status not in OCCUPYING_STATUSES: return _not_live()
+    if session_ended(item.session_date,item.session_end):
+        return _conflict('La sesión ya ha terminado: corrige la guardia en lugar de liberarla.','session_ended')
+    if item.mode!='LEGACY':
+        return _conflict('Esta guardia no procede del historial importado: reasigna o anula la sustitución.','assignment_not_legacy')
+    def correct(recorder:Recorder)->None:
+        release_legacy(db,recorder,item)
+        # Another LEGACY one may still be in the way in that session: this correction must not
+        # wait for it, or neither could ever be made. Its own one restaffs the corridors.
+        try: _restaff_corridors(db,recorder,item.session_date,item.timeslot_id)
+        except CommitmentRequiresAdmin: pass
+    refused=_correct_assignment(db,request,item,payload,correct)
+    if refused is not None: return refused
+    told=_as_told(db,db.get(Absence,item.absence_id)) if item.absence_id is not None else None
+    db.commit()
+    if told is not None: send_substitution_cancelled_email(db,told,item.teacher_id)
+@router.post('/assignments/{assignment_id}/confirm',response_model=AssignmentOut)
+@retried
+def confirm_assignment(assignment_id:int,request:Request,db:Session=Depends(get_db)):
+    """An administrator states that a duty of an ended session was done (design 2.2). Nobody has
+    to (D-07): the load is the same. Repeating it changes nothing."""
+    require_admin(request)
+    item=_lock_assignment(db,assignment_id)
+    if item.status not in OCCUPYING_STATUSES: return _not_live()
+    if item.completion_evidence!='ADMIN_CONFIRMED':
+        if not session_ended(item.session_date,item.session_end):
+            return _conflict('La sesión todavía no ha terminado: no se puede confirmar que la guardia se hizo.','session_not_ended')
+        confirm(db,Recorder(db,'COMPLETION_CONFIRM',actor_of(request.state.user)),item)
+        db.commit()
+    return _assignment_out(item)
 @router.get('/absences',response_model=list[AbsenceOut])
 def absences(request:Request,date_from:date|None=None,date_to:date|None=None,teacher_id:int|None=None,substitute_id:int|None=None,group_id:int|None=None,db:Session=Depends(get_db)):
     # A cancelled absence is history (its record stays), not something to cover: as when it was erased, it is not listed.

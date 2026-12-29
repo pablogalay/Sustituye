@@ -9,6 +9,9 @@ from collections.abc import Iterable
 from sqlalchemy import column, select, table
 from sqlalchemy.orm import Session
 
+from ..models import LoadAdjustment
+from .operations import Recorder
+
 _LOAD = table('v_teacher_load', column('teacher_id'), column('activity_type'), column('timeslot_id'), column('load'))
 
 
@@ -32,3 +35,13 @@ def substitution_loads(db: Session, timeslot_id: int, teacher_ids: Iterable[int]
 
 def hallway_loads(db: Session, teacher_ids: Iterable[int]) -> dict[int, float]:
     return _loads(db, teacher_ids, _LOAD.c.activity_type == 'HALLWAY')
+
+
+def adjust(db: Session, recorder: Recorder, *, academic_year_id: int, teacher_id: int, activity_type: str, timeslot_id: int | None, amount: float) -> LoadAdjustment:
+    """A MANUAL adjustment (7.5): an administrator adds or takes load, with a reason. The
+    ledger is append-only, so a mistake is undone with the opposite one."""
+    if not (recorder.reason and recorder.reason.strip()): raise ValueError('a manual load adjustment needs a reason')
+    row = LoadAdjustment(academic_year_id=academic_year_id, teacher_id=teacher_id, activity_type=activity_type, timeslot_id=timeslot_id,
+                         amount=amount, kind='MANUAL', operation_id=recorder.id)
+    db.add(row); db.flush()
+    return row

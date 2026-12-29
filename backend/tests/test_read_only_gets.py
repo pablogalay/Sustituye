@@ -85,7 +85,7 @@ def _headers(role):
 def _get_paths():
     today = today_local()
     paths = ['/auth/me', '/teachers', '/timeslots', '/groups', '/classrooms', '/availability', '/absences', '/statistics', '/dashboard',
-             '/admin/email-logs', '/admin/sync-pending', '/admin/scheduler-runs', '/reports/guard-duty.pdf', '/backup/export', '/backup/export/v2', '/hallway-duties',
+             '/admin/email-logs', '/admin/sync-pending', '/admin/scheduler-runs', '/assignments?ids=1&ids=2', '/reports/guard-duty.pdf', '/backup/export', '/backup/export/v2', '/hallway-duties',
              f'/sessions/{PAST_MONDAY}/{MONDAY_SLOT}/teachers-status']
     for day in (PAST_MONDAY, today, today + timedelta(days=1), FUTURE_MONDAY, SATURDAY):
         paths.append(f'/hallway-duties?day={day}')
