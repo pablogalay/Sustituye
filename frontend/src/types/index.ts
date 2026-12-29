@@ -13,5 +13,7 @@ export type Absence={id:number;date:string;timeslot_id:number;absent_teacher_id:
 export type EmailLogEntry={id:number;recipient_email:string;subject:string;sent_at:string;status:'SUCCESS'|'ERROR';error_message:string|null};
 // An EducaMadrid answer that was not imported, and why.
 export type SyncPendingEntry={response_id:string;username:string|null;date:string|null;period:string|null;class_group:string|null;code:string;detail:string|null;assignment_ids:number[]};
+// One execution of a scheduled job; attention says why an administrator should look at it.
+export type SchedulerRun={id:number;job:'DAILY_GENERATION'|'SESSION_CLOSE'|'DAILY_FINALIZE'|'IDEMPOTENCY_CLEANUP';run_date:string;trigger:string;status:string;started_at:string;finished_at:string|null;detail:{code?:string;blocked_assignments?:number[]};attention:('FAILED'|'SYNC_FAILED'|'BLOCKED')[]};
 export type TeacherAvailabilityStatus='GUARD'|'SUPPORT'|'BUSY'|'ABSENT'|'UNAVAILABLE';
 export type TeacherStatusEntry={id:number;first_name:string;last_name:string;status:TeacherAvailabilityStatus};

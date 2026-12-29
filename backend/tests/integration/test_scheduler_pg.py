@@ -1,5 +1,6 @@
 """Scheduled jobs (Phase 1C.5, design 1.9, 11 and 13.11) on a real PostgreSQL 16, as
 sustituye_app. Synthetic data only."""
+import json
 import os
 import subprocess
 import sys
@@ -13,8 +14,9 @@ from sqlalchemy import text
 
 from app import jobs
 from app.history_check import run as history_check
-from .conftest import BACKEND_DIR, role_url
-from .history_helpers import absence, assign, one, operation, year
+from .conftest import BACKEND_DIR, admin_engine, role_url
+from .helpers import seed_school
+from .history_helpers import absence, assign, one, operation, post, year
 from .test_guard_hardening_pg import place
 from .test_intervals_pg import MONDAY, PAST_MONDAY, refused, school
 
@@ -207,3 +209,136 @@ def test_s03_close_and_finalization_at_once_write_each_operation_once(past):
     assert [a[0] for a in answers] == ['SUCCEEDED'] * 2 and sum(a[1]['completed'] for a in answers) == 3
     with past.engine.connect() as conn: assert one(conn, "SELECT count(*) FROM operations WHERE kind = 'SESSION_CLOSE'") == 2  # one per date
     consistent(past.engine)
+
+
+# ------------------------------------------------------------------ 11.1 and 11.2: DAILY_GENERATION
+
+@pytest.fixture()
+def centre(pg_client, admin_headers, clean_db, app_engine, pg_sessionmaker):
+    """A school of one session a day, where everybody is on duty; no corridor generated yet."""
+    slots, t = seed_school(pg_sessionmaker, teachers=6)
+    return SimpleNamespace(client=pg_client, headers=admin_headers, engine=clean_db, app=app_engine, slots=slots, t=t)
+
+
+def generate(centre, **more):
+    return jobs.run(centre.app, 'DAILY_GENERATION', **{'run_date': MONDAY, **more})
+
+
+def corridors(engine):
+    with engine.connect() as conn: return conn.execute(text('SELECT id, post, teacher_id, generated_operation_id FROM hallway_posts ORDER BY id')).all()
+
+
+def test_s01_the_generation_of_a_day_is_done_once(centre):
+    status, detail = generate(centre, trigger='SCHEDULED', detail={'sync_status': 'OK'})
+    assert (status, detail) == ('SUCCEEDED', {'sync_status': 'OK', 'posts_created': 3, 'assigned': 3, 'uncovered': 0})
+    done = corridors(centre.engine)
+    with centre.engine.connect() as conn:
+        assert conn.execute(text('SELECT o.kind, o.actor_type, r.trigger, r.status, r.detail = CAST(:d AS jsonb) FROM operations o JOIN scheduler_runs r ON r.operation_id = o.id'),
+                            {'d': json.dumps(detail)}).all() == [('DAILY_GENERATION', 'SCHEDULER', 'SCHEDULED', 'SUCCEEDED', True)]
+    # The load changes: a second generation would have something to say, and it does not speak.
+    with centre.engine.begin() as conn: conn.execute(text('DELETE FROM availability'))
+    assert generate(centre, trigger='CATCH_UP') == ('SKIPPED', {'code': 'already_done'})
+    assert corridors(centre.engine) == done
+    with centre.engine.connect() as conn: assert one(conn, 'SELECT count(*) FROM operations') == 1
+    consistent(centre.engine)
+
+
+def test_what_was_already_generated_is_kept_without_an_operation(centre):
+    assert centre.client.post(f'/hallway-duties/generate?day={MONDAY}', headers=centre.headers).status_code == 200
+    before = corridors(centre.engine)
+    status, detail = generate(centre)
+    assert (status, detail) == ('SUCCEEDED', {'posts_created': 0, 'assigned': 0, 'uncovered': 0}) and corridors(centre.engine) == before
+    with centre.engine.connect() as conn: assert one(conn, "SELECT count(*) FROM operations WHERE kind = 'DAILY_GENERATION'") == 0
+
+
+def test_s02_generation_and_a_new_absence_at_once_are_serialised(centre):
+    """Whichever goes first, the absent teacher ends up without a corridor and the class covered."""
+    for week in range(4):
+        day, absent, barrier = MONDAY + timedelta(weeks=week), centre.t[week], threading.Barrier(2)
+        def both(which):
+            barrier.wait(30)
+            if which: return generate(centre, run_date=day)[0]
+            return centre.client.post('/absences', headers=centre.headers, json={'date': str(day), 'timeslot_id': centre.slots['Monday'], 'absent_teacher_id': absent,
+                                                                                'class_group': 'PgG', 'classroom': 'PgR', 'task_left': 'x'}).status_code
+        with ThreadPoolExecutor(2) as pool: assert list(pool.map(both, (0, 1))) == [201, 'SUCCEEDED']
+        with centre.engine.connect() as conn:
+            busy = conn.execute(text("SELECT teacher_id FROM duty_assignments WHERE session_date = :d AND status = 'ASSIGNED'"), {'d': day}).scalars().all()
+        assert len(busy) == len(set(busy)) == 4 and absent not in busy
+    consistent(centre.engine)
+
+
+def test_s06_the_generation_goes_ahead_when_the_sync_failed_and_says_so(centre, caplog):
+    status, detail = generate(centre, detail={'sync_status': 'FAILED'})
+    assert status == 'SUCCEEDED' and detail['sync_status'] == 'FAILED' and detail['assigned'] == 3
+    assert any(r.levelname == 'WARNING' and 'D-20' in r.getMessage() for r in caplog.records)
+    (row,) = centre.client.get('/admin/scheduler-runs', headers=centre.headers).json()
+    assert row['attention'] == ['SYNC_FAILED'] and row['status'] == 'SUCCEEDED'
+
+
+def test_a_generation_that_fails_halfway_leaves_nothing_and_can_be_repeated(centre, monkeypatch):
+    """Two sessions that day; the second one fails."""
+    with centre.engine.begin() as conn:
+        one(conn, "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Monday',2,'09:20','10:15') RETURNING id")
+    real, calls = jobs.assign_hallway_duties, []
+    def failing(*args):
+        calls.append(args)
+        if len(calls) == 2: raise RuntimeError('alguien@x.test')
+        return real(*args)
+    monkeypatch.setattr(jobs, 'assign_hallway_duties', failing)
+    assert generate(centre) == ('FAILED', {'code': 'RuntimeError'})
+    with centre.engine.connect() as conn: assert [one(conn, f'SELECT count(*) FROM {t}') for t in ('hallway_posts', 'duty_assignments', 'operations')] == [0, 0, 0]
+    failed, = centre.client.get('/admin/scheduler-runs', headers=centre.headers).json()
+    assert failed['attention'] == ['FAILED']
+    monkeypatch.undo()
+    status, detail = generate(centre, trigger='CATCH_UP')
+    assert status == 'SUCCEEDED' and (detail['posts_created'], detail['assigned'], detail['uncovered']) == (6, 3, 3)  # nobody is on duty in the new one
+    assert [r['attention'] for r in centre.client.get('/admin/scheduler-runs', headers=centre.headers).json()] == [[], []]
+    consistent(centre.engine)
+
+
+def test_a_session_that_needs_an_administrator_does_not_stop_the_others(centre):
+    """The holder of a post is absent and the assignment is LEGACY (7.6)."""
+    with centre.engine.begin() as conn:
+        second = one(conn, "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Monday',2,'09:20','10:15') RETURNING id")
+        conn.execute(text("INSERT INTO availability (teacher_id, timeslot_id, duty_type) SELECT id, :s, 'GUARD' FROM teachers"), {'s': second})
+        need, opened = post(conn, MONDAY, centre.slots['Monday']), operation(conn, 'LEGACY_MIGRATION', 'LEGACY')
+        absence(conn, MONDAY, centre.slots['Monday'], centre.t[0])
+    with admin_engine().begin() as conn:  # LEGACY rows only come from the migration
+        conn.execute(text('SET LOCAL session_replication_role = replica'))
+        held = one(conn, "INSERT INTO duty_assignments (academic_year_id,activity_type,hallway_post_id,session_date,timeslot_id,teacher_id,mode,weight,opened_operation_id,session_start,session_end) "
+                         "SELECT h.academic_year_id,'HALLWAY',h.id,h.date,h.timeslot_id,:t,'LEGACY',1,:o,s.start_time,s.end_time FROM hallway_posts h JOIN timeslots s ON s.id = h.timeslot_id "
+                         'WHERE h.id = :n RETURNING id', t=centre.t[0], o=opened, n=need)
+    status, detail = generate(centre)
+    assert status == 'SUCCEEDED' and detail['blocked_assignments'] == [held] and detail['assigned'] == 3
+    with centre.engine.connect() as conn:
+        assert conn.execute(text('SELECT status, mode FROM duty_assignments WHERE id = :i'), {'i': held}).one() == ('ASSIGNED', 'LEGACY')
+        assert one(conn, "SELECT count(*) FROM duty_assignments WHERE timeslot_id = :s AND status = 'ASSIGNED'", s=second) == 3
+    assert centre.client.get('/admin/scheduler-runs', headers=centre.headers).json()[0]['attention'] == ['BLOCKED']
+
+
+@pytest.mark.parametrize('day, code', [(MONDAY - timedelta(days=1), 'weekend'), (PAST_MONDAY, 'past_date')])
+def test_a_day_without_a_generation_is_skipped(centre, day, code):
+    assert generate(centre, run_date=day) == ('SKIPPED', {'code': code})
+    assert corridors(centre.engine) == []
+
+
+def test_a_day_without_sessions_or_outside_an_open_year(centre):
+    assert generate(centre, run_date=MONDAY + timedelta(days=365)) == ('FAILED', {'code': 'no_academic_year'})
+    with centre.engine.begin() as conn:
+        year(conn, code='2100-2101', start='2100-09-01', end='2101-08-31', status='CLOSED')
+        conn.execute(text("DELETE FROM availability WHERE timeslot_id = :s"), {'s': centre.slots['Friday']})
+        conn.execute(text('DELETE FROM timeslots WHERE id = :s'), {'s': centre.slots['Friday']})
+    assert generate(centre, run_date=MONDAY + timedelta(days=364)) == ('SKIPPED', {'code': 'academic_year_closed'})
+    assert generate(centre, run_date=MONDAY + timedelta(days=4)) == ('SKIPPED', {'code': 'no_sessions_configured'})
+    assert corridors(centre.engine) == []
+
+
+def test_the_command_passes_the_result_of_the_sync(centre):
+    done = command('daily-generation', '--trigger', 'CATCH_UP', '--sync-status', 'FAILED', '--date', MONDAY.isoformat())
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == 'SUCCEEDED sync_status=FAILED posts_created=3 assigned=3 uncovered=0'
+    assert command('daily-finalize', '--date', MONDAY.isoformat()).returncode == 2
+
+
+def test_only_an_administrator_sees_the_executions(centre):
+    assert centre.client.get('/admin/scheduler-runs').status_code == 401

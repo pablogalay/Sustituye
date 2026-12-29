@@ -2,16 +2,18 @@
 academic-year reset."""
 import logging
 import os
+from datetime import date, timedelta
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from ..core.clock import now_utc, today_local
 from ..core.deps import require_admin
 from ..backup import history_initialised
 from ..database import get_db
-from ..models import Absence, AssignmentStatistic, EmailLog, HallwayDuty
-from ..schemas import EmailLogOut, SyncPendingOut
+from ..models import Absence, AssignmentStatistic, EmailLog, HallwayDuty, SchedulerRun
+from ..schemas import EmailLogOut, SchedulerRunOut, SyncPendingOut
 
 router=APIRouter()
 log=logging.getLogger('sustituye.admin')
@@ -46,6 +48,21 @@ def sync_pending(request:Request):
         log.error('The sync service answered %s to /pending',response.status_code)
         raise HTTPException(502,'No se ha podido leer la lista de respuestas pendientes.')
     return response.json()
+def _attention(run:SchedulerRun,later:list[SchedulerRun],today:date)->list[str]:
+    """What is still a problem: a failure until the same job works again (for that day, if it is
+    the generation), and what the generation left pending until the day is over."""
+    if run.status=='FAILED':
+        same=[x for x in later if x.job==run.job and x.status=='SUCCEEDED' and (run.job!='DAILY_GENERATION' or x.run_date==run.run_date)]
+        return [] if same else ['FAILED']
+    if run.status!='SUCCEEDED' or run.run_date<today: return []
+    return [code for code,present in (('SYNC_FAILED',run.detail.get('sync_status')=='FAILED'),('BLOCKED',run.detail.get('blocked_assignments'))) if present]
+@router.get('/admin/scheduler-runs',response_model=list[SchedulerRunOut])
+def scheduler_runs(request:Request,db:Session=Depends(get_db)):
+    """The executions of the scheduled jobs in the last seven days, newest first (design 11.3)."""
+    require_admin(request)
+    rows=db.scalars(select(SchedulerRun).where(SchedulerRun.started_at>=now_utc()-timedelta(days=7)).order_by(SchedulerRun.id.desc())).all()
+    today=today_local()
+    return [SchedulerRunOut.model_validate(x).model_copy(update={'attention':_attention(x,rows[:i],today)}) for i,x in enumerate(rows)]
 @router.get('/admin/email-logs',response_model=list[EmailLogOut])
 def email_logs(request:Request,db:Session=Depends(get_db)):
     require_admin(request)

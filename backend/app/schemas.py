@@ -70,6 +70,11 @@ class SyncPendingOut(BaseModel):
     """An EducaMadrid answer that was not imported, and why (Phase 1C.3, D-19)."""
     response_id: str; username: str | None = None; date: str | None = None; period: str | None = None; class_group: str | None = None
     code: str; detail: str | None = None; assignment_ids: list[int] = []
+class SchedulerRunOut(BaseModel):
+    """An execution of a scheduled job. ``attention``: why an administrator should look at it, if so."""
+    id: int; job: str; run_date: date; trigger: str; status: str; started_at: UtcDatetime; finished_at: UtcDatetime | None
+    detail: dict; attention: list[Literal['FAILED','SYNC_FAILED','BLOCKED']] = []
+    model_config=ConfigDict(from_attributes=True)
 class EmailLogOut(BaseModel):
     id: int
     recipient_email: str
