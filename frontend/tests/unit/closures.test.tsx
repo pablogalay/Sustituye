@@ -34,6 +34,17 @@ describe('the days without class (017)',()=>{
     await user.click(screen.getByRole('button',{name:'Marcar'}));
     expect(await screen.findByText(/^Día marcado como día sin clase\. Ya estaban marcados .*\(Festivo local\)\. Para cambiarlo/)).toBeInTheDocument();
   });
+  it('does not count as marked a day that already had that same reason',async()=>{
+    server({'GET /school-closures':{body:[closure()]},'POST /school-closures':[{status:201,body:[closure()]},{status:201,body:[closure(),closure({id:6,date:'2099-09-08'})]}]});
+    render(<Closures/>);
+    await screen.findByText('Festivo local');
+    await fill(/^Desde/,FUTURE);await fill(/^Motivo/,'Festivo local');
+    await user.click(screen.getByRole('button',{name:'Marcar'}));
+    expect(await screen.findByText(/^Ya estaban marcados y conservan su motivo/)).toBeInTheDocument();
+    await fill(/^Desde/,FUTURE);await fill(/^Hasta/,'2099-09-08');await fill(/^Motivo/,'Festivo local');
+    await user.click(screen.getByRole('button',{name:'Marcar'}));
+    expect(await screen.findByText(/^Día marcado como día sin clase\. Ya estaban marcados/)).toBeInTheDocument();
+  });
   it('does not send a range that ends before it starts or is too long',async()=>{
     server({'GET /school-closures':{body:[]}});
     render(<Closures/>);

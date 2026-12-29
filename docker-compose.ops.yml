@@ -1,5 +1,6 @@
 # One-off operations (Phase 1C.0a). Never started by `docker compose up`.
 #
+#   docker compose build api
 #   docker compose -f docker-compose.yml -f docker-compose.ops.yml --profile ops run --rm migrate
 #
 # `migrate` runs `alembic upgrade head` with the MIGRATIONS role (sustituye_migrator,

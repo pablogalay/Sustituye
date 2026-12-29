@@ -6,8 +6,8 @@ la ventana de despliegue, y nunca durante la incidencia.
 
 **Antes de empezar**
 
-- Este documento solo describe. Ninguna orden de las que aparecen aquí se ha ejecutado al
-  escribirlo. Ejecutarlas en producción exige autorización expresa y un corte comunicado al
+- El procedimiento se ha ensayado en un Docker aislado (último apartado), nunca en producción.
+  Ejecutarlo en producción exige autorización expresa y un corte comunicado al
   centro.
 - Dos decisiones deben estar **tomadas y firmadas ANTES de la ventana** (Q5): D-18 y D-30
   (apartado «Decisiones pendientes»). Sin D-18 no hay caso D: si el servicio ya se reabrió, se
@@ -46,7 +46,7 @@ la ventana de despliegue, y nunca durante la incidencia.
 | 5 | Permisos de la versión anterior | Ver «Roles» (D-30) |
 | 6 | `backend/scripts/extract_delta.py` (delta del caso D, solo lectura y cifrado) | Probado con datos sintéticos (`tests/integration/test_extract_delta_pg.py`) |
 
-### Etiquetado de las imágenes y del commit (solo texto: no ejecutado)
+### Etiquetado de las imágenes y del commit
 
 ```bash
 # 1. Imagen que está en marcha ahora (nombre por defecto de Compose, sin image:)
@@ -79,9 +79,10 @@ almacén clásico una imagen local no tiene ninguno. Comprobado con Docker 29.6 
 - Hasta verificarlo (por ejemplo, comparando los archivos de la imagen con un commit), no se
   crea `prod-pre-1c` y el rollback no puede darse por preparado.
 
-Después del etiquetado, la versión nueva se construye con su propia etiqueta, por ejemplo
-`SUSTITUYE_TAG=1c-<AAAAMMDD> docker compose build`. La imagen anterior conserva su nombre
-`pre-1c`.
+Después del etiquetado, la versión nueva se construye con su propia etiqueta:
+`export SUSTITUYE_TAG=1c-<AAAAMMDD>` y `docker compose build`. La variable debe seguir definida al
+migrar y al arrancar: sin ella, Compose busca las imágenes `:local`. La imagen anterior conserva su
+nombre `pre-1c`.
 
 ## Casos (10.3)
 
@@ -198,7 +199,27 @@ No están tomadas. Este documento no elige ninguna.
 | P-9 | Falta espacio en disco para la base nueva conservando la fallida |
 | P-10 | Cualquier paso exigiría borrar la base de 1C antes de tener la restauración verificada |
 
-## Pendiente para la Fase 1C.6
+## Lo comprobado en el ensayo (1C.6)
 
-Las pruebas RB-01..RB-04 (arrancar de verdad la imagen anterior con la plantilla) necesitan
-Docker y las imágenes, y una autorización expresa. No se han hecho.
+El 29 de diciembre de 2026, en un proyecto de Docker aislado, con la versión anterior construida desde
+`5e43461` y la opción (b) de D-30 (superusuario):
+
+- **RB-01:** la plantilla arranca la versión anterior solo con uvicorn, y `availability` no cambia. Vale
+  para los casos A, C y D. Del caso B solo se ha probado el script inverso de propiedad.
+- **RB-02:** con su `CMD` original, la imagen anterior falla al migrar (`Can't locate revision`) y no toca
+  la base en 017. Una base **restaurada** en 008 tampoco le sirve si la imagen se construyó desde
+  `5e43461`, que solo conoce hasta la 007: otra razón para usar siempre la plantilla.
+- **RB-03 (caso D):** delta extraído y descifrado, volcado restaurado, el sync reimporta lo posterior al
+  despliegue y las altas manuales se repiten a partir del delta.
+- **RB-04:** se detectan las diez paradas. P-5, P-7 y P-9 no las detecta ningún programa: hay que mirarlo.
+
+Tres avisos que salieron del ensayo:
+
+- **El delta no incluye** los cambios de profesorado, horarios, grupos, aulas ni disponibilidades hechos
+  después de reabrir. Si los hubo, se repiten a mano, y antes que las ausencias que dependan de ellos.
+- **P-8:** la versión anterior arranca y deja entrar al administrador aunque no llegue a la base. Hay que
+  consultar algo, por ejemplo el listado de profesores, para saber que funciona.
+- **P-4** solo se aplica a una base en la revisión de 1C: `history_check` no puede leer una base en 008. Ahí
+  valen la revisión y los recuentos (P-3).
+
+Sigue pendiente ensayarlo con la imagen real de producción (P-1).

@@ -150,6 +150,8 @@ docker compose exec db psql -U substitutions -d substitutions
 # 5. Migraciones (rol de migraciones) y permisos, después de cada migración o restauración.
 #    El archivo es siempre grants.sql: los comentarios de las migraciones 012 a 014 que citan
 #    grants_1c0.sql son anteriores a su cambio de nombre.
+#    La migración usa la imagen de la API: hay que construirla antes, también al actualizar.
+docker compose build api
 docker compose -f docker-compose.yml -f docker-compose.ops.yml --profile ops run --rm migrate
 docker compose exec -T db psql -U sustituye_migrator -d substitutions -v ON_ERROR_STOP=1 < ops/roles/grants.sql
 
@@ -167,14 +169,15 @@ docker compose up --build -d
 Inicia sesión con las credenciales de administrador
 (por defecto `admin@school.local` / `admin123`).
 
-> **Nota:** la primera construcción del servicio `sync` incluye
-> `playwright install --with-deps chromium` y puede tardar varios minutos. Si no vas a usar
+> **Nota:** la primera construcción del servicio `sync` descarga la imagen oficial de
+> Playwright, con el navegador, y puede tardar varios minutos. Si no vas a usar
 > la sincronización con EducaMadrid puedes levantar solo lo esencial:
 > `docker compose up --build db api web`.
 
 > **Imágenes con nombre propio.** `docker-compose.yml` nombra las imágenes que construye
 > `sustituye-api`, `sustituye-web` y `sustituye-sync`, con la etiqueta `${SUSTITUYE_TAG:-local}`
-> (por ejemplo `SUSTITUYE_TAG=1c-20270110 docker compose build`), para que una construcción
+> (por ejemplo `export SUSTITUYE_TAG=1c-20270110`, que debe seguir definida al construir, al
+> migrar y al arrancar), para que una construcción
 > nueva no deje sin nombre la imagen anterior. Las imágenes construidas antes de este cambio
 > tienen el nombre por defecto de Compose (`<carpeta>-api`, ...): antes de la primera
 > construcción con el nombre nuevo hay que etiquetarlas para el rollback, como explica
@@ -401,7 +404,7 @@ ni `--confcutdir`: se saltarían esa protección.
 
 `requirements.txt` dice qué paquetes usa cada servicio y `requirements.lock` fija **todos**, también
 los indirectos, con el hash de sus archivos. Las imágenes instalan solo desde el `.lock`. Vale para
-Windows y Linux, con Python 3.12 o posterior. Para cambiar una versión, edita `requirements.txt` y
+Windows y Linux, con Python 3.12 y 3.13, las que se prueban. Para cambiar una versión, edita `requirements.txt` y
 regenera el otro desde la raíz del repositorio (igual para `sync/`); las que no cambies se conservan:
 
 ```bash
@@ -643,24 +646,27 @@ rama `fase-1c5`, sin publicar), probada con las mismas baterías:
   confirmar que una guardia se hizo (no es obligatorio, D-07); y ajustar la carga de un profesor;
 - en un curso cerrado solo asigna una corrección de administrador con motivo.
 
-**Subfase 1C.6 — calendario y ensayo: en curso** (migración `017_school_closures`, rama `fase-1c6`,
+**Subfase 1C.6 — calendario y ensayo: terminada en la rama** (migración `017_school_closures`, rama `fase-1c6`,
 sin publicar):
 
 - días sin clase, marcados por un administrador: ese día no se generan pasillos ni se registran
   ausencias, y la tarea diaria lo salta
   ([docs/tareas-programadas.md](docs/tareas-programadas.md));
-- las imágenes instalan versiones fijas, con sus hashes (`requirements.lock`, `package-lock.json`).
+- las imágenes instalan versiones fijas, con sus hashes (`requirements.lock`, `package-lock.json`);
+- el despliegue y el rollback se han ensayado enteros en un Docker aislado, con una copia real; los resultados
+  y lo que falta por probar están en [docs/acta-despliegue-1c.md](docs/acta-despliegue-1c.md).
 
 **Antes de cualquier despliegue falta**, como mínimo:
 
 - comprobar en el servidor que producción define un `JWT_SECRET` propio y qué revisión de
   Alembic tiene la base (D-JWT);
-- identificar la imagen y el commit que hay hoy en producción, por etiqueta y *digest* (P-1);
+- identificar la imagen y el commit que hay hoy en producción, por su Id (P-1);
 - decidir la estrategia de rollback tras reabrir el servicio y el rol que usaría la versión
   anterior (D-18 y D-30, documentadas en [docs/rollback.md](docs/rollback.md));
 - definir `SYNC_API_TOKEN` en el servidor (el preflight HOST lo comprueba, E-15);
 - registrar las tareas programadas en el servidor ([docs/tareas-programadas.md](docs/tareas-programadas.md));
-- completar la subfase 1C.6 y el ensayo integral con autorización expresa.
+- revisar y firmar lo que bloquea la ventana ([acta](docs/acta-despliegue-1c.md)), y desplegar solo con
+  autorización expresa.
 
 ---
 

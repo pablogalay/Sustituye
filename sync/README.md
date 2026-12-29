@@ -46,8 +46,8 @@ de EducaMadrid, y expone un pequeño endpoint HTTP (`POST /run`) para dispararlo
 docker compose up --build
 ```
 
-Esto construye la imagen de `sync` (incluye `playwright install --with-deps chromium`, por
-lo que la primera build tarda unos minutos) y la deja escuchando internamente en el puerto
+Esto construye la imagen de `sync` (parte de la imagen oficial de Playwright, así que
+la primera vez tarda unos minutos en descargarla) y la deja escuchando internamente en el puerto
 8080, solo accesible desde la red interna de Docker — no se publica ningún puerto al host.
 
 ## Cómo se dispara una ejecución
