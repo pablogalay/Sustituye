@@ -66,6 +66,10 @@ class AdminAbsenceUpdateIn(BaseModel):
     substitute_id: int | None = None
     # Required only to correct a session that has ended.
     reason: Reason | None = None
+class SyncPendingOut(BaseModel):
+    """An EducaMadrid answer that was not imported, and why (Phase 1C.3, D-19)."""
+    response_id: str; username: str | None = None; date: str | None = None; period: str | None = None; class_group: str | None = None
+    code: str; detail: str | None = None; assignment_ids: list[int] = []
 class EmailLogOut(BaseModel):
     id: int
     recipient_email: str

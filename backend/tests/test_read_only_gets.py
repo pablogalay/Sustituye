@@ -9,6 +9,7 @@ os.environ.setdefault('JWT_SECRET', 'test-secret')
 
 from datetime import date, time, timedelta
 
+import httpx
 import pyrage
 import pytest
 from fastapi.testclient import TestClient
@@ -84,7 +85,7 @@ def _headers(role):
 def _get_paths():
     today = today_local()
     paths = ['/auth/me', '/teachers', '/timeslots', '/groups', '/classrooms', '/availability', '/absences', '/statistics', '/dashboard',
-             '/admin/email-logs', '/reports/guard-duty.pdf', '/backup/export', '/backup/export/v2', '/hallway-duties',
+             '/admin/email-logs', '/admin/sync-pending', '/reports/guard-duty.pdf', '/backup/export', '/backup/export/v2', '/hallway-duties',
              f'/sessions/{PAST_MONDAY}/{MONDAY_SLOT}/teachers-status']
     for day in (PAST_MONDAY, today, today + timedelta(days=1), FUTURE_MONDAY, SATURDAY):
         paths.append(f'/hallway-duties?day={day}')
@@ -108,6 +109,7 @@ EXPECTED_STATUS = {'/backup/export': (410, 403)}
 @pytest.mark.parametrize('role', ['admin', 'teacher'])
 def test_get_endpoints_never_modify_the_database(role, monkeypatch):
     monkeypatch.setenv('BACKUP_RECIPIENT', str(pyrage.x25519.Identity.generate().to_public()))
+    monkeypatch.setattr('app.routers.admin.httpx.get', lambda *args, **kwargs: httpx.Response(200, json=[]))  # the sync service
     headers = _headers(role)
     before = _snapshot()
     for path in _get_paths():

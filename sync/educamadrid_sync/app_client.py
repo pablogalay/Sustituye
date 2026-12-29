@@ -5,9 +5,11 @@ class AppClientError(RuntimeError):
     """The API answered and refused. ``status`` and ``code`` classify it; the message is the
     one the API wrote for people."""
 
-    def __init__(self, message: str, status: int | None = None, code: str | None = None) -> None:
+    def __init__(self, message: str, status: int | None = None, code: str | None = None, detail: str | None = None,
+                 assignment_ids: list[int] | None = None) -> None:
         super().__init__(message)
-        self.status, self.code = status, code
+        self.status, self.code, self.detail = status, code, detail
+        self.assignment_ids = assignment_ids or []  # the duties that prevent it (D-19)
 
 
 class AppClient:
@@ -38,10 +40,10 @@ class AppClient:
                 body = response.json()
             except ValueError:
                 body = {}
-            detail = body.get("detail") if isinstance(body, dict) else None
-            code = body.get("code") if isinstance(body, dict) else None
-            raise AppClientError(f"Could not create absence: {response.status_code} {detail if isinstance(detail, str) else ''}".rstrip(),
-                                 response.status_code, code)
+            body = body if isinstance(body, dict) else {}
+            detail = body.get("detail") if isinstance(body.get("detail"), str) else None
+            raise AppClientError(f"Could not create absence: {response.status_code} {detail or ''}".rstrip(),
+                                 response.status_code, body.get("code"), detail, body.get("assignment_ids"))
         return response.json()
 
     def close(self) -> None:

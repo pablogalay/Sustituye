@@ -1,6 +1,8 @@
 """Tests for the internal FastAPI trigger service (server.py): the health
 check, and every branch of the token gate + error handling around /run."""
+import json
 import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -79,3 +81,17 @@ def test_i09_a_second_simultaneous_run_is_refused(monkeypatch):
         release.set()
         first.join(20)
     assert results == {"first": 200, "second": 409} and len(calls) == 1
+
+
+def test_pending_needs_the_token_and_lists_the_reasons(monkeypatch, tmp_path):
+    mapping_path = tmp_path / "field_mapping.json"
+    mapping_path.write_text(json.dumps({"response_id_column": "id", "columns": {"username": "U", "task_left": "T"}}), encoding="utf-8")
+    (tmp_path / "pending.json").write_text(json.dumps({"7": {"U": "ana", "T": "private task"}}), encoding="utf-8")
+    settings = SimpleNamespace(field_mapping_path=mapping_path, pending_responses_path=tmp_path / "pending.json",
+                               pending_reasons_path=tmp_path / "missing.json")
+    monkeypatch.setenv("SYNC_TRIGGER_TOKEN", "correct-token")
+    with patch("educamadrid_sync.server.get_settings", return_value=settings):
+        assert client.get("/pending").status_code == 403
+        response = client.get("/pending", headers={"X-Sync-Token": "correct-token"})
+    assert response.status_code == 200 and "private" not in response.text
+    assert [(item["response_id"], item["username"], item["code"]) for item in response.json()] == [("7", "ana", "NOT_TRIED")]

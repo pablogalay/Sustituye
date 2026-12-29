@@ -134,6 +134,7 @@ ADMIN_ONLY_REQUESTS = [
     ('post', '/teachers', {'first_name': 'X', 'last_name': 'Y', 'email': 'rbac@x.test', 'active': True}),
     ('put', '/teachers/1', {'first_name': 'X', 'last_name': 'Y', 'email': 'rbac2@x.test', 'active': True}),
     ('delete', '/teachers/1', None),
+    ('get', '/admin/sync-pending', None),
     ('put', '/availability', {'teacher_id': 1, 'entries': []}),
     ('patch', '/absences/1/force-assign', {'substitute_id': 1}),
     ('put', '/absences/1', {'date': '2026-09-17', 'timeslot_id': 1, 'class_group': 'X', 'classroom': 'X', 'task_left': 'X', 'substitute_id': None}),
@@ -394,6 +395,19 @@ def test_sync_educamadrid_reports_503_for_any_connection_failure(monkeypatch, ex
     monkeypatch.setattr('app.routers.admin.httpx.post', fake_post)
     response = client.post('/admin/sync-educamadrid', headers=admin_headers())
     assert response.status_code == 503
+
+
+def test_sync_pending_shows_the_administrator_what_was_not_imported(monkeypatch):
+    row = {'response_id': '7', 'username': 'ana', 'date': '2026-03-05', 'period': '8:25-9:20', 'class_group': '1A',
+           'code': 'COMMITMENT_REQUIRES_ADMIN', 'detail': 'x', 'assignment_ids': [3], 'task_left': 'never forwarded'}
+    asked = []
+    monkeypatch.setattr('app.routers.admin.httpx.get', lambda url, headers=None, timeout=None: asked.append(url) or httpx.Response(200, json=[row]))
+    response = client.get('/admin/sync-pending', headers=admin_headers())
+    assert response.status_code == 200 and response.json() == [{k: v for k, v in row.items() if k != 'task_left'}]
+    assert asked[0].endswith('/pending')
+    monkeypatch.setattr('app.routers.admin.httpx.get', lambda *a, **k: httpx.Response(500, text='internal path'))
+    failed = client.get('/admin/sync-pending', headers=admin_headers())
+    assert failed.status_code == 502 and 'internal' not in failed.text
 
 
 # --- guard-duty PDF report -----------------------------------------------------

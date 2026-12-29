@@ -1,8 +1,16 @@
 import json
 import logging
+import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def _write(path: Path, data: dict) -> None:
+    """Whole or not at all: another request may be reading it, and a run may die here."""
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def load_pending(path: Path) -> dict[str, dict]:
@@ -12,7 +20,7 @@ def load_pending(path: Path) -> dict[str, dict]:
 
 
 def save_pending(path: Path, pending: dict[str, dict]) -> None:
-    path.write_text(json.dumps(pending, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write(path, pending)
 
 
 def load_imported_ids(path: Path) -> set[str]:
@@ -23,8 +31,30 @@ def load_imported_ids(path: Path) -> set[str]:
 
 
 def save_imported_ids(path: Path, imported_ids: set[str]) -> None:
-    payload = {"imported_ids": sorted(imported_ids)}
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write(path, {"imported_ids": sorted(imported_ids)})
+
+
+def load_reasons(path: Path) -> dict[str, dict]:
+    """Why each pending response was not imported in the last run."""
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_reasons(path: Path, reasons: dict[str, dict]) -> None:
+    _write(path, reasons)
+
+
+def review_list(pending: dict[str, dict], reasons: dict[str, dict], columns: dict[str, str]) -> list[dict]:
+    """What an administrator needs to resolve each pending response, and no more: neither the
+    task nor the observations."""
+    listed = []
+    for response_id, row in sorted(pending.items(), key=lambda item: int(item[0]) if item[0].isdigit() else 0):
+        fields = {name: str(row.get(columns.get(name)) or "").strip() or None for name in ("username", "date", "period", "class_group")}
+        reason = reasons.get(response_id) or {"code": "NOT_TRIED", "detail": None}
+        listed.append({"response_id": response_id, **fields, "code": reason["code"], "detail": reason.get("detail"),
+                       "assignment_ids": reason.get("assignment_ids") or []})
+    return listed
 
 
 def merge_new_rows(

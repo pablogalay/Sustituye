@@ -11,28 +11,40 @@ from ..core.deps import require_admin
 from ..backup import history_initialised
 from ..database import get_db
 from ..models import Absence, AssignmentStatistic, EmailLog, HallwayDuty
-from ..schemas import EmailLogOut
+from ..schemas import EmailLogOut, SyncPendingOut
 
 router=APIRouter()
 log=logging.getLogger('sustituye.admin')
 
+def _ask_sync(method:str,path:str,timeout:float)->httpx.Response:
+    url=os.getenv('SYNC_SERVICE_URL','http://sync:8080')
+    send=httpx.post if method=='POST' else httpx.get
+    try: return send(f'{url}{path}',headers={'X-Sync-Token':os.getenv('SYNC_TRIGGER_TOKEN','')},timeout=timeout)
+    except httpx.RequestError:
+        raise HTTPException(503,'El servicio de sincronización con EducaMadrid no está disponible ahora mismo.')
 @router.post('/admin/sync-educamadrid')
 def sync_educamadrid(request:Request):
     """Triggers the EducaMadrid substitution sync service on demand. The service is
     only reachable on the internal Docker network; SYNC_TRIGGER_TOKEN is an extra
     guard since it drives real browser automation with EducaMadrid credentials."""
     require_admin(request)
-    url=os.getenv('SYNC_SERVICE_URL','http://sync:8080')
-    token=os.getenv('SYNC_TRIGGER_TOKEN','')
-    try:
-        response=httpx.post(f'{url}/run',headers={'X-Sync-Token':token},timeout=230.0)
-    except httpx.RequestError:
-        raise HTTPException(503,'El servicio de sincronización con EducaMadrid no está disponible ahora mismo.')
+    response=_ask_sync('POST','/run',230.0)
     if response.status_code==409:
         return JSONResponse(status_code=409,content={'detail':'Ya hay una sincronización en curso. Espera a que termine.','code':'sync_in_progress'})
     if response.status_code!=200:
         log.error('The sync service answered %s',response.status_code)  # its own log has the cause
         raise HTTPException(502,'La sincronización ha fallado. El motivo está en el registro del servicio de sincronización.')
+    return response.json()
+@router.get('/admin/sync-pending',response_model=list[SyncPendingOut])
+def sync_pending(request:Request):
+    """The answers of the form that were not imported, for an administrator to review: among
+    them, absences of teachers who had a duty in a session already ended (D-19). Each one is
+    tried again in every sync, so what is resolved leaves the list by itself."""
+    require_admin(request)
+    response=_ask_sync('GET','/pending',10.0)
+    if response.status_code!=200:
+        log.error('The sync service answered %s to /pending',response.status_code)
+        raise HTTPException(502,'No se ha podido leer la lista de respuestas pendientes.')
     return response.json()
 @router.get('/admin/email-logs',response_model=list[EmailLogOut])
 def email_logs(request:Request,db:Session=Depends(get_db)):

@@ -37,6 +37,7 @@ def _make_settings(tmp_path):
         headless=True, data_dir=data_dir,
         pending_responses_path=data_dir / "pending_responses.json",
         imported_ids_path=data_dir / "imported_ids.json",
+        pending_reasons_path=data_dir / "pending_reasons.json",
         log_path=data_dir / "sync.log",
         field_mapping_path=field_mapping_path,
     )
@@ -315,3 +316,24 @@ def test_main_exits_2_when_run_raises_an_unhandled_exception():
         with pytest.raises(SystemExit) as exc_info:
             run_module.main()
     assert exc_info.value.code == 2
+
+
+# --- the review list of the administrator (D-19) -----------------------------------
+
+
+def test_run_keeps_why_each_response_stayed_pending_until_it_is_imported(tmp_path):
+    def refuse(payload):
+        if payload["external_ref"] == "1":
+            raise AppClientError("409 x", 409, "COMMITMENT_REQUIRES_ADMIN", "Tiene una guardia", [31, 32])
+        if payload["external_ref"] == "2":
+            raise ValueError("invalid JSON")
+        return {"id": 1}
+
+    rows = [_row("1"), _row("2"), _row("3", Q01="nobody"), _row("4")]
+    _, settings = _run_with(tmp_path, rows, _fake_app_client(create_absence_side_effect=refuse))
+    reasons = json.loads(settings.pending_reasons_path.read_text(encoding="utf-8"))
+    assert reasons["1"] == {"code": "COMMITMENT_REQUIRES_ADMIN", "detail": "Tiene una guardia", "assignment_ids": [31, 32]}
+    assert (reasons["2"], reasons["3"]["code"], set(reasons)) == ({"code": "UNEXPECTED", "detail": None}, "MAPPING", {"1", "2", "3"})
+
+    _run_with(tmp_path, [], _fake_app_client())
+    assert list(json.loads(settings.pending_reasons_path.read_text(encoding="utf-8"))) == ["3"]

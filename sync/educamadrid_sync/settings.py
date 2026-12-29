@@ -29,6 +29,7 @@ class Settings:
 
         self.data_dir = DATA_DIR
         self.pending_responses_path = DATA_DIR / "pending_responses.json"
+        self.pending_reasons_path = self.data_dir / "pending_reasons.json"
         self.imported_ids_path = DATA_DIR / "imported_ids.json"
         self.log_path = DATA_DIR / "sync.log"
 

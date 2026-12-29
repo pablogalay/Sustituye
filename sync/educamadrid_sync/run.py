@@ -58,6 +58,7 @@ def run() -> dict:
 
     imported_count = 0
     error_count = 0
+    reasons = {}  # of this run: what the administrator reviews (D-19)
     for response_id, row in list(pending.items()):
         try:
             payload = mapping.map_response_to_absence(row, field_mapping, teacher_lookup, timeslot_lookup)
@@ -66,6 +67,10 @@ def run() -> dict:
             client.create_absence({**payload, "external_ref": response_id})
         except (mapping.MappingError, AppClientError) as exc:
             logger.warning("Leaving response %s pending: %s", response_id, exc)
+            if isinstance(exc, AppClientError):
+                reasons[response_id] = {"code": exc.code or f"HTTP_{exc.status}", "detail": exc.detail, "assignment_ids": exc.assignment_ids}
+            else:
+                reasons[response_id] = {"code": "MAPPING", "detail": str(exc)}
             error_count += 1
             continue
         except httpx.TransportError:
@@ -73,6 +78,7 @@ def run() -> dict:
             raise
         except Exception:
             logger.exception("Leaving response %s pending after an unexpected error", response_id)
+            reasons[response_id] = {"code": "UNEXPECTED", "detail": None}
             error_count += 1
             continue
 
@@ -82,6 +88,7 @@ def run() -> dict:
         imported_count += 1
 
     client.close()
+    state_store.save_reasons(settings.pending_reasons_path, reasons)
 
     logger.info(
         "Sync finished: %d fetched (%d complete), %d imported, %d left pending",
