@@ -22,3 +22,9 @@ export const todayIso=()=>madridDateIso(new Date());
 export const formatActivityDate=(iso:string,options:Intl.DateTimeFormatOptions={})=>{const [y,m,d]=iso.split('-').map(Number);return new Date(Date.UTC(y,m-1,d)).toLocaleDateString('es-ES',{timeZone:'UTC',...options})};
 // Formats a UTC instant as Madrid wall-clock time.
 export const formatInstant=(iso:string)=>new Date(iso).toLocaleString('es-ES',{timeZone:SCHOOL_TIME_ZONE,dateStyle:'short',timeStyle:'short'});
+// Madrid wall-clock time of an instant as 'YYYY-MM-DD HH:MM', which sorts as text.
+const wallClock=new Intl.DateTimeFormat('sv-SE',{timeZone:SCHOOL_TIME_ZONE,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+const reached=(date:string,time:string)=>`${date} ${time.slice(0,5)}`<=wallClock.format(new Date());
+// Same rules as the backend (services/sessions.py): only to show the right options, it decides.
+export const sessionStarted=(date:string,slot?:Slot)=>!!slot&&reached(date,slot.start_time);
+export const sessionEnded=(date:string,slot?:Slot)=>!!slot&&reached(date,slot.end_time);

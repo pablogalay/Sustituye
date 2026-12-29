@@ -8,12 +8,14 @@ import type {Dayjs} from 'dayjs';
 import type {Teacher,Group,Classroom,Slot,Absence,TeacherStatusEntry} from '../types/index';
 import {STATUS_LABEL,STATUS_COLOR,STATUS_GROUP,STATUS_PRIORITY} from '../constants';
 import {api} from '../services/api';
-import {slotRange,WEEKDAY_BY_DAY_INDEX,isWeekend} from '../utils/dates';
+import {slotRange,WEEKDAY_BY_DAY_INDEX,isWeekend,sessionEnded} from '../utils/dates';
+import {CorrectionReason} from './CorrectionReason';
 
 export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms,onClose,onSaved}:{absence:Absence|null;teachers:Teacher[];slots:Slot[];groups:Group[];classrooms:Classroom[];onClose:()=>void;onSaved:()=>void}){
   const [form,setForm]=useState<{date:string;period:number|'';class_group:string;classroom:string;task_left:string;observations:string}|null>(null);
   const [selectedSubstitute,setSelectedSubstitute]=useState<TeacherStatusEntry|null>(null);
   const [teacherStatuses,setTeacherStatuses]=useState<TeacherStatusEntry[]>([]);
+  const [reason,setReason]=useState('');
   const [saving,setSaving]=useState(false);
   const [error,setError]=useState('');
 
@@ -36,7 +38,7 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
     } else {
       setSelectedSubstitute(null);
     }
-    setError('');
+    setError('');setReason('');
   },[absence?.id]);
 
   const genericSessions=useMemo(()=>{const byPeriod=new Map<number,Slot>();slots.forEach(s=>{if(!byPeriod.has(s.period_number))byPeriod.set(s.period_number,s)});return [...byPeriod.values()].sort((a,b)=>a.period_number-b.period_number)},[slots]);
@@ -68,14 +70,21 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
   const newSubstituteName=selectedSubstitute?`${selectedSubstitute.first_name} ${selectedSubstitute.last_name}`:'';
   const sortedStatuses=[...teacherStatuses].sort((a,b)=>STATUS_PRIORITY[a.status]-STATUS_PRIORITY[b.status]||a.last_name.localeCompare(b.last_name));
 
+  // A new date or session cancels this absence and registers another one (D-03).
+  const sessionChanged=form.date!==absence.date||(resolvedTimeslotId!==undefined&&resolvedTimeslotId!==absence.timeslot_id);
+  const slotOf=(id?:number)=>slots.find(s=>s.id===id);
+  const corrects=((sessionChanged||substituteChanged)&&sessionEnded(absence.date,slotOf(absence.timeslot_id)))
+    ||(sessionChanged&&newSubstituteId!==null&&sessionEnded(form.date,slotOf(resolvedTimeslotId)));
+
   const save=async()=>{
     if(!resolvedTimeslotId){setError('La fecha elegida no tiene sesiones lectivas.');return}
     if(!form.class_group.trim()||!form.classroom.trim()||!form.task_left.trim()){setError('Grupo, aula y tarea son obligatorios.');return}
+    if(corrects&&!reason.trim()){setError('Indica el motivo de la corrección.');return}
     try{
       setSaving(true);setError('');
       await api('/absences/'+absence.id,{method:'PUT',body:JSON.stringify({
         date:form.date,timeslot_id:resolvedTimeslotId,class_group:form.class_group,classroom:form.classroom,
-        task_left:form.task_left,observations:form.observations||null,substitute_id:newSubstituteId,
+        task_left:form.task_left,observations:form.observations||null,substitute_id:newSubstituteId,reason:corrects?reason:null,
       })});
       onSaved();
     }catch(e:any){setError(e.message)}finally{setSaving(false)}
@@ -119,6 +128,8 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
           <Alert severity="info">Se restará la guardia a {oldSubstituteName||'nadie (no había sustituto/a)'} y se sumará a {newSubstituteName}. Ambos recibirán un correo automático.</Alert>}
         {substituteChanged&&!newSubstituteId&&originalSubstituteId&&
           <Alert severity="info">La ausencia quedará pendiente sin sustituto/a y se le devolverá (liberará) la guardia contabilizada a {oldSubstituteName}.</Alert>}
+        {sessionChanged&&<Alert severity="info">La ausencia actual quedará anulada y se registrará otra con la fecha y la sesión nuevas.</Alert>}
+        {corrects&&<CorrectionReason value={reason} onChange={setReason}/>}
         {error&&<Alert severity="error">{error}</Alert>}
       </Stack>
     </DialogContent>
