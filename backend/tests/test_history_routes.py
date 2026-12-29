@@ -559,3 +559,10 @@ def test_a_request_that_loses_a_deadlock_runs_again_whole(client, sessions, admi
     assert answer.status_code == status and len(calls) == min(failures + 1, 3)
     with sessions() as db: assert db.scalar(select(func.count()).select_from(Absence)) == (status == 201)
     if status == 503: assert (answer.json()['code'], answer.headers['Retry-After']) == ('CONCURRENT_CHANGE', '2')
+
+
+def test_an_identical_absence_is_refused_with_its_own_code(client, sessions, admin):
+    assert register(client, admin).status_code == 201
+    again = register(client, admin)
+    assert (again.status_code, again.json().get('code')) == (409, 'DUPLICATE_ABSENCE') and 'idéntica' in again.json()['detail']
+    with sessions() as db: assert db.scalar(select(func.count()).select_from(Absence)) == 1

@@ -1,9 +1,13 @@
 """Load and corridor generation on a real PostgreSQL 16 (Phase 1C.4, design 1.8, D-06, D-20,
 D-21), through the API as sustituye_app. Synthetic data only."""
+import json
 from datetime import timedelta
 
+import pyrage
 import pytest
 from sqlalchemy import text
+
+from scripts.verify_backup import verify_document
 
 from .helpers import seed_school
 from .history_helpers import absence, assign, one, operation
@@ -118,3 +122,20 @@ def test_generation_neither_uses_the_absent_nor_retries_a_pending_absence(pg_cli
         assert one(conn, "SELECT count(*) FROM duty_assignments WHERE activity_type = 'SUBSTITUTION'") == 0
     matches(pg_client, admin_headers, clean_db)
     consistent(clean_db)
+
+
+def test_statistics_match_what_an_offline_copy_adds_up_to(pg_client, admin_headers, clean_db, pg_sessionmaker, monkeypatch):
+    """The encrypted export, checked by the offline verifier, holds everything the load needs."""
+    key = pyrage.x25519.Identity.generate()
+    monkeypatch.setenv('BACKUP_RECIPIENT', str(key.to_public()))
+    slots, t = seed_school(pg_sessionmaker, teachers=8)
+    for week in range(3): pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY + timedelta(weeks=week), slots['Monday'], t[week]))
+    document = json.loads(pyrage.decrypt(pg_client.get('/backup/export/v2', headers=admin_headers).content, [key]))
+    assert verify_document(document).errors == []
+    tables = document['tables']
+    loads = {}
+    for row in tables['load_adjustments']: loads[row['teacher_id']] = loads.get(row['teacher_id'], 0) + float(row['amount'])
+    for row in tables['duty_assignments']:
+        if row['status'] in ('ASSIGNED', 'COMPLETED'): loads[row['teacher_id']] = loads.get(row['teacher_id'], 0) + float(row['weight'] or 0)
+    answer = pg_client.get('/statistics', headers=admin_headers).json()
+    assert {p['teacher']['id']: p['total'] + p['hallway_total'] for p in answer if p['total'] + p['hallway_total']} == loads and len(loads) > 3

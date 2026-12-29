@@ -252,7 +252,7 @@ def test_a_failed_request_leaves_no_key_and_the_key_stays_usable(pg_client, admi
     assert pg_client.post('/absences', headers=admin_headers, json=body).status_code == 201  # an identical absence exists
     before = counts(app_engine)
     duplicate = pg_client.post('/absences', headers={**admin_headers, 'Idempotency-Key': KEY}, json=body)
-    assert duplicate.status_code == 409 and 'idéntica' in duplicate.json()['detail']
+    assert (duplicate.status_code, duplicate.json().get('code')) == (409, 'DUPLICATE_ABSENCE') and 'idéntica' in duplicate.json()['detail']
     assert counts(app_engine) == before  # the claimed key was rolled back with the request
     existing = pg_client.get('/absences', headers=admin_headers).json()[0]['id']
     assert pg_client.delete(f'/absences/{existing}', headers=admin_headers).status_code == 204

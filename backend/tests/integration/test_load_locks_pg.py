@@ -230,3 +230,23 @@ def test_k05_a_cascade_stays_in_the_locked_sessions(school, monkeypatch):
     assert len(touched) >= 3 and {r.teacher_id for r in touched} <= locked.teachers
     assert {(r.session_date, r.timeslot_id) for r in touched} == set(locked.sessions)
     consistent(school.engine)
+
+
+def test_l06_absences_moved_across_two_dates_in_opposite_directions(school):
+    """The flow with two dates in one transaction, against itself, cancellations and assignments."""
+    client, headers, t = school.client, school.headers, school.t
+    for week in range(0, 24, 2):
+        a, b = MONDAY + timedelta(weeks=week), MONDAY + timedelta(weeks=week + 1)
+        first, second, third = (school.register(day, who).json()['id'] for day, who in ((a, t[0]), (b, t[1]), (a, t[2])))
+        def edit(need, day, substitute=None):
+            return client.put(f'/absences/{need}', headers=headers, json={'date': str(day), 'timeslot_id': school.slot, 'class_group': 'PgG', 'classroom': 'PgR',
+                                                                          'task_left': 'x', 'observations': None, 'substitute_id': substitute})
+        jobs = [lambda: edit(first, b), lambda: edit(second, a), lambda: client.delete(f'/absences/{third}', headers=headers),
+                lambda: client.post('/hallway-duties/generate', headers=headers, params={'day': str(b)})]
+        barrier = threading.Barrier(len(jobs))
+        def go(job):
+            barrier.wait(30)
+            return job()
+        with ThreadPoolExecutor(len(jobs)) as pool: answers = list(pool.map(go, jobs))
+        assert [r.status_code for r in answers] == [200, 200, 204, 200], [r.text for r in answers]
+    consistent(school.engine)

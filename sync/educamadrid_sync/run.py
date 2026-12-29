@@ -64,7 +64,14 @@ def run() -> dict:
             payload = mapping.map_response_to_absence(row, field_mapping, teacher_lookup, timeslot_lookup)
             # The API uses it as the idempotency key: if this run dies between its answer and the
             # ledger below, the next one gets the same absence instead of a second one (5.6).
-            client.create_absence({**payload, "external_ref": response_id})
+            try:
+                client.create_absence({**payload, "external_ref": response_id})
+            except AppClientError as exc:
+                # The same form sent twice: what it asks for is registered. Kept pending, it
+                # would come back by itself the day somebody cancels that absence (D-29).
+                if exc.code != "DUPLICATE_ABSENCE":
+                    raise
+                logger.info("Response %s repeats an absence already registered", response_id)
         except (mapping.MappingError, AppClientError) as exc:
             logger.warning("Leaving response %s pending: %s", response_id, exc)
             if isinstance(exc, AppClientError):

@@ -176,7 +176,8 @@ def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db))
         Absence.observations==payload.observations,
         Absence.status.is_distinct_from('CANCELLED'),
     ))
-    if duplicate: raise HTTPException(409,'Ya existe una sustitución idéntica registrada')
+    # The sync takes this code as "already registered" and does not send that answer again.
+    if duplicate: return _conflict('Ya existe una sustitución idéntica registrada','DUPLICATE_ABSENCE')
 
     # Order of design 2.4: closings, needs, assignments. The operation is written here, after
     # the locks. This teacher may already be covering someone else's absence, or a corridor,

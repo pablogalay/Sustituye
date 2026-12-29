@@ -8,6 +8,7 @@ import {dayShort,slotRange,todayIso,formatActivityDate,sessionEnded} from '../ut
 import {AdminEditAbsenceDialog} from '../components/AdminEditAbsenceDialog';
 import {CancelAbsenceDialog} from '../components/CancelAbsenceDialog';
 import {CorrectionReason} from '../components/CorrectionReason';
+import {ResolveDuties} from '../components/ResolveDuties';
 import {Empty} from '../components/Feedback';
 
 export function Substitutions({admin,teachers,slots,groups,classrooms,currentTeacherId}:{admin:boolean;teachers:Teacher[];slots:Slot[];groups:Group[];classrooms:Classroom[];currentTeacherId?:number}){
@@ -18,6 +19,7 @@ export function Substitutions({admin,teachers,slots,groups,classrooms,currentTea
   const [teacherStatuses,setTeacherStatuses]=useState<TeacherStatusEntry[]>([]);
   const [selectedSubstitute,setSelectedSubstitute]=useState<TeacherStatusEntry|null>(null);
   const [assignReason,setAssignReason]=useState('');
+  const [assignBlock,setAssignBlock]=useState<{message:string;ids:number[]}|null>(null);
   const [assigning,setAssigning]=useState(false);
   const [cancelTarget,setCancelTarget]=useState<Absence|null>(null);
   const [assignedSnackbar,setAssignedSnackbar]=useState(false);
@@ -32,17 +34,17 @@ export function Substitutions({admin,teachers,slots,groups,classrooms,currentTea
   const classroomName=(a:Absence)=>a.classroom_name||classrooms.find(x=>x.id===a.classroom_id)?.name||'Aula';
   const slotOf=(a:Absence)=>slots.find(s=>s.id===a.timeslot_id);
   const summary=(a:Absence)=>{const slot=slotOf(a);return `${teacherName(a.absent_teacher_id)} · ${formatActivityDate(a.date)} · ${slot?`${dayShort[slot.weekday]} · ${slotRange(slot)}`:'Sesión'} · ${groupName(a)}`};
-  const openAssign=(a:Absence)=>{setAssignTarget(a);setSelectedSubstitute(null);setAssignReason('')};
+  const openAssign=(a:Absence)=>{setAssignTarget(a);setSelectedSubstitute(null);setAssignReason('');setAssignBlock(null)};
   const closeAssign=()=>{if(!assigning){setAssignTarget(null);setSelectedSubstitute(null)}};
   const confirmAssign=async()=>{
     if(!assignTarget||!selectedSubstitute)return;
     try{
-      setAssigning(true);setError('');
+      setAssigning(true);setError('');setAssignBlock(null);
       await api(`/absences/${assignTarget.id}/force-assign`,{method:'PATCH',body:JSON.stringify({substitute_id:selectedSubstitute.id,reason:assignEnded?assignReason:null})});
       await refreshRows();
       setAssignedSnackbar(true);
       setAssignTarget(null);setSelectedSubstitute(null);
-    }catch(e:any){setError(e.message)}finally{setAssigning(false)}
+    }catch(e:any){if(assignEnded&&e.body?.assignment_ids)setAssignBlock({message:e.message,ids:e.body.assignment_ids});else setError(e.message)}finally{setAssigning(false)}
   };
   const targetSlot=assignTarget&&slotOf(assignTarget);
   const assignEnded=!!assignTarget&&!!targetSlot&&sessionEnded(assignTarget.date,targetSlot);
@@ -63,7 +65,7 @@ export function Substitutions({admin,teachers,slots,groups,classrooms,currentTea
             getOptionDisabled={o=>o.status==='ABSENT'}
             isOptionEqualToValue={(o,v)=>o.id===v.id}
             value={selectedSubstitute}
-            onChange={(_,value)=>setSelectedSubstitute(value)}
+            onChange={(_,value)=>{setSelectedSubstitute(value);setAssignBlock(null)}}
             noOptionsText="No hay profesorado activo disponible"
             renderOption={(props,option)=>{
               const {key,...rest}=props as any;
@@ -78,6 +80,7 @@ export function Substitutions({admin,teachers,slots,groups,classrooms,currentTea
           />
           {forcingAssignment&&<Alert severity="warning">Estás asignando a un profesor que no tiene guardia o ya está ocupado en esta franja. ¿Deseas forzar la asignación?</Alert>}
           {assignEnded&&<CorrectionReason value={assignReason} onChange={setAssignReason}/>}
+          {assignBlock&&<><Alert severity="error">{assignBlock.message}</Alert><ResolveDuties assignmentIds={assignBlock.ids} onResolved={()=>{setAssignBlock(null);confirmAssign()}}/></>}
         </Stack>}
       </DialogContent>
       <DialogActions>

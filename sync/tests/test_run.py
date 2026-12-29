@@ -337,3 +337,14 @@ def test_run_keeps_why_each_response_stayed_pending_until_it_is_imported(tmp_pat
 
     _run_with(tmp_path, [], _fake_app_client())
     assert list(json.loads(settings.pending_reasons_path.read_text(encoding="utf-8"))) == ["3"]
+
+
+def test_an_answer_already_registered_as_an_identical_absence_is_done_with(tmp_path):
+    """The same form sent twice. Were the second answer kept, it would come back by itself the
+    day somebody cancels the absence of the first (D-29)."""
+    refused = AppClientError("409", 409, "DUPLICATE_ABSENCE", "Ya existe")
+    client = _fake_app_client(create_absence_side_effect=[{"id": 1}, refused])
+    result, settings = _run_with(tmp_path, [_row("101"), _row("102")], client)
+    assert (result["imported"], result["pending"]) == (2, 0)
+    assert json.loads(settings.pending_responses_path.read_text(encoding="utf-8")) == {}
+    assert json.loads(settings.imported_ids_path.read_text(encoding="utf-8")) == {"imported_ids": ["101", "102"]}

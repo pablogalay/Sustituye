@@ -10,12 +10,14 @@ import {STATUS_LABEL,STATUS_COLOR,STATUS_GROUP,STATUS_PRIORITY} from '../constan
 import {api} from '../services/api';
 import {slotRange,WEEKDAY_BY_DAY_INDEX,isWeekend,sessionEnded} from '../utils/dates';
 import {CorrectionReason} from './CorrectionReason';
+import {ResolveDuties} from './ResolveDuties';
 
 export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms,onClose,onSaved}:{absence:Absence|null;teachers:Teacher[];slots:Slot[];groups:Group[];classrooms:Classroom[];onClose:()=>void;onSaved:()=>void}){
   const [form,setForm]=useState<{date:string;period:number|'';class_group:string;classroom:string;task_left:string;observations:string}|null>(null);
   const [selectedSubstitute,setSelectedSubstitute]=useState<TeacherStatusEntry|null>(null);
   const [teacherStatuses,setTeacherStatuses]=useState<TeacherStatusEntry[]>([]);
   const [reason,setReason]=useState('');
+  const [blockedBy,setBlockedBy]=useState<number[]>([]);
   const [saving,setSaving]=useState(false);
   const [error,setError]=useState('');
 
@@ -38,7 +40,7 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
     } else {
       setSelectedSubstitute(null);
     }
-    setError('');setReason('');
+    setError('');setReason('');setBlockedBy([]);
   },[absence?.id]);
 
   const genericSessions=useMemo(()=>{const byPeriod=new Map<number,Slot>();slots.forEach(s=>{if(!byPeriod.has(s.period_number))byPeriod.set(s.period_number,s)});return [...byPeriod.values()].sort((a,b)=>a.period_number-b.period_number)},[slots]);
@@ -81,13 +83,13 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
     if(!form.class_group.trim()||!form.classroom.trim()||!form.task_left.trim()){setError('Grupo, aula y tarea son obligatorios.');return}
     if(corrects&&!reason.trim()){setError('Indica el motivo de la corrección.');return}
     try{
-      setSaving(true);setError('');
+      setSaving(true);setError('');setBlockedBy([]);
       await api('/absences/'+absence.id,{method:'PUT',body:JSON.stringify({
         date:form.date,timeslot_id:resolvedTimeslotId,class_group:form.class_group,classroom:form.classroom,
         task_left:form.task_left,observations:form.observations||null,substitute_id:newSubstituteId,reason:corrects?reason:null,
       })});
       onSaved();
-    }catch(e:any){setError(e.message)}finally{setSaving(false)}
+    }catch(e:any){setError(e.message);if(corrects&&e.body?.assignment_ids)setBlockedBy(e.body.assignment_ids)}finally{setSaving(false)}
   };
 
   return <Dialog open={!!absence} onClose={()=>!saving&&onClose()} fullWidth maxWidth="sm">
@@ -111,7 +113,7 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
           getOptionDisabled={o=>o.status==='ABSENT'}
           isOptionEqualToValue={(o,v)=>o.id===v.id}
           value={selectedSubstitute}
-          onChange={(_,value)=>setSelectedSubstitute(value)}
+          onChange={(_,value)=>{setSelectedSubstitute(value);setBlockedBy([])}}
           noOptionsText="No hay profesorado activo disponible"
           renderOption={(props,option)=>{
             const {key,...rest}=props as any;
@@ -131,6 +133,7 @@ export function AdminEditAbsenceDialog({absence,teachers,slots,groups,classrooms
         {sessionChanged&&<Alert severity="info">La ausencia actual quedará anulada y se registrará otra con la fecha y la sesión nuevas.</Alert>}
         {corrects&&<CorrectionReason value={reason} onChange={setReason}/>}
         {error&&<Alert severity="error">{error}</Alert>}
+        {blockedBy.length>0&&<ResolveDuties assignmentIds={blockedBy} onResolved={()=>{setBlockedBy([]);save()}}/>}
       </Stack>
     </DialogContent>
     <DialogActions>
