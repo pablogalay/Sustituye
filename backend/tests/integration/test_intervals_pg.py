@@ -12,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 
 from .conftest import admin_engine, reset_schema, run_alembic, truncate_all
 from .history_helpers import absence, assign, close, one, operation, seed_people, year
+from .test_history_backfill import FUTURE
 
 MONDAY = date(2099, 9, 7)
 RESTRICT = '23001'  # restrict_violation, raised by the duty_assignments guard
@@ -370,6 +371,85 @@ def test_c05_a_new_assignment_overlapping_a_legacy_one_cannot_be_committed(legac
     assert f"ASSIGNMENT {legacy.id}" in str(error.orig)  # neither the GiST (LEGACY left out) nor 009 (another session) see it
     with pg_engine.connect() as conn:
         assert one(conn, "SELECT count(*) FROM duty_assignments WHERE mode <> 'LEGACY'") == 0
+
+
+@pytest.mark.parametrize('newcomer', ['assignment', 'absence'])
+def test_a_live_legacy_assignment_occupies_until_a_correction_releases_it(legacy_school, pg_engine, newcomer):
+    """Phase 4. t3 holds a future LEGACY substitution made by the backfill. While it lives, t3 gets
+    neither another assignment nor an absence in that session; released by an ADMIN CORRECTION (its old
+    column emptied, as the projection of 1C.2 will do, 3.3), both are accepted."""
+    ids = legacy_school
+    t3, session = ids['t'][3], ids['slots'][0]
+    with pg_engine.begin() as conn:
+        legacy = one(conn, "SELECT id FROM duty_assignments WHERE absence_id = :i AND mode = 'LEGACY' AND status = 'ASSIGNED'", i=ids['abs']['future_sub'])
+        need = absence(conn, FUTURE, session, ids['t'][2])
+
+    def build(conn):
+        if newcomer == 'assignment': assign(conn, operation(conn), t3, absence_id=need)
+        else: absence(conn, FUTURE, session, t3)
+
+    with pg_engine.connect() as conn:
+        with pytest.raises(DBAPIError) as error:
+            with conn.begin(): build(conn)
+    assert diag(error.value)[0] == EXCLUSION, error.value
+    with pg_engine.begin() as conn:
+        close(conn, legacy, 'RELEASED', operation(conn, 'CORRECTION', 'ADMIN', 'synthetic'), end_reason='CORRECTION')
+        conn.execute(text('UPDATE absences SET substitute_teacher_id = NULL WHERE id = :i'), {'i': ids['abs']['future_sub']})
+    with pg_engine.begin() as conn: build(conn)
+
+
+def test_an_annulled_legacy_assignment_no_longer_occupies(legacy_school, pg_engine):
+    """Phase 4. C-05 once the past LEGACY assignment is annulled by a correction: the new one commits."""
+    ids = legacy_school
+    with pg_engine.begin() as conn:
+        tuesday = one(conn, "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Tuesday',1,'09:00','09:55') RETURNING id")
+        need = absence(conn, ids['tuesday'], tuesday, ids['t'][1])
+        conn.execute(text("UPDATE duty_assignments SET status = 'ANNULLED', annulled_operation_id = :o, annulled_reason = 'RECORD_ERROR' WHERE absence_id = :i"),
+                     {'o': operation(conn, 'CORRECTION', 'ADMIN', 'synthetic'), 'i': ids['legacy']})
+    with pg_engine.begin() as conn:
+        assign(conn, operation(conn), ids['t'][5], absence_id=need)
+
+
+# ------------------------------------------------------------------ Phase 4: order inside one transaction
+
+@pytest.mark.parametrize('first', ['assignment', 'absence'])
+def test_an_assignment_and_an_absence_in_one_transaction_are_refused_in_both_orders(clean_db, first):
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn: need = absence(conn, MONDAY, p1, t[0])
+    steps = [lambda c: assign(c, operation(c), t[2], absence_id=need), lambda c: absence(c, MONDAY, p1, t[2])]
+    if first == 'absence': steps.reverse()
+    refused(clean_db, lambda c: [step(c) for step in steps], *CONFLICT)
+
+
+@pytest.mark.parametrize('obstacle', ['assignment', 'absence'])
+def test_a_conflict_that_disappears_before_the_commit_is_not_a_conflict(clean_db, obstacle):
+    """The new assignment is written FIRST, while the obstacle still stands, and the obstacle is
+    removed afterwards in the same transaction: only the state at COMMIT counts (3.2)."""
+    (p1, _), t = school(clean_db)
+    with clean_db.begin() as conn:
+        need = absence(conn, MONDAY, p1, t[0])
+        blocking = absence(conn, MONDAY, p1, t[2]) if obstacle == 'absence' else \
+            assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[1]))
+    with clean_db.begin() as conn:
+        created = assign(conn, operation(conn), t[2], absence_id=need)
+        if obstacle == 'assignment': close(conn, blocking, 'RELEASED', operation(conn), end_reason='TEACHER_ABSENT')
+        else: conn.execute(text("UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i"),
+                           {'o': operation(conn, 'ABSENCE_CANCEL', 'ADMIN'), 'i': blocking})
+    with clean_db.connect() as conn:
+        assert one(conn, "SELECT array_agg(id) FROM duty_assignments WHERE teacher_id = :t AND status = 'ASSIGNED'", t=t[2]) == [created]
+
+
+@pytest.mark.parametrize('change', ['timeslot_id', 'date', 'absent_teacher_id'])
+def test_an_absence_moved_onto_an_assignment_is_refused(clean_db, change):
+    """Design 3.1, branch ABSENT: not only new absences; another session, date or absent teacher too."""
+    (p1, p2), t = school(clean_db)
+    other_day = date(2099, 9, 14)
+    origin = {'timeslot_id': (MONDAY, p2, t[2]), 'date': (other_day, p1, t[2]), 'absent_teacher_id': (MONDAY, p1, t[3])}[change]
+    target = {'timeslot_id': p1, 'date': MONDAY, 'absent_teacher_id': t[2]}[change]
+    with clean_db.begin() as conn:
+        assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
+        moved = absence(conn, *origin)
+    refused(clean_db, lambda c: c.execute(text(f'UPDATE absences SET {change} = :v WHERE id = :i'), {'v': target, 'i': moved}), *CONFLICT)
 
 
 # ------------------------------------------------------------------ D-06: one 409 with one code (API)
