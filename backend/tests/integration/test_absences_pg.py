@@ -11,7 +11,7 @@ from .history_helpers import absence, assign, close, one, operation
 from .test_history_backfill import ACTIVE_PAST, FUTURE
 from .test_history_compat import history_state, migrated  # noqa: F401  (fixture)
 from .test_intervals_pg import MONDAY
-from .test_writes_concurrency_pg import consistent
+from .test_writes_concurrency_pg import at_once, consistent
 
 
 def payload(day, slot, absent, **extra):
@@ -146,3 +146,74 @@ def test_a_legacy_duty_is_not_annulled_yet(migrated):  # noqa: F811
     answer = client.post(f"/assignments/{refused['assignment_ids'][0]}/annul", headers=headers, json={'annulled_reason': 'NOT_PERFORMED', 'reason': 'x'})
     assert (answer.status_code, answer.json()['code']) == (409, 'COMMITMENT_REQUIRES_ADMIN')
     assert history_state(engine) == before
+
+
+# ------------------------------------------------------------------ K-05 and the same thing asked twice at once
+SYNC_TOKEN = 'synthetic-sync-credential-0123456789'
+
+
+def test_k05_a_cascade_has_one_level(pg_client, admin_headers, clean_db, pg_sessionmaker):
+    """The absent teacher covers a class. Whoever takes it over may leave a corridor, never
+    another class, and nothing opened by the operation is replaced again by it. (Two sessions
+    that overlap cannot exist, ex_timeslots_no_overlap: a cascade never leaves its session.)"""
+    slots, t = seed_school(pg_sessionmaker, teachers=9)
+    first = pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY, slots['Monday'], t[0])).json()
+    pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY, slots['Monday'], t[1])).json()
+    absent = first['substitute_teacher_id']
+    # only the holders of a corridor are left to take over both classes
+    with clean_db.begin() as conn:
+        conn.execute(text("DELETE FROM availability WHERE teacher_id NOT IN (SELECT teacher_id FROM duty_assignments WHERE status = 'ASSIGNED')"))
+    answer = pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY, slots['Monday'], absent))
+    assert answer.status_code == 201 and answer.json()['substitute_teacher_id'], answer.text
+    with clean_db.connect() as conn:
+        last = one(conn, 'SELECT max(id) FROM operations')
+        closed = conn.execute(text('SELECT teacher_id, activity_type, timeslot_id FROM duty_assignments WHERE closed_operation_id = :o'), {'o': last}).all()
+        assert [r.teacher_id for r in closed if r.activity_type == 'SUBSTITUTION'] == [absent]
+        assert len([r for r in closed if r.activity_type == 'HALLWAY']) == 2
+        assert {r.timeslot_id for r in closed} == {slots['Monday']}
+        assert one(conn, 'SELECT count(*) FROM duty_assignments a JOIN duty_assignments b ON a.replaces_assignment_id = b.id '
+                         'WHERE a.opened_operation_id = :o AND b.opened_operation_id = :o', o=last) == 0
+    consistent(clean_db)
+
+
+def test_simultaneous_syncs_and_administrators(pg_client, admin_headers, clean_db, pg_sessionmaker, monkeypatch):
+    """Each answer arrives three times at once, mixed with manual absences: one absence each."""
+    monkeypatch.setenv('SYNC_API_TOKEN', SYNC_TOKEN)
+    sync = {'Authorization': f'Bearer {SYNC_TOKEN}'}
+    slots, t = seed_school(pg_sessionmaker, teachers=10)
+    for week in range(8):
+        day = MONDAY + timedelta(weeks=week)
+        def arrive(ref): return pg_client.post('/absences', headers=sync, json={**payload(day, slots['Monday'], t[ref]), 'external_ref': f'{week}{ref}'})
+        answers = at_once(*[lambda ref=ref: arrive(ref) for ref in (0, 1) for _ in range(3)],
+                          lambda: pg_client.post('/absences', headers=admin_headers, json=payload(day, slots['Monday'], t[2])))
+        assert {a.status_code for a in answers} == {201}, [a.text for a in answers]
+        assert len({a.json()['id'] for a in answers[:3]}) == len({a.json()['id'] for a in answers[3:6]}) == 1
+    with clean_db.connect() as conn:
+        assert conn.execute(text('SELECT source, count(*) FROM absences GROUP BY source ORDER BY source')).all() == [('MANUAL', 8), ('SYNC', 16)]
+    consistent(clean_db)
+
+
+def test_two_moves_of_one_absence_make_one_new_absence(pg_client, admin_headers, clean_db, pg_sessionmaker):
+    slots, t = seed_school(pg_sessionmaker, teachers=8)
+    for week in range(1, 9):
+        need = pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY, slots['Monday'], t[0])).json()['id']
+        day = MONDAY + timedelta(weeks=week)
+        def move(): return pg_client.put(f'/absences/{need}', headers=admin_headers, json=edited(day, slots['Monday']))
+        answers = at_once(move, move)
+        assert sorted(a.status_code for a in answers) == [200, 409], [a.text for a in answers]
+        assert next(a for a in answers if a.status_code == 409).json()['code'] == 'absence_cancelled'
+        with clean_db.connect() as conn: assert one(conn, 'SELECT count(*) FROM absences WHERE replaces_absence_id = :i', i=need) == 1
+    consistent(clean_db)
+
+
+def test_moving_and_cancelling_at_once(pg_client, admin_headers, clean_db, pg_sessionmaker):
+    slots, t = seed_school(pg_sessionmaker, teachers=8)
+    for week in range(1, 9):
+        need = pg_client.post('/absences', headers=admin_headers, json=payload(MONDAY, slots['Monday'], t[0])).json()['id']
+        moved, gone = at_once(lambda: pg_client.put(f'/absences/{need}', headers=admin_headers, json=edited(MONDAY + timedelta(weeks=week), slots['Monday'])),
+                              lambda: pg_client.delete(f'/absences/{need}', headers=admin_headers))
+        assert moved.status_code in (200, 409) and gone.status_code == 204, (moved.text, gone.text)
+        with clean_db.connect() as conn:
+            assert one(conn, 'SELECT status FROM absences WHERE id = :i', i=need) == 'CANCELLED'
+            assert one(conn, 'SELECT count(*) FROM absences WHERE replaces_absence_id = :i', i=need) == (moved.status_code == 200)
+    consistent(clean_db)

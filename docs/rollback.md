@@ -97,6 +97,15 @@ docker compose -f docker-compose.rollback.yml up -d
 
 Si falta una variable, Compose se niega a arrancar.
 
+**Permisos después de restaurar.** Tras cada migración o restauración a la revisión 015 o
+posterior hay que ejecutar `ops/roles/grants.sql` con `sustituye_migrator`
+([restauracion.md](restauracion.md)); sin él la API de 1C se niega a arrancar (comprobación
+`[5]`). En una base restaurada en la revisión 008 **no** se ejecuta: el script necesita las
+tablas de 1C, y la versión anterior usa el rol que decida D-30.
+
+**Credencial del sync.** La versión anterior del sync entra como administrador: necesita
+`ADMIN_EMAIL` y `ADMIN_PASSWORD` en `.env`, y no usa `SYNC_API_TOKEN`.
+
 ## Caso D: lo registrado después de reabrir (10.4)
 
 1. Detener `web`, `api`, `sync` y las tareas programadas.

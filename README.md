@@ -131,6 +131,7 @@ cp .env.example .env
 #    (con el valor de ejemplo la API no arranca). Para generarlo:
 #      python -c "import secrets; print(secrets.token_urlsafe(48))"
 #    (y ADMIN_EMAIL / ADMIN_PASSWORD si no quieres los valores por defecto)
+#    y SYNC_API_TOKEN, distinto de SYNC_TRIGGER_TOKEN, si vas a sincronizar con EducaMadrid
 #    y BACKUP_RECIPIENT: la clave PÚBLICA age de las copias (ver «Copias de seguridad cifradas»)
 
 #    y APP_DATABASE_URL con la contraseña de sustituye_app (paso 4)
@@ -146,7 +147,9 @@ docker compose exec db psql -U substitutions -d substitutions -c 'ALTER SCHEMA p
 # 4. Contraseñas de los roles, de forma interactiva (\password sustituye_migrator, sustituye_app, ...)
 docker compose exec db psql -U substitutions -d substitutions
 
-# 5. Migraciones (rol de migraciones) y permisos, después de cada migración
+# 5. Migraciones (rol de migraciones) y permisos, después de cada migración o restauración.
+#    El archivo es siempre grants.sql: los comentarios de las migraciones 012 a 014 que citan
+#    grants_1c0.sql son anteriores a su cambio de nombre.
 docker compose -f docker-compose.yml -f docker-compose.ops.yml --profile ops run --rm migrate
 docker compose exec -T db psql -U sustituye_migrator -d substitutions -v ON_ERROR_STOP=1 < ops/roles/grants.sql
 
@@ -220,6 +223,19 @@ Si la persona ausente ya estaba asignada como sustituta en esa misma franja, esa
 se libera primero (restando su peso del contador) y se reasigna con prioridad antes de
 resolver la ausencia nueva.
 
+### Anular y corregir
+
+- **Anular** no borra: la ausencia queda en el historial como anulada, no se puede reactivar y,
+  si vuelve a hacer falta, se registra otra. El profesorado puede anular las suyas hasta que
+  empiece la sesión; la administración, hasta que termine.
+- **Cambiar la fecha o la sesión** anula la ausencia y registra otra enlazada con ella.
+- **Sesión ya terminada:** cambiar quién la cubrió exige un **motivo**. La asignación anterior
+  queda como anulada, deja de contar en la carga y pasa a contar la de quien la hizo.
+- **Ausencia de una sesión terminada:** se registra sin buscar sustituto. Si esa persona tenía
+  una guardia registrada en esa sesión, antes hay que indicar que no la hizo (la aplicación lo
+  ofrece en el propio aviso y en la lista de respuestas pendientes de EducaMadrid).
+- Lo importado del historial antiguo (LEGACY) todavía no se puede corregir: llega con 1C.5.
+
 ### Peso de guardia (media jornada)
 
 Cada docente tiene un **peso de guardia** configurable en **Profesorado** (1 por defecto).
@@ -248,7 +264,7 @@ Toda sesión tiene, además de las sustituciones, **tres puestos de pasillo** qu
 - Se reparten entre quienes tienen Guardia o Apoyo en esa sesión y **no** están ausentes ni
   cubriendo una clase; se recurre a los **Apoyos** solo cuando no queda ninguna Guardia libre.
 - **Cubrir una clase tiene prioridad**: si alguien con puesto de pasillo pasa a sustituir (o
-  se ausenta), deja el puesto y este se vuelve a cubrir con otra persona libre. Al eliminar
+  se ausenta), deja el puesto y este se vuelve a cubrir con otra persona libre. Al anular
   una ausencia, quien queda liberado vuelve a entrar en el reparto.
 - Si no queda nadie libre, los puestos que sobran se quedan **sin cubrir** en lugar de doblar
   a alguien: nadie ocupa dos puestos en la misma sesión.
@@ -262,7 +278,7 @@ El cuadrante está en **Guardias de pasillo** (con selector de día, para admini
 profesorado) y en el **Resumen del día**. **Consultarlo nunca lo modifica**: los puestos que
 aún no existen aparecen como *Sin generar*. Se crean y cubren de forma explícita:
 
-- al registrar, editar o eliminar una ausencia (solo la sesión afectada), y
+- al registrar, editar o anular una ausencia (solo la sesión afectada), y
 - con el botón **Generar guardias de pasillo** (administración), que crea los puestos que
   faltan de ese día y vuelve a cubrir los que han quedado libres. Los días pasados están
   congelados y ya no se pueden generar.
@@ -286,12 +302,19 @@ sesión.
 3. Guarda las respuestas nuevas en `sync/data/` **antes** de tocar la API (para no perder
    nada si algo falla después).
 4. Traduce cada respuesta a una ausencia y hace `POST /absences` (que ya asigna sustituto y
-   envía el email), llevando un registro de ids ya importados para no duplicar.
+   envía el email), llevando un registro de ids ya importados para no duplicar. Cada respuesta
+   viaja con su identificador: repetir un envío devuelve la misma ausencia, también si después
+   se anuló.
+5. Deja en una **lista de revisión**, visible en el Dashboard del administrador, las respuestas
+   que no se pudieron importar y el motivo. Se reintentan en cada sincronización.
 
 Se dispara **bajo demanda**: un administrador pulsa *«Sincronizar EducaMadrid»* en el
 Dashboard, o una tarea programada (Task Scheduler / cron) llama al endpoint
 `POST /admin/sync-educamadrid`. El contenedor `sync` **no publica ningún puerto**: solo `api`
-puede alcanzarlo, y además debe presentar `SYNC_TRIGGER_TOKEN`.
+puede alcanzarlo, y además debe presentar `SYNC_TRIGGER_TOKEN`. En sentido contrario, `sync`
+entra en la API con su propia credencial, `SYNC_API_TOKEN` (32 caracteres o más), que solo
+permite leer el profesorado y las sesiones y registrar ausencias. Solo hay una ejecución a la
+vez: la segunda recibe un 409.
 
 Configuración detallada, mapeo de columnas y primera ejecución supervisada:
 👉 **[`sync/README.md`](sync/README.md)**.
@@ -300,8 +323,10 @@ Configuración detallada, mapeo de columnas y primera ejecución supervisada:
 
 ## ✉️ Notificaciones por email
 
-Para avisar por correo a la persona sustituta, define en `.env` estas variables SMTP
-opcionales:
+Se avisa a quien recibe una sustitución, a quien deja de tenerla (también cuando se la quita un
+cambio en cadena), a quien la tiene si cambian el aula o la tarea, y a quien le afecta una
+corrección del historial. Los cambios de pasillo no se avisan. Define en `.env` estas variables
+SMTP opcionales:
 
 | Variable | Por defecto | Descripción |
 |----------|-------------|-------------|
@@ -513,7 +538,7 @@ ensayo, del que solo se conservan recuentos:
 - kit de rollback sin ejecutar ([docs/rollback.md](docs/rollback.md)).
 
 **Subfase 1C.1 — exclusividad por intervalos reales: implementada** (migración
-`014_assignment_intervals`, rama `fase-1c1`, sin publicar), probada con las mismas baterías:
+`014_assignment_intervals`, rama `fase-1c1`), probada con las mismas baterías:
 
 - cada asignación de `duty_assignments` guarda las horas reales de su sesión
   (`session_start`, `session_end`), copiadas de `timeslots` e inmutables;
@@ -528,7 +553,7 @@ ensayo, del que solo se conservan recuentos:
   intervalos nuevos.
 
 **Subfase 1C.2 — escritura y proyección: implementada** (migración `015_projection_and_ledgers`,
-rama `fase-1c2`, sin publicar), probada con las mismas baterías:
+rama `fase-1c2`), probada con las mismas baterías:
 
 - `duty_assignments` es la fuente de quién cubre qué. `absences.substitute_teacher_id`,
   `hallway_posts.teacher_id` y `hallway_posts.weight` son una **proyección** que solo escribe un
@@ -537,13 +562,25 @@ rama `fase-1c2`, sin publicar), probada con las mismas baterías:
   modifica o anula, su `record_changes`; la base rechaza al confirmar un cambio sin él;
 - borrar una ausencia es **anularla**: se conserva con estado `CANCELLED`, nunca se reactiva y las
   listas no la muestran; lo LEGACY, lo completado y las sesiones terminadas solo los puede deshacer
-  una corrección de administrador (409 mientras no exista: 1C.3);
+  una corrección de administrador;
 - la carga de cada profesor se calcula (vista `v_teacher_load`: saldos de apertura más pesos);
   `assignment_statistics` queda congelada;
 - permisos definitivos de la aplicación (`ops/roles/grants.sql`) y comprobación `[5]` al arrancar:
   la API no arranca si al rol le sobra o le falta uno solo;
 - cada exportación queda registrada como operación `BACKUP_EXPORT`; el verificador da por
   inválida (`V-PROJECTION`) una copia cuya proyección no coincida con la asignación viva.
+
+**Subfase 1C.3 — ausencias, correcciones y sync: implementada** (sin migración, rama `fase-1c3`,
+sin publicar), probada con las mismas baterías:
+
+- anulación por el propio profesor hasta el inicio de la sesión (D-12);
+- correcciones de administrador: cambio de fecha o sesión como ausencia nueva enlazada (D-03) y
+  cambios en sesiones terminadas con motivo obligatorio (D-05);
+  `POST /assignments/{id}/annul` anula una guardia que nadie hizo;
+- credencial propia del sync (D-17), referencia externa como clave de idempotencia (D-29), una
+  sola ejecución a la vez y lista de revisión del administrador (D-19). El contenedor `sync` ya
+  no recibe el `.env` completo;
+- correos de las cascadas y de las correcciones (D-15), enviados a quien asignó cada operación.
 
 **Antes de cualquier despliegue falta**, como mínimo:
 
@@ -554,7 +591,8 @@ rama `fase-1c2`, sin publicar), probada con las mismas baterías:
 - decidir la estrategia de rollback tras reabrir el servicio y el rol que usaría la versión
   anterior (D-18 y D-30, documentadas en [docs/rollback.md](docs/rollback.md));
 - probar el frontend en el navegador;
-- completar las subfases 1C.3 a 1C.6 y el ensayo integral con autorización expresa.
+- definir `SYNC_API_TOKEN` en el servidor (el preflight HOST lo comprueba, E-15);
+- completar las subfases 1C.4 a 1C.6 y el ensayo integral con autorización expresa.
 
 ---
 
@@ -570,7 +608,7 @@ rama `fase-1c2`, sin publicar), probada con las mismas baterías:
   falta, es más corto o es uno de los valores de ejemplo del repositorio, la API no arranca.
   Para generarlo: `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Al
   cambiarlo se cierran todas las sesiones abiertas.
-- Cambia también `ADMIN_PASSWORD` y `SYNC_TRIGGER_TOKEN` por valores largos y aleatorios
+- Cambia también `ADMIN_PASSWORD`, `SYNC_TRIGGER_TOKEN` y `SYNC_API_TOKEN` por valores largos y aleatorios
   antes de cualquier despliegue real.
 - **Copias de seguridad cifradas** (`BACKUP_RECIPIENT`). La exportación (formato 2) incluye
   todos los datos, también los hashes de las contraseñas, y la API **siempre** la cifra con
