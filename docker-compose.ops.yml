@@ -9,11 +9,16 @@
 # (ops/roles/grants.sql) with the same role before starting the API: the API refuses
 # to start unless the database is exactly at the revision it was built for.
 #
+# It runs the SAME image as the api (docker compose build api, with the same SUSTITUYE_TAG), never
+# one of its own: the migrations applied are the ones that API was built with. If that image does
+# not exist it fails, without looking for it in a registry.
+#
 # Kept out of docker-compose.yml on purpose: a missing .env.migrator must not break the
 # everyday compose commands of the production stack.
 services:
   migrate:
-    build: ./backend
+    image: sustituye-api:${SUSTITUYE_TAG:-local}
+    pull_policy: never
     profiles: ["ops"]
     restart: "no"
     env_file: .env.migrator

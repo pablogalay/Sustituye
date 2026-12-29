@@ -18,8 +18,11 @@ export function Closures(){
   const send=async(action:()=>Promise<string>)=>{try{setSaving(true);setError('');setDone('');setDone(await action());await load()}catch(e:any){setError(e.message)}finally{setSaving(false)}};
   const mark=()=>send(async()=>{
     const marked:SchoolClosure[]=await api('/school-closures',{method:'POST',body:JSON.stringify({starts_on:start,ends_on:end||null,reason})});
+    // A day already marked keeps the reason it had: the new one is not saved.
+    const kept=marked.filter(x=>x.reason!==reason.trim()),added=marked.length-kept.length;
     setStart('');setEnd('');setReason('');
-    return marked.length===1?'Día marcado como día sin clase.':`Marcados ${marked.length} días sin clase.`;
+    return [added===1?'Día marcado como día sin clase.':added>1?`Marcados ${added} días sin clase.`:'',
+      kept.length?`Ya estaban marcados y conservan su motivo: ${kept.map(x=>`${formatActivityDate(x.date)} (${x.reason})`).join(', ')}. Para cambiarlo, quítalos y vuelve a marcarlos.`:''].filter(Boolean).join(' ');
   });
   const remove=(row:SchoolClosure)=>send(async()=>{await api('/school-closures/'+row.id,{method:'DELETE'});return `El ${formatActivityDate(row.date,LONG)} vuelve a tener clase.`});
   const wrongEnd=!!start&&!!end&&(end<start?'Es anterior a «Desde»':Date.parse(end)-Date.parse(start)>120*86400000?'Como mucho, 120 días':'');

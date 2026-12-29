@@ -39,7 +39,7 @@ la ventana de despliegue, y nunca durante la incidencia.
 
 | # | Elemento | Comprobación |
 |---|---|---|
-| 1 | Imágenes anteriores de `api`, `web` y `sync` etiquetadas `sustituye-<servicio>:pre-1c-<fecha>`, con su *digest* en el acta | `docker image inspect` las encuentra por etiqueta y por *digest* |
+| 1 | Imágenes anteriores de `api`, `web` y `sync` etiquetadas `sustituye-<servicio>:pre-1c-<fecha>`, con su Id en el acta | `docker image inspect` encuentra cada una por su Id y por su etiqueta, y es la misma |
 | 2 | Etiqueta git `prod-pre-1c` sobre el commit desplegado | Solo si se sabe qué commit es (P-1) |
 | 3 | `docker-compose.rollback.yml` (en la raíz del repositorio) | Plantilla sin secretos; los valores se dan en la ventana |
 | 4 | Volcado `pg_dump -Fc` del paso 4 con su `sha256` en el acta, y copia de `sync/data/*.json` | `sha256sum` coincide con el acta |
@@ -58,12 +58,19 @@ docker tag <id-imagen-api>  sustituye-api:pre-1c-<AAAAMMDD>
 docker tag <id-imagen-web>  sustituye-web:pre-1c-<AAAAMMDD>
 docker tag <id-imagen-sync> sustituye-sync:pre-1c-<AAAAMMDD>
 
-# 3. Digest o Id al acta (una imagen construida en local no tiene RepoDigests: se anota el Id)
+# 3. Id al acta (con RepoDigests, si los hay)
 docker image inspect --format '{{.Id}} {{json .RepoDigests}}' sustituye-api:pre-1c-<AAAAMMDD>
 
 # 4. Etiqueta git, SOLO si se ha verificado qué commit está desplegado (P-1)
 git tag -a prod-pre-1c <commit-desplegado> -m "Commit en producción antes de la Fase 1C"
 ```
+
+**Qué referencia se usa.** El **Id** (`sha256:…`) identifica una imagen construida en el propio
+equipo, tenga o no RepoDigests. La forma `nombre:etiqueta@sha256:…` solo vale si ese *digest* sale en
+RepoDigests: con el almacén de imágenes *containerd* de Docker sale y coincide con el Id, pero con el
+almacén clásico una imagen local no tiene ninguno. Comprobado con Docker 29.6 y Compose 5.3, almacén
+*containerd*: Compose acepta el Id, y con un Id que no existe se niega a arrancar sin descargar nada
+(`pull_policy: never`).
 
 **Condición P-1, hoy sin cumplir:**
 
@@ -88,9 +95,9 @@ Después del etiquetado, la versión nueva se construye con su propia etiqueta, 
 ### Arranque con la plantilla
 
 ```bash
-export API_IMAGE_PRE_1C='sustituye-api:pre-1c-<AAAAMMDD>@sha256:<digest del acta>'   # o la imagen por Id
-export WEB_IMAGE_PRE_1C='sustituye-web:pre-1c-<AAAAMMDD>@sha256:<digest del acta>'
-export SYNC_IMAGE_PRE_1C='sustituye-sync:pre-1c-<AAAAMMDD>@sha256:<digest del acta>'
+export API_IMAGE_PRE_1C='sha256:<Id del acta>'
+export WEB_IMAGE_PRE_1C='sha256:<Id del acta>'
+export SYNC_IMAGE_PRE_1C='sha256:<Id del acta>'
 read -rs ROLLBACK_DATABASE_URL && export ROLLBACK_DATABASE_URL   # URL de la base restaurada; no se escribe en ningún archivo
 docker compose -f docker-compose.rollback.yml up -d
 ```
@@ -180,7 +187,7 @@ No están tomadas. Este documento no elige ninguna.
 
 | Id | Condición |
 |---|---|
-| P-1 | La imagen anterior no existe por etiqueta o *digest*, o no se sabe qué commit era |
+| P-1 | La imagen anterior no existe por su Id del acta, o no se sabe qué commit era |
 | P-2 | El `sha256` del volcado no coincide con el acta, o `pg_restore` da cualquier error |
 | P-3 | La base restaurada no está en la revisión esperada o sus recuentos difieren del paso 4 |
 | P-4 | `history_check` falla en la base restaurada |

@@ -34,6 +34,9 @@ Un administrador los marca en la aplicación, en **Días sin clase**, por días 
 
 Las tareas programadas no se desactivan: ellas mismas comprueban el calendario.
 
+Un día ya marcado conserva su motivo aunque se vuelva a marcar con otro, y la aplicación lo dice. Para
+cambiarlo, quite la marca y vuelva a ponerla.
+
 **Si el día ya tiene pasillos o ausencias**, la aplicación no deja marcarlo hasta que se anulen:
 las ausencias en **Sustituciones** y los pasillos en **Guardias de pasillo**, con «Anular los
 pasillos del día». Así ninguna guardia de ese día cuenta en la carga. Dos límites:
