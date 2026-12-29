@@ -1,4 +1,5 @@
--- Object privileges of the DEFINITIVE model (design v3, 6.3; Phase 1C.2, and scheduler_runs of revision 016).
+-- Object privileges of the DEFINITIVE model (design v3, 6.3; Phase 1C.2, scheduler_runs of revision 016 and
+-- school_closures of 017).
 --
 -- Run as sustituye_migrator (owner of every object) after EVERY migration and every
 -- restore. Idempotent and self-correcting: it first revokes everything the application and
@@ -93,6 +94,9 @@ GRANT INSERT, UPDATE, DELETE ON idempotency_keys TO sustituye_app;
 
 -- Executions of the scheduled jobs (016): opened RUNNING, closed by the same job.
 GRANT INSERT, UPDATE ON scheduler_runs TO sustituye_app;
+
+-- Days without class (017): created, and withdrawn once; never edited nor deleted.
+GRANT INSERT (date, reason, created_operation_id), UPDATE (cancelled_operation_id) ON school_closures TO sustituye_app;
 
 -- Sequences: nextval (USAGE) and last_value for the version 2 export (SELECT, T9). Never
 -- UPDATE: no setval.

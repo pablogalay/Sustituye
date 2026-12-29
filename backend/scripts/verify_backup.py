@@ -18,7 +18,7 @@ Checks, in order (each finding has a stable code):
    including the composite keys of migration 009 (duty assignment -> absence / corridor post
    with the same date, session and academic year) and the polymorphic reference of
    record_changes (entity_type + entity_id);
-5. the CHECK constraints of the schema at revision 016 (V-CHECK, with the constraint name);
+5. the CHECK constraints of the schema at revision 017 (V-CHECK, with the constraint name);
 6. history invariants: at most one live assignment per need (V-LIVE), one live activity per
    teacher and session (V-TEACHER-SESSION), no two occupying non-LEGACY assignments of one
    teacher overlapping in real time, [session_start, session_end) on the same date
@@ -26,7 +26,7 @@ Checks, in order (each finding has a stable code):
    at most one ACTIVE academic year (V-ACTIVE-YEAR),
    absences and corridor posts inside their academic year (V-YEAR-RANGE), and the projection
    (absences.substitute_teacher_id, hallway_posts.teacher_id) equal to the live assignment
-   (V-PROJECTION). In a file exported before revision 015 the last one is only a WARNING
+   (V-PROJECTION), and nothing in force on a day without class, marked once (V-CLOSURE). In a file exported before revision 015 the last one is only a WARNING
    (W-PROJECTION): the code of then wrote the projection alone;
 7. sequences (V-SEQUENCE): one per table with a serial id; if ``is_called``,
    ``last_value >= MAX(id)``; if not called, the table is empty or ``MAX(id) < start_value``.
@@ -51,6 +51,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -103,6 +104,8 @@ FOREIGN_KEYS = (
     ('load_adjustments', ('operation_id',), 'operations', ('id',)),
     ('idempotency_keys', ('operation_id',), 'operations', ('id',)),
     ('scheduler_runs', ('operation_id',), 'operations', ('id',)),  # 016
+    ('school_closures', ('created_operation_id',), 'operations', ('id',)),  # 017
+    ('school_closures', ('cancelled_operation_id',), 'operations', ('id',)),
 )
 # record_changes (entity_type, entity_id): constraint trigger of 009, not a foreign key
 POLYMORPHIC_ENTITIES = {'ABSENCE': 'absences', 'HALLWAY_POST': 'hallway_posts', 'ACADEMIC_YEAR': 'academic_years', 'AVAILABILITY': 'availability'}
@@ -217,6 +220,10 @@ CHECKS = {
         'ck_scheduler_runs_status': lambda r: _in(r['status'], 'RUNNING', 'SUCCEEDED', 'FAILED', 'SKIPPED'),
         'ck_scheduler_runs_finished': lambda r: (r['status'] == 'RUNNING') == (r['finished_at'] is None),
     },
+    'school_closures': {  # 017
+        'ck_school_closures_weekday': lambda r: date.fromisoformat(r['date']).weekday() < 5,
+        'ck_school_closures_reason': lambda r: bool(r['reason'].strip(' ')),
+    },
 }
 
 
@@ -275,7 +282,7 @@ def _check_tables(document, report) -> dict:
     """Structure, counts, nullability, primary keys and hashes. Returns {table: primary key}."""
     manifest, tables = document['manifest'], document['tables']
     if list(manifest.get('table_order') or []) != list(EXPORT_TABLES) or set(manifest['tables']) != set(EXPORT_TABLES) or set(tables) != set(EXPORT_TABLES):
-        report.error('V-TABLES', 'the set of tables differs from the 16 of revision 016')
+        report.error('V-TABLES', 'the set of tables differs from the 17 of revision 017')
     keys = {}
     for name in EXPORT_TABLES:
         entry, rows = manifest['tables'].get(name), tables.get(name)
@@ -378,6 +385,11 @@ def _check_history(tables, report, projected: bool) -> None:
                 detail = f"{table}[id={row['id']}]: {column} is not the live assignment"
                 if projected: report.error('V-PROJECTION', detail)
                 else: report.warn('W-PROJECTION', detail + ' (exported before revision 015)')
+    closed = Counter(row.get('date') for row in tables.get('school_closures', []) if row.get('cancelled_operation_id') is None)  # 017
+    for day, count in closed.items():
+        needs = [f"{table}[id={row['id']}]" for table in ('absences', 'hallway_posts') for row in tables.get(table, []) if row['date'] == day and row.get('status') != 'CANCELLED']
+        if count > 1: report.error('V-CLOSURE', f'{day} is marked {count} times as a day without class')
+        if needs: report.error('V-CLOSURE', f'{day} is a day without class and has {", ".join(needs[:10])} in force')
     corridor = {row['id']: row for row in tables.get('hallway_posts', [])}
     for a in live:  # H-06; the weight of a record of the old history may be unknown (null)
         row = corridor.get(a.get('hallway_post_id'))

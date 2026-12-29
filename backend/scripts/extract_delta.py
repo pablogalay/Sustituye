@@ -74,6 +74,7 @@ QUERIES = {
     'load_adjustments': f"SELECT * FROM load_adjustments WHERE kind = 'MANUAL' AND operation_id IN ({_DELTA_OPERATIONS}) ORDER BY id",
     'email_logs': 'SELECT * FROM email_logs WHERE sent_at > :since ORDER BY id',
     'scheduler_runs': 'SELECT * FROM scheduler_runs WHERE started_at > :since ORDER BY id',
+    'school_closures': f'SELECT * FROM school_closures WHERE created_operation_id IN ({_DELTA_OPERATIONS}) OR cancelled_operation_id IN ({_DELTA_OPERATIONS}) ORDER BY id',
 }
 TABLES = tuple(QUERIES)
 

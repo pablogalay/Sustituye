@@ -28,7 +28,7 @@ def test_a_real_export_decrypts_and_verifies(populated, api, tmp_path, capsys):
     assert 'RESULT valid exit=0' in out and 'complete=true' in out
     assert 'x.test' not in out and 'AGE-SECRET-KEY' not in out
     report = verify_backup.verify_document(document)
-    assert report.errors == [] and len(document['sequences']) == len(verify_backup.SEQUENCE_TABLES) == 15
+    assert report.errors == [] and len(document['sequences']) == len(verify_backup.SEQUENCE_TABLES) == 16
 
 
 def test_declared_foreign_keys_and_checks_are_those_of_the_database(populated):

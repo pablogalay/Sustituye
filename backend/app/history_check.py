@@ -65,6 +65,11 @@ INTEGRITY = {
     'every need has a source': """
         SELECT 'absence' AS kind, id, date FROM absences WHERE source IS NULL
         UNION ALL SELECT 'hallway_post', id, date FROM hallway_posts WHERE source IS NULL""",
+    'nothing is in force on a day without class (017)': """
+        SELECT 'absence' AS kind, a.id, a.date FROM absences a JOIN school_closures c ON c.date = a.date AND c.cancelled_operation_id IS NULL
+        WHERE a.status IS DISTINCT FROM 'CANCELLED'
+        UNION ALL SELECT 'hallway_post', h.id, h.date FROM hallway_posts h JOIN school_closures c ON c.date = h.date AND c.cancelled_operation_id IS NULL
+        WHERE h.status IS DISTINCT FROM 'CANCELLED'""",
     'every operation has an effect (design 7.4; BACKUP_EXPORT has none, 8.6)': """
         SELECT o.id, o.kind FROM operations o WHERE o.kind <> 'BACKUP_EXPORT'
         AND NOT EXISTS (SELECT 1 FROM record_changes r WHERE r.operation_id = o.id)
@@ -72,6 +77,7 @@ INTEGRITY = {
         AND NOT EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.operation_id = o.id)
         AND NOT EXISTS (SELECT 1 FROM hallway_posts h WHERE h.generated_operation_id = o.id)
         AND NOT EXISTS (SELECT 1 FROM scheduler_runs s WHERE s.operation_id = o.id)
+        AND NOT EXISTS (SELECT 1 FROM school_closures c WHERE o.id IN (c.created_operation_id, c.cancelled_operation_id))
         AND NOT EXISTS (SELECT 1 FROM duty_assignments d WHERE o.id IN (d.opened_operation_id, d.closed_operation_id, d.confirmed_operation_id, d.annulled_operation_id))
         ORDER BY o.id""",
 }

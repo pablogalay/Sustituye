@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, undefer
 from ..models import Availability, HallwayDuty, Teacher, TimeSlot
+from .closures import closure_of
 from .commitments import CommitmentRequiresAdmin, assignment_of, open_assignment, release, released_by, requires_admin, year_closed
 from .load import hallway_loads
 from .operations import Recorder
@@ -75,11 +76,12 @@ def assign_hallway_duties(db:Session, recorder:Recorder, day, timeslot_id) -> li
     (design 2.3 and 7.6).
 
     A session that has ended is left as it was: a post created or staffed now would record a
-    duty nobody did, and D-14 would not let anyone release it. So is one of a closed year (R2-07).
+    duty nobody did, and D-14 would not let anyone release it. So is one of a closed year (R2-07),
+    and one of a day without class (017).
     """
     slot=check_session(db,day,timeslot_id)
     db.flush()
-    if session_ended(day,slot.end_time) or year_closed(db,day):
+    if session_ended(day,slot.end_time) or year_closed(db,day) or closure_of(db,day) is not None:
         stored={x.post:x for x in db.scalars(select(HallwayDuty).where(HallwayDuty.date==day,HallwayDuty.timeslot_id==timeslot_id))}
         return [stored[post] for post in HALLWAY_POSTS if post in stored]
     candidates=_free_teachers(db,day,timeslot_id)
@@ -126,14 +128,15 @@ def read_hallway_roster(db:Session, day) -> list[dict]:
     """Read-only view of one day's corridor roster: one entry per session and post, in
     period order and then ground/first/second floor. Posts already stored carry their id
     and teacher; posts not generated yet come back with ``id``/``teacher_id`` set to None
-    and ``generated`` False. Never writes."""
+    and ``generated`` False; one ``cancelled`` stays empty. A day without class has none: nothing
+    is in force on it. Never writes."""
     slots=school_slots_for(db,day)
-    if not slots: return []
-    stored={(x.timeslot_id,x.post):x for x in db.scalars(select(HallwayDuty).where(HallwayDuty.date==day,HallwayDuty.timeslot_id.in_([s.id for s in slots])))}
+    if not slots or closure_of(db,day) is not None: return []
+    stored={(x.timeslot_id,x.post):x for x in db.scalars(select(HallwayDuty).where(HallwayDuty.date==day,HallwayDuty.timeslot_id.in_([s.id for s in slots])).options(undefer(HallwayDuty.status)))}
     roster=[]
     for slot in slots:
         for post in HALLWAY_POSTS:
             duty=stored.get((slot.id,post))
             roster.append({'id':duty.id if duty else None,'date':day,'timeslot_id':slot.id,'post':post,'label':HALLWAY_POST_LABELS[post],
-                           'teacher_id':duty.teacher_id if duty else None,'generated':duty is not None})
+                           'teacher_id':duty.teacher_id if duty else None,'generated':duty is not None,'cancelled':duty is not None and duty.status=='CANCELLED'})
     return roster

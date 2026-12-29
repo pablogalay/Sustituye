@@ -95,6 +95,17 @@ class SyncPendingOut(BaseModel):
     """An EducaMadrid answer that was not imported, and why (Phase 1C.3, D-19)."""
     response_id: str; username: str | None = None; date: str | None = None; period: str | None = None; class_group: str | None = None
     code: str; detail: str | None = None; assignment_ids: list[int] = []
+class SchoolClosureIn(BaseModel):
+    """A day without class, or every weekday between two."""
+    starts_on: date
+    ends_on: date | None = None
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    @model_validator(mode='after')
+    def _range(self):
+        self.ends_on = self.ends_on or self.starts_on
+        if not 0 <= (self.ends_on - self.starts_on).days <= 120: raise ValueError('The range must end on or after its start, and last 120 days at most')
+        return self
+class SchoolClosureOut(BaseModel): id:int; date:date; reason:str; model_config=ConfigDict(from_attributes=True)
 class SchedulerRunOut(BaseModel):
     """An execution of a scheduled job. ``attention``: why an administrator should look at it, if so."""
     id: int; job: str; run_date: date; trigger: str; status: str; started_at: UtcDatetime; finished_at: UtcDatetime | None

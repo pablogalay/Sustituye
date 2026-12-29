@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .core.clock import now_utc, today_local
 from .models import DutyAssignment, HallwayDuty, SchedulerRun
+from .services.closures import closure_of
 from .services.commitments import ClosedAcademicYear, CommitmentError, CommitmentRequiresAdmin, complete_ended, days_to_complete, open_academic_year_id
 from .services.hallway import WEEKDAYS, assign_hallway_duties, school_slots_for
 from .services.locking import limit_waiting, lock_dates, lock_loads, lock_sessions
@@ -105,6 +106,7 @@ def _generate(*, db: Session, execution: Execution) -> None:
     slots = school_slots_for(db, day)
     sessions = [(day, slot.id) for slot in slots]
     lock_sessions(db, *sessions); lock_loads(db, sessions)
+    if closure_of(db, day) is not None: raise Skip('school_closed')
     try: open_academic_year_id(db, day)
     except ClosedAcademicYear as error: raise Skip(error.code)
     recorder, blocked = Recorder(db, 'DAILY_GENERATION', SCHEDULER), set()
@@ -126,11 +128,13 @@ def _generate(*, db: Session, execution: Execution) -> None:
 
 def daily_generation(execution: Execution) -> None:
     """After the sync of the morning, whether it worked or not (D-20a), and again as CATCH_UP.
-    It does not try again to cover the absences of the day (D-21a)."""
+    It does not try again to cover the absences of the day (D-21a). Nothing is generated on a day
+    without class (017)."""
     day = execution.run_date
     if day < today_local(): raise Skip('past_date')
     if day.weekday() >= len(WEEKDAYS): raise Skip('weekend')
     with execution.sessions() as db:
+        if closure_of(db, day) is not None: raise Skip('school_closed')
         if db.scalar(select(SchedulerRun.id).where(SchedulerRun.job == 'DAILY_GENERATION', SchedulerRun.run_date == day, SchedulerRun.status == 'SUCCEEDED')):
             raise Skip('already_done')
         if not school_slots_for(db, day): raise Skip('no_sessions_configured')

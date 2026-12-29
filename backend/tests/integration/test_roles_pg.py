@@ -162,6 +162,7 @@ EXPECTED_TABLE_PRIVILEGES = {
     'operations': {'SELECT', 'INSERT'},
     'record_changes': {'SELECT', 'INSERT'},
     'scheduler_runs': {'SELECT', 'INSERT', 'UPDATE'},
+    'school_closures': {'SELECT'},
     'teachers': {'SELECT', 'INSERT', 'UPDATE', 'DELETE'},
     'timeslots': {'SELECT', 'UPDATE'},
 }
@@ -172,6 +173,8 @@ EXPECTED_COLUMN_WRITES = {
                              'status', 'cancelled_operation_id'},
     ('hallway_posts', 'INSERT'): {'date', 'timeslot_id', 'post', 'status', 'source', 'generated_operation_id', 'generated_at'},
     ('hallway_posts', 'UPDATE'): {'status'},
+    ('school_closures', 'INSERT'): {'date', 'reason', 'created_operation_id'},
+    ('school_closures', 'UPDATE'): {'cancelled_operation_id'},
 }
 
 
@@ -251,7 +254,7 @@ def test_application_role_has_exactly_the_privileges_of_the_design(clean_db, app
 # --- T9 (step 025) and design 6.3: nextval for the INSERTs and last_value for the version 2
 # export, which reads it through pg_sequences. Never setval (UPDATE).
 SEQUENCE_TABLES = ('timeslots', 'academic_years', 'operations', 'record_changes', 'duty_assignments', 'load_adjustments',
-                   'teachers', 'class_groups', 'classrooms', 'availability', 'absences', 'hallway_posts', 'email_logs', 'idempotency_keys', 'scheduler_runs')
+                   'teachers', 'class_groups', 'classrooms', 'availability', 'absences', 'hallway_posts', 'email_logs', 'idempotency_keys', 'scheduler_runs', 'school_closures')
 
 
 def _sequence_privileges(conn, table):
@@ -331,7 +334,7 @@ def test_migrations_role_downgrades_and_upgrades_012(clean_db, app_engine):
         run_alembic('downgrade', '011_temporal_guards')
     assert 'idempotency_keys is not empty' in error.value.stderr
     with clean_db.connect() as conn:  # nothing was dropped: the downgrades of 014 and 013 ran in the same transaction and were undone too
-        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == '016_scheduler_runs'
+        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == '017_school_closures'
         assert conn.execute(text("SELECT count(*) FROM pg_constraint WHERE conname = 'ck_timeslots_weekday'")).scalar() == 1
         assert conn.execute(text('SELECT count(*) FROM idempotency_keys')).scalar() == 1
 

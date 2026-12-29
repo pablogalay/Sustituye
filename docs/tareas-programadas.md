@@ -2,7 +2,7 @@
 
 Cómo ejecutar cada día las tareas de la Fase 1C.5 con el Programador de tareas de Windows del
 equipo donde corre Docker. **Este documento no crea ninguna tarea:** los comandos de registro los
-ejecuta una persona, una sola vez, después de desplegar la revisión `016_scheduler_runs`.
+ejecuta una persona, una sola vez, después de desplegar la revisión `017_school_closures`.
 
 ## Qué hace cada tarea
 
@@ -23,9 +23,25 @@ ejecuta una persona, una sola vez, después de desplegar la revisión `016_sched
 Todas se pueden repetir sin peligro. Si dos ejecuciones de la misma tarea coinciden, la segunda queda
 `SKIPPED`. El comando termina con 0 si la tarea se hizo o no hacía falta, y con 1 si falló.
 
-**No hay calendario de festivos.** Un festivo entre semana se generan igualmente los pasillos. No hay
-que hacer nada, pero esas guardias cuentan en la carga del profesorado. Para evitarlo, desactive las
-dos tareas de la mañana ese día.
+## Festivos y otros días sin clase
+
+Un administrador los marca en la aplicación, en **Días sin clase**, por días sueltos o por rangos
+(los fines de semana no hacen falta). En un día marcado:
+
+- la generación diaria queda `SKIPPED` con el código `school_closed` y no crea nada;
+- no se pueden generar pasillos a mano, ni registrar ausencias, ni mover una a ese día;
+- las respuestas de EducaMadrid para ese día quedan en la lista de pendientes, con el motivo.
+
+Las tareas programadas no se desactivan: ellas mismas comprueban el calendario.
+
+**Si el día ya tiene pasillos o ausencias**, la aplicación no deja marcarlo hasta que se anulen:
+las ausencias en **Sustituciones** y los pasillos en **Guardias de pasillo**, con «Anular los
+pasillos del día». Así ninguna guardia de ese día cuenta en la carga. Dos límites:
+
+- unos pasillos anulados no se recuperan: si después se quita la marca, ese día sigue sin pasillos;
+- si hoy ya ha terminado alguna sesión con guardias, el día no se puede marcar.
+
+Un festivo que **no** se haya marcado genera pasillos como cualquier día lectivo.
 
 ## Dónde se ve el resultado
 

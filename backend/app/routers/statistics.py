@@ -11,6 +11,7 @@ from ..database import get_db
 from ..models import Absence, Teacher, TimeSlot
 from ..schemas import LoadAdjustmentIn, LoadAdjustmentOut
 from ..services import lock_teachers, read_hallway_roster, retried
+from ..services.closures import closure_of
 from ..services.commitments import open_academic_year_id
 from ..services.load import adjust, all_loads, hallway_loads, substitution_loads
 from ..services.operations import Recorder, actor_of
@@ -57,9 +58,9 @@ def dashboard(request:Request,db:Session=Depends(get_db)):
     are reported with generated=False and counted in hallway_pending_count instead of
     being created here; POST /hallway-duties/generate is the explicit way to create them."""
     require_admin(request)
-    today=today_local(); rows=db.scalars(select(Absence).where(Absence.date==today,Absence.status.is_distinct_from('CANCELLED'))).all()
+    today=today_local(); closure=closure_of(db,today); rows=db.scalars(select(Absence).where(Absence.date==today,Absence.status.is_distinct_from('CANCELLED'))).all()
     roster=read_hallway_roster(db,today)
-    return {'date':today,'substitutions':rows,'absence_count':len(rows),'covering_count':sum(x.substitute_teacher_id is not None for x in rows),'unassigned_count':sum(x.substitute_teacher_id is None for x in rows),
-            'hallway_duties':[{'timeslot_id':x['timeslot_id'],'post':x['post'],'label':x['label'],'teacher_id':x['teacher_id'],'generated':x['generated']} for x in roster],
-            'hallway_uncovered_count':sum(x['generated'] and x['teacher_id'] is None for x in roster),
+    return {'date':today,'closed_reason':closure.reason if closure else None,'substitutions':rows,'absence_count':len(rows),'covering_count':sum(x.substitute_teacher_id is not None for x in rows),'unassigned_count':sum(x.substitute_teacher_id is None for x in rows),
+            'hallway_duties':[{'timeslot_id':x['timeslot_id'],'post':x['post'],'label':x['label'],'teacher_id':x['teacher_id'],'generated':x['generated'],'cancelled':x['cancelled']} for x in roster],
+            'hallway_uncovered_count':sum(x['generated'] and not x['cancelled'] and x['teacher_id'] is None for x in roster),
             'hallway_pending_count':sum(not x['generated'] for x in roster)}

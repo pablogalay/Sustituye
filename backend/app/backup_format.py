@@ -38,12 +38,14 @@ FORMAT = 'sustituye-backup'
 FORMAT_VERSION = 2
 TIMEZONE = 'Europe/Madrid'
 
-# The 16 application tables (design 1.3; scheduler_runs since revision 016). Parents before children. The export refuses to run if the database has a table
+# The 17 application tables (design 1.3; scheduler_runs since revision 016, school_closures since
+# 017). Parents before children. The export refuses to run if the database has a table
 # that is not listed here (or lacks one): a new table must be added deliberately.
 EXPORT_TABLES = (
     'teachers', 'timeslots', 'class_groups', 'classrooms', 'academic_years', 'operations',
     'availability', 'assignment_statistics', 'absences', 'hallway_posts', 'email_logs',
     'record_changes', 'duty_assignments', 'load_adjustments', 'idempotency_keys', 'scheduler_runs',
+    'school_closures',
 )
 NOT_EXPORTED_AS_DATA = ('alembic_version',)  # its value is the manifest's alembic_revision
 

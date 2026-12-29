@@ -632,6 +632,13 @@ rama `fase-1c5`, sin publicar), probada con las mismas baterías:
   confirmar que una guardia se hizo (no es obligatorio, D-07); y ajustar la carga de un profesor;
 - en un curso cerrado solo asigna una corrección de administrador con motivo.
 
+**Subfase 1C.6 — calendario y ensayo: en curso** (migración `017_school_closures`, rama `fase-1c6`,
+sin publicar):
+
+- días sin clase, marcados por un administrador: ese día no se generan pasillos ni se registran
+  ausencias, y la tarea diaria lo salta
+  ([docs/tareas-programadas.md](docs/tareas-programadas.md)).
+
 **Antes de cualquier despliegue falta**, como mínimo:
 
 - comprobar en el servidor que producción define un `JWT_SECRET` propio y qué revisión de

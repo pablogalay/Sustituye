@@ -15,7 +15,7 @@ from .core.idempotency import IdempotencyError
 from .database import engine
 from .services.commitments import CommitmentError
 from .services.locking import NotLocked
-from .routers import absences, admin, auth, catalog, hallway, reports, statistics, teachers
+from .routers import absences, admin, auth, catalog, closures, hallway, reports, statistics, teachers
 
 log=logging.getLogger('sustituye.api')
 
@@ -150,6 +150,6 @@ async def idempotency_error(request:Request, error:IdempotencyError):
     return JSONResponse(status_code=error.status, content={'detail': error.detail, 'code': error.code}, headers=error.headers)
 
 
-for module in (auth, teachers, catalog, absences, hallway, admin, statistics, reports):
+for module in (auth, teachers, catalog, absences, hallway, closures, admin, statistics, reports):
     app.include_router(module.router)
 app.include_router(backup_router)

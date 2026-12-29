@@ -241,6 +241,21 @@ class IdempotencyKey(Base):
     completed_at: Mapped[datetime|None]=mapped_column(DateTime(timezone=True),nullable=True)
 
 
+class SchoolClosure(Base):
+    """A day without class (Phase 1C.6, migration 017). In force while nobody withdrew it; never
+    deleted. In PostgreSQL a trigger only lets it be withdrawn, once."""
+    __tablename__='school_closures'
+    __table_args__=(CheckConstraint("trim(reason) <> ''",name='ck_school_closures_reason'),
+                    Index('uq_school_closures_date','date',unique=True,
+                          **{f'{dialect}_where':text('cancelled_operation_id IS NULL') for dialect in ('postgresql','sqlite')}))
+    id: Mapped[int]=mapped_column(primary_key=True)
+    date: Mapped[date]=mapped_column(Date)
+    reason: Mapped[str]=mapped_column(String(200))
+    created_operation_id: Mapped[int]=mapped_column(ForeignKey('operations.id',ondelete='RESTRICT'))
+    # FetchedValue(): left out of the ORM INSERT, which has no privilege on it.
+    cancelled_operation_id: Mapped[int|None]=mapped_column(ForeignKey('operations.id',ondelete='RESTRICT'),nullable=True,server_default=FetchedValue())
+
+
 class SchedulerRun(Base):
     """One execution of a scheduled job (Phase 1C.5, migration 016; app/jobs.py). An operational
     record, not history. ``detail`` holds counts and internal ids, never personal data."""

@@ -97,7 +97,7 @@ docker compose -f docker-compose.rollback.yml up -d
 
 Si falta una variable, Compose se niega a arrancar.
 
-**Permisos después de restaurar.** Tras cada migración o restauración a la revisión 016 o
+**Permisos después de restaurar.** Tras cada migración o restauración a la revisión 017 o
 posterior hay que ejecutar `ops/roles/grants.sql` con `sustituye_migrator`
 ([restauracion.md](restauracion.md)); sin él la API de 1C se niega a arrancar (comprobación
 `[5]`). En una base restaurada en la revisión 008 **no** se ejecuta: el script necesita las

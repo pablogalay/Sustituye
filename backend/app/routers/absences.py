@@ -18,6 +18,7 @@ from ..core.history import OCCUPYING_STATUSES
 from ..database import get_db
 from ..models import Absence, Availability, ClassGroup, Classroom, DutyAssignment, HallwayDuty, Teacher, TimeSlot
 from ..schemas import AbsenceIn, AbsenceManualAssignIn, AbsenceOut, AbsenceUpdateIn, AdminAbsenceUpdateIn, AssignmentAnnulIn, AssignmentOut, AssignmentReleaseIn
+from ..services.closures import require_open_day
 from ..services.commitments import CommitmentRequiresAdmin, ReasonRequired, SessionStarted, academic_year_id, annul, assignment_of, cancel_need, confirm, make_teacher_available_for, open_academic_year_id, release_legacy, undo_assignment, year_closed
 from ..services.load import adjust
 from ..services.operations import Recorder, actor_of, snapshot
@@ -173,6 +174,7 @@ def create_absence(payload:AbsenceIn,request:Request,db:Session=Depends(get_db))
     require_session(db,payload.date,payload.timeslot_id)
     lock_sessions(db,(payload.date,payload.timeslot_id))
     lock_loads(db,[(payload.date,payload.timeslot_id)],payload.absent_teacher_id)
+    require_open_day(db,payload.date)
     academic_year_id(db,payload.date)  # 422 if no academic year contains the date
     group=_named(db,ClassGroup,group_name); classroom=_named(db,Classroom,classroom_name)
     duplicate=db.scalar(select(Absence).where(
@@ -392,6 +394,7 @@ def admin_update_absence(absence_id:int,payload:AdminAbsenceUpdateIn,request:Req
     # classroom, group, observations): its date and session stay as they are.
     if session_changed or (substitute_changed and new_substitute is not None): require_session(db,payload.date,payload.timeslot_id)
     if session_changed:
+        require_open_day(db,payload.date)
         for day in (old_date,payload.date): open_academic_year_id(db,day)  # 422 without one, 409 if it is closed
     if (session_changed or substitute_changed) and new_substitute is not None:
         others=overlapping_commitments(db,new_substitute.id,payload.date,payload.timeslot_id,exclude_absence_id=absence.id)

@@ -223,7 +223,9 @@ PINNED = (
     'operation_transaction()', 'need_reject_reactivation()', 'need_cancelled_check()', 'load_adjustment_operation()', 'project_assignment()',
     'need_reject_projected_write()', 'need_recorded_check()',
     # 016_scheduler_runs
-    'need_cancelled_by()')
+    'need_cancelled_by()',
+    # 017_school_closures
+    'school_closure_guard()')
 
 
 @pytest.mark.parametrize('function', PINNED)

@@ -442,3 +442,56 @@ def test_016_refuses_a_post_without_the_weight_of_its_assignment(disposable_sche
     with pytest.raises(subprocess.CalledProcessError) as error: run_alembic('upgrade', 'head')
     assert f'016_scheduler_runs refused: 1 corridor post(s) without the weight of their live assignment (hallway_posts {wrong})' in error.value.stderr, error.value.stderr
     assert state(disposable_schema)[0] == '015_projection_and_ledgers'
+
+
+# ------------------------------------------------------------------ 017_school_closures
+
+ADDED_BY_017 = {
+    'functions': {'school_closure_guard()'},
+    'constraints': {f'school_closures.{c}' for c in ('school_closures_pkey', 'fk_school_closures_created', 'fk_school_closures_cancelled',
+                                                     'ck_school_closures_weekday', 'ck_school_closures_reason')},
+    'triggers': {f'school_closures.trg_school_closures_{t}' for t in ('guard', 'no_delete', 'no_truncate')},
+    'columns': {f'school_closures.{c}' for c in ('id', 'date', 'reason', 'created_operation_id', 'cancelled_operation_id')},
+}
+
+
+def migration_017():
+    spec = importlib.util.spec_from_file_location('migration_017', BACKEND_DIR / 'alembic' / 'versions' / '017_school_closures.py')
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
+def database_at_016(engine):
+    database_at_015(engine)
+    run_alembic('upgrade', '016_scheduler_runs')
+
+
+def test_017_is_reversible_and_its_downgrade_restores_016_exactly(disposable_schema):
+    database_at_016(disposable_schema)
+    version, at_016, data = state(disposable_schema)
+    run_alembic('upgrade', '017_school_closures')
+    version, at_017, after = state(disposable_schema)
+    assert version == '017_school_closures' and after == data
+    assert {kind: set(at_017[kind]) - set(at_016[kind]) for kind in at_016} == ADDED_BY_017
+    assert {k: v for kind in at_016 for k, v in at_017[kind].items() if k in at_016[kind]} == {k: v for kind in at_016 for k, v in at_016[kind].items()}
+    run_alembic('downgrade', '016_scheduler_runs')
+    assert state(disposable_schema) == ('016_scheduler_runs', at_016, data)
+    run_alembic('upgrade', '017_school_closures')
+    assert state(disposable_schema) == ('017_school_closures', at_017, data)
+
+
+def test_017_downgrade_is_refused_once_something_was_written(disposable_schema):
+    database_at_016(disposable_schema)
+    at_016 = state(disposable_schema)[1]
+    run_alembic('upgrade', '017_school_closures')
+    with disposable_schema.begin() as connection:
+        connection.execute(text("WITH o AS (INSERT INTO operations (kind, actor_type) VALUES ('SCHOOL_CLOSURE_CREATE', 'ADMIN') RETURNING id) "
+                                "INSERT INTO school_closures (date, reason, created_operation_id) SELECT '2099-09-07', 'Festivo', id FROM o"))
+    before = state(disposable_schema)
+    with pytest.raises(subprocess.CalledProcessError) as error: run_alembic('downgrade', '016_scheduler_runs')
+    assert 'Refusing to downgrade 017_school_closures: 1 operation(s) written after the history migration and 1 day(s) without class' in error.value.stderr, error.value.stderr
+    assert state(disposable_schema) == before
+    with disposable_schema.connect() as connection:
+        with Operations.context(MigrationContext.configure(connection)): migration_017().apply_downgrade()
+        assert definitions(connection) == at_016
+        connection.rollback()

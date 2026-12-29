@@ -204,6 +204,13 @@ def test_before_015_it_is_only_a_warning(document, tmp_path, capsys, revision):
     assert code == 0 and 'WARNING W-PROJECTION absences[id=1]' in out
 
 
+@pytest.mark.parametrize('day, times, expected', [('2026-10-06', 1, []), ('2026-10-06', 2, ['V-CLOSURE']), ('2026-10-05', 1, ['V-CLOSURE']), ('2026-10-04', 1, ['V-CHECK'])])
+def test_days_without_class(document, day, times, expected):
+    """017: marked once, on a weekday, and with nothing in force."""
+    document['tables']['school_closures'] = [{'id': i + 1, 'date': day, 'reason': 'Festivo', 'created_operation_id': 1, 'cancelled_operation_id': None} for i in range(times)]
+    assert [code for code, _ in verify_document(with_sequences(rehash(document))).errors] == expected
+
+
 def test_two_active_academic_years_are_invalid_but_none_is_valid(document):
     second = dict(document['tables']['academic_years'][0], id=2, code='2027-2028', starts_on='2027-09-01', ends_on='2028-08-31')
     document['tables']['academic_years'].append(second)
