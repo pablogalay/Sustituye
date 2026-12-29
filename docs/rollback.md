@@ -20,7 +20,7 @@ la ventana de despliegue, y nunca durante la incidencia.
 - El `CMD` de la imagen anterior ejecuta `alembic upgrade head && python -m app.seed && uvicorn`.
   - Contra la base de 1C, Alembic no conoce la revisión: el contenedor falla y
     `restart: unless-stopped` lo repite en bucle.
-  - Contra una base restaurada en 008, la semilla **inserta disponibilidades**.
+  - Contra una base restaurada en 007 u 008, la semilla **inserta disponibilidades**.
   - Por eso la API anterior se arranca **solo** con `docker-compose.rollback.yml`, cuyo
     `command` es únicamente uvicorn.
 - Con `build:` sin `image:`, un `docker compose build` reutilizaba el nombre de la imagen
@@ -89,9 +89,20 @@ nombre `pre-1c`.
 | Caso | Situación | Qué hacer |
 |---|---|---|
 | **A** | Fallo antes del paso 7: la base no ha cambiado | Arrancar con `docker-compose.rollback.yml` (nunca con el `CMD` anterior) apuntando a la base actual. Reactivar el sync |
-| **B** | Fallo en los pasos 7–8 | La migración es atómica. Comprobar `alembic current` = 008 y recuentos = paso 4. Si se hizo la transferencia de propiedad, devolverla con el script inverso generado en el paso 7. Si todo coincide, caso A; si no, caso C |
-| **C** | Base migrada, servicio **no** reabierto (pasos 9–11) | Restaurar el volcado en una base **nueva** ([restauracion.md](restauracion.md), diseño 8.5); comprobar revisión 008 y recuentos; arrancar con `docker-compose.rollback.yml` apuntando a ella. La base migrada se renombra `substitutions_failed_1c_<fecha>` y se conserva |
-| **D** | Servicio reabierto (tras el paso 12) | Solo con D-18 firmada. Procedimiento siguiente |
+| **B** | Fallo en los pasos 7–8 | La migración es atómica. Comprobar que la revisión es la anotada en el acta (007 u 008) y recuentos = paso 4. Si se hizo la transferencia de propiedad, devolverla con el script inverso generado en el paso 7. Si todo coincide, caso A; si no, caso C |
+| **C** | Base migrada, servicio **no** reabierto: pasos 9–11 y **ningún registro** posterior al instante de reapertura del acta (abajo) | Restaurar el volcado en una base **nueva** ([restauracion.md](restauracion.md), diseño 8.5); comprobar la revisión anotada en el acta y los recuentos; arrancar con `docker-compose.rollback.yml` apuntando a ella. La base migrada se renombra `substitutions_failed_1c_<fecha>` y se conserva |
+| **D** | Servicio reabierto: tras el paso 12, o antes si ya hay registros posteriores al instante de reapertura | Solo con D-18 firmada. Procedimiento siguiente |
+
+**¿Caso C o D?** Desde el paso 10 `api` y `web` aceptan registros, aunque falten los pasos 11 y 12. Si el
+fallo llega en los pasos 10 u 11, se detienen `web` y `api` y se consulta antes de restaurar:
+
+```sql
+SELECT kind, count(*) FROM operations WHERE occurred_at > '<instante de reapertura>' GROUP BY kind;
+```
+
+Solo `BACKUP_EXPORT` (la copia del paso 11), o nada: caso C. Cualquier otra operación: caso D.
+Los cambios de profesorado, horarios, grupos, aulas y disponibilidades no dejan operación: hay que preguntar si
+se hizo alguno.
 
 ### Arranque con la plantilla
 
@@ -108,7 +119,7 @@ Si falta una variable, Compose se niega a arrancar.
 **Permisos después de restaurar.** Tras cada migración o restauración a la revisión 017 o
 posterior hay que ejecutar `ops/roles/grants.sql` con `sustituye_migrator`
 ([restauracion.md](restauracion.md)); sin él la API de 1C se niega a arrancar (comprobación
-`[5]`). En una base restaurada en la revisión 008 **no** se ejecuta: el script necesita las
+`[5]`). En una base restaurada en la revisión 007 u 008 **no** se ejecuta: el script necesita las
 tablas de 1C, y la versión anterior usa el rol que decida D-30.
 
 **Credencial del sync.** La versión anterior del sync entra como administrador: necesita
@@ -119,11 +130,13 @@ tablas de 1C, y la versión anterior usa el rol que decida D-30.
 1. Detener `web`, `api`, `sync` y las tareas programadas.
 2. **Extraer el delta, cifrado**, de la base de 1C:
    ```bash
-   cd backend
-   read -rs DELTA_DATABASE_URL && export DELTA_DATABASE_URL   # rol sustituye_backup (ver abajo)
-   python -m scripts.extract_delta --since <instante del despliegue, p. ej. 2027-01-10T15:00:00+01:00> \
-       --output /ruta/cifrada/delta-<fecha>.json.age          # clave pública: --recipient o BACKUP_RECIPIENT
+   # La base no publica puertos: se usa la imagen de 1C (SUSTITUYE_TAG) dentro de la red de Compose
+   read -rs DELTA_DATABASE_URL && export DELTA_DATABASE_URL   # rol sustituye_backup (ver abajo), servidor «db»
+   docker compose run --rm --no-deps -e DELTA_DATABASE_URL -v /ruta/cifrada:/delta api \
+       python -m scripts.extract_delta --since <instante de reapertura, p. ej. 2027-01-10T15:00:00+01:00> \
+       --output /delta/delta-<fecha>.json.age                 # clave pública: BACKUP_RECIPIENT de .env o --recipient
    ```
+   - **`--since`:** el instante de reapertura del acta, anterior a arrancar `api` en el paso 10.
    - **Contenido:** operaciones posteriores con sus `record_changes`; ausencias creadas,
      anuladas o corregidas, con `source` y `external_ref`; asignaciones abiertas, cerradas o
      anuladas; ajustes de carga manuales; y `email_logs`.
@@ -219,7 +232,7 @@ Tres avisos que salieron del ensayo:
   después de reabrir. Si los hubo, se repiten a mano, y antes que las ausencias que dependan de ellos.
 - **P-8:** la versión anterior arranca y deja entrar al administrador aunque no llegue a la base. Hay que
   consultar algo, por ejemplo el listado de profesores, para saber que funciona.
-- **P-4** solo se aplica a una base en la revisión de 1C: `history_check` no puede leer una base en 008. Ahí
+- **P-4** solo se aplica a una base en la revisión de 1C: `history_check` no puede leer una base en 007 u 008. Ahí
   valen la revisión y los recuentos (P-3).
 
 Sigue pendiente ensayarlo con la imagen real de producción (P-1).

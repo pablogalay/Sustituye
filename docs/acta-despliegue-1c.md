@@ -15,9 +15,10 @@ Con una sola fila sin resolver no se empieza.
 | Autorización | Autorización por escrito, fecha y horario del corte | Dirección del centro | | |
 | D-18 | ¿Se acepta volver atrás después de reabrir, con pérdida y registro manual desde el delta, o se corrige hacia delante? | Dirección del centro | | |
 | D-JWT | Producción define un `JWT_SECRET` propio, de 32 caracteres o más (se anota sí o no, nunca el valor) | Administración del servidor | | |
-| Revisión | Revisión de Alembic de la base de producción (se espera `008_utc_timestamps`) | Administración del servidor | | |
+| Revisión | Revisión de Alembic de la base de producción. Vale `007_email_logs` (la última que conoce `5e43461`) o `008_utc_timestamps`; con otra no se empieza. Se anota: es la que comprueban los casos B y C | Administración del servidor | | |
 | P-1 | Qué commit e imágenes hay en producción | Administración del servidor | | |
 | Preflight HOST | Sin valores por defecto y con `SYNC_API_TOKEN` definido (E-15) | Administración del servidor | | |
+| Claves de las copias | `BACKUP_RECIPIENT` con la clave pública `age1…` en `.env` (se anota sí o no) y custodio disponible, con la clave privada, para los pasos 6 y 11. Sin ella no hay copia v2 ni delta, y el preflight HOST no la comprueba | Administración del servidor y custodio | | |
 | Ensayo | Ensayo integral 1C.6 en Docker aprobado | Quien desarrolla | Realizado en Docker aislado; ver el apartado 6. Lo que no cubre sigue pendiente | 2026-12-29 |
 
 **D-30** (rol de la versión anterior durante un rollback) está documentada en
@@ -47,21 +48,40 @@ personas: no sirve como previsión de la duración del corte.
 
 | Paso | Acción | Comprobación | Ensayo | Inicio | Fin | Resultado | Responsable |
 |---|---|---|---|---|---|---|---|
-| 0 | Kit de rollback completo, imágenes construidas y etiquetadas | Apartados 1 y 2 rellenos | | | | | |
+| 0 | Kit de rollback completo, imágenes construidas y etiquetadas; `.env` con `APP_DATABASE_URL` y `BACKUP_RECIPIENT`, y `.env.migrator`, con las contraseñas que se fijarán en el paso 7 | Apartados 1 y 2 rellenos | | | | | |
 | 1 | Detener `web` y `api` | `docker compose ps` | 1,2 s | | | | |
 | 2 | Deshabilitar la sincronización y las tareas de 1C; detener `sync` | Sin llamadas en los registros | 0,6 s (sin las tareas) | | | | |
 | 3 | Sin más conexiones que la del operador | E-13 | 0,9 s | | | | |
 | 4 | `pg_dump -Fc` y `sha256`; copia de `sync/data/*.json`; restauración de prueba | Recuentos iguales (apartado 4) | 1,0 s | | | | |
 | 5 | Preflight PRE sobre la copia restaurada | Salida 0, o 1 con firma | 1,0 s (salida 1) | | | | |
 | 6 | Sobre la copia: roles, transferencia, migración, `grants.sql`, `history_check`, copia v2, verificador y arranque con `sustituye_app` | Sin errores | 6,2 s | | | | |
-| 7 | **Producción:** `create_roles.sql` y transferencia de propiedad; guardar el script inverso | Propietarios correctos | 0,7 s | | | | |
+| 7 | **Producción:** `create_roles.sql`; contraseñas de los cuatro roles con `\password` (el script no las pone); transferencia de propiedad; guardar el script inverso | Propietarios correctos; `sustituye_migrator` y `sustituye_app` entran con su contraseña | 0,7 s | | | | |
 | 8 | Migración con `sustituye_migrator` | Revisión `017_school_closures` | 2,1 s | | | | |
 | 9 | `grants.sql` y `history_check` | Salida 0; recuentos iguales a los del paso 6 | 0,8 s | | | | |
-| 10 | Arrancar `api` y `web` nuevas | La autocomprobación pasa; consultas de comprobación | 1,8 s | | | | |
+| 10 | Anotar el **instante de reapertura** y, después, arrancar `api` y `web` nuevas | La autocomprobación pasa; consultas de comprobación | 1,8 s | | | | |
 | 11 | Copia v2 y verificador; estadísticas | Verificador 0; iguales a las del paso 6 | 1,0 s | | | | |
 | 12 | Reactivar `sync` y su tarea; activar las tareas de 1C | Primera sincronización correcta | 1,6 s (sin las tareas) | | | | |
 
-Instante de reapertura, con zona horaria (es el `--since` del delta si hubiera que volver atrás): ______
+Instante de reapertura, con zona horaria: ______
+
+Es la hora **justo anterior** a arrancar `api` en el paso 10, no la del paso 12: desde que `api` y `web`
+arrancan, cualquiera puede registrar ausencias. Es el `--since` del delta si hubiera que volver atrás.
+
+**Herramientas de Python contra producción** (pasos 3, 7 y 9). La base no publica puertos: se ejecutan
+dentro de la red de Compose, con la imagen nueva de la API (`SUSTITUYE_TAG` definida) y `db` como servidor en
+la URL. La URL se lee con `read -rs` y se exporta; no se escribe en la orden. En el ensayo no se probaron
+con esta forma exacta: conviene repetirlas antes de la ventana.
+
+```bash
+# Paso 3, E-13 (PREFLIGHT_DATABASE_URL)
+docker compose run --rm --no-deps -e PREFLIGHT_DATABASE_URL -v <carpeta>:/salida api \
+    python -m scripts.preflight_migration --phase PROD --allow-production --output-dir /salida
+# Paso 7: ops/roles no está en la imagen, el guion entra por la entrada estándar (DATABASE_URL)
+docker compose run --rm --no-deps -T -e DATABASE_URL api python - \
+    < ops/roles/generate_ownership_transfer.py > transfer_ownership.sql
+# Paso 9 (DATABASE_URL, rol sustituye_diag)
+docker compose run --rm --no-deps -e DATABASE_URL api python -m app.history_check
+```
 
 ## 4. Recuentos y hashes
 
@@ -124,6 +144,7 @@ pendientes), el arranque, las consultas y la copia; no la ventana entera ni la p
 **El ensayo no ha probado**, y sigue pendiente:
 
 - una copia reciente de producción, ni la imagen que hay allí de verdad (P-1);
+- la ventana ni la vuelta atrás desde `007_email_logs`: el ensayo partió de `008_utc_timestamps`;
 - el Programador de tareas y la tarea `EducaMadridSubstitutionSync`: las tareas se lanzaron a mano;
 - EducaMadrid y el servidor de correo reales: se usaron sustitutos locales;
 - los tiempos, el disco y los accesos del servidor del centro.
