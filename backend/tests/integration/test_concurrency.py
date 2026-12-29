@@ -9,19 +9,20 @@ from sqlalchemy.exc import OperationalError
 
 from app.models import Absence, HallwayDuty
 from app.services import assign_substitute, ensure_hallway_duties_for_date, lock_sessions
+from app.services.operations import SYSTEM, Recorder
 from .helpers import seed_school
 
 DAY = date(2099, 9, 7)  # a Monday
 
 
 def test_candidate_rows_stay_locked_until_the_assigning_transaction_ends(clean_db, pg_sessionmaker):
-    """assign_substitute() selects its candidates FOR UPDATE: a second transaction that
+    """assign_substitute() selects its candidates FOR NO KEY UPDATE: a second transaction that
     wants the same rows cannot read them for update until the first one finishes."""
     slots, teachers = seed_school(pg_sessionmaker, teachers=2)
     with pg_sessionmaker() as first:
         absence = Absence(date=DAY, timeslot_id=slots['Monday'], absent_teacher_id=teachers[0], class_group_id=1, classroom_id=1, task_left='x')
         first.add(absence); first.flush()
-        assert assign_substitute(first, absence) == teachers[1]
+        assert assign_substitute(first, Recorder(first, 'AUTO_ASSIGN', SYSTEM), absence) == teachers[1]
 
         with pg_sessionmaker() as second:
             second.execute(text("SET LOCAL lock_timeout = '200ms'"))
@@ -66,7 +67,7 @@ def test_concurrent_roster_generation_creates_each_post_once(clean_db, pg_sessio
         barrier.wait()
         with pg_sessionmaker() as db:
             try:
-                ensure_hallway_duties_for_date(db, DAY); db.commit()
+                ensure_hallway_duties_for_date(db, Recorder(db, 'HALLWAY_GENERATE', SYSTEM), DAY); db.commit()
             except Exception as error:  # recorded, asserted below
                 db.rollback(); errors.append(repr(error))
 
@@ -125,4 +126,4 @@ def test_an_absence_moved_before_the_lock_is_obtained_answers_409(pg_client, adm
     with clean_db.connect() as conn:  # only the other transaction's change is stored
         row = conn.execute(text('SELECT date, timeslot_id, substitute_teacher_id, task_left FROM absences WHERE id = :id'), {'id': absence_id}).one()
         assert tuple(row) == (*new, None, 'original')
-        assert conn.execute(text('SELECT (SELECT count(*) FROM assignment_statistics) + (SELECT count(*) FROM hallway_posts)')).scalar() == 0
+        assert conn.execute(text('SELECT (SELECT count(*) FROM duty_assignments) + (SELECT count(*) FROM hallway_posts)')).scalar() == 0

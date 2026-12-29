@@ -20,7 +20,8 @@ from app.auth import hash_password
 from app.core.clock import today_local
 from app.database import Base, get_db
 from app.main import app
-from app.models import Absence, AssignmentStatistic, Availability, ClassGroup, Classroom, EmailLog, HallwayDuty, Teacher, TimeSlot
+from app.models import Absence, Availability, ClassGroup, Classroom, EmailLog, HallwayDuty, Teacher, TimeSlot
+from sqlite_school import cover, open_year
 
 engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
 TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
@@ -48,17 +49,19 @@ def _use_isolated_database():
 
 
 with TestingSessionLocal() as _db:
+    open_year(_db)
     _slots = [TimeSlot(weekday=day, period_number=1, start_time=time(8, 25), end_time=time(9, 20)) for day in ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday')]
     _db.add_all(_slots)
     _teachers = [Teacher(first_name=f'T{i}', last_name=f'L{i}', email=f't{i}@readonly.test', active=True, password_hash=hash_password('password123')) for i in range(1, 6)]
     _db.add_all(_teachers + [ClassGroup(name='G1'), Classroom(name='R1')])
     _db.flush()
     _db.add_all([Availability(teacher_id=t.id, timeslot_id=s.id, duty_type='GUARD') for t in _teachers for s in _slots])
-    _db.add(Absence(date=PAST_MONDAY, timeslot_id=_slots[0].id, absent_teacher_id=_teachers[0].id, class_group_id=1, classroom_id=1, task_left='x', substitute_teacher_id=_teachers[1].id))
-    _db.add(AssignmentStatistic(teacher_id=_teachers[1].id, timeslot_id=_slots[0].id, assignment_count=1.0))
+    _covered = Absence(date=PAST_MONDAY, timeslot_id=_slots[0].id, absent_teacher_id=_teachers[0].id, class_group_id=1, classroom_id=1, task_left='x')
     # A stored past roster whose teacher has since been deactivated: the old code would
     # have released and replaced them on read, rewriting what actually happened.
-    _db.add(HallwayDuty(date=PAST_MONDAY, timeslot_id=_slots[0].id, post='GROUND', teacher_id=_teachers[4].id, weight=1.0))
+    _post = HallwayDuty(date=PAST_MONDAY, timeslot_id=_slots[0].id, post='GROUND')
+    _db.add_all([_covered, _post]); _db.flush()
+    cover(_db, _covered, _teachers[1].id); cover(_db, _post, _teachers[4].id)
     _db.add(EmailLog(recipient_email='t2@readonly.test', subject='s', status='SUCCESS'))
     _db.commit()
     _teachers[4].active = False

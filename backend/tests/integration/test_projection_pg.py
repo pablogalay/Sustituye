@@ -174,6 +174,7 @@ def test_a_failure_halfway_leaves_nothing(clean_db, pg_sessionmaker):
     """A-01/A-02 at the service: the refusal comes at COMMIT, after closing and opening rows."""
     db, (p1, _), t, (first, _, corridor_post) = prepare(clean_db, pg_sessionmaker)
     with db: cover(db, first, t[1]); db.commit()
+    with clean_db.connect() as conn: before = one(conn, 'SELECT count(*) FROM operations')
     with pg_sessionmaker() as db:
         recorder = Recorder(db, 'ABSENCE_CREATE', Actor('ADMIN'))
         need = db.get(Absence, first.id)
@@ -184,4 +185,4 @@ def test_a_failure_halfway_leaves_nothing(clean_db, pg_sessionmaker):
         assert error.value.orig.diag.constraint_name == 'ex_teacher_real_time'
     with clean_db.connect() as conn:
         assert [tuple(r) for r in conn.execute(text('SELECT teacher_id, status FROM duty_assignments'))] == [(t[1], 'ASSIGNED')]
-        assert substitute(conn, first.id) == t[1] and one(conn, 'SELECT count(*) FROM operations') == 1 and divergent(conn) == []
+        assert substitute(conn, first.id) == t[1] and one(conn, 'SELECT count(*) FROM operations') == before and divergent(conn) == []

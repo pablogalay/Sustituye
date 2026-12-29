@@ -134,18 +134,20 @@ def test_the_closing_rule_reads_the_assignments_own_session_end(clean_db):
 
 # ------------------------------------------------------------------ Q-16: no new write privilege
 
-def test_no_role_gains_a_write_privilege_and_the_readers_see_the_new_columns(clean_db):
+def test_only_the_application_writes_the_assignments_and_the_readers_see_the_new_columns(clean_db):
+    """Design 6.3: INSERT and UPDATE of the whole table; the triggers of 014 copy the hours from
+    the session and never let them change."""
     with clean_db.connect() as conn:
         def has(role, column, privilege):
             return one(conn, "SELECT has_column_privilege(:r, 'public.duty_assignments', :c, :p)", r=role, c=column, p=privilege)
         for column in ('session_start', 'session_end'):
             for privilege in ('INSERT', 'UPDATE', 'REFERENCES'):
-                assert has('sustituye_app', column, privilege) is False, (column, privilege)
+                assert has('sustituye_app', column, privilege) is (privilege != 'REFERENCES'), (column, privilege)
                 assert has('sustituye_diag', column, privilege) is False, (column, privilege)
                 assert has('sustituye_backup', column, privilege) is False, (column, privilege)
             for role in ('sustituye_app', 'sustituye_diag', 'sustituye_backup'):
                 assert has(role, column, 'SELECT') is True, (role, column)
-        for privilege in ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'TRIGGER'):
+        for privilege in ('DELETE', 'TRUNCATE', 'TRIGGER'):
             assert one(conn, "SELECT has_table_privilege('sustituye_app', 'public.duty_assignments', :p)", p=privilege) is False, privilege
         functions = [r[0] for r in conn.execute(text(
             "SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace "
@@ -466,17 +468,16 @@ def test_an_absence_moved_onto_an_assignment_is_refused(clean_db, change):
 
 # ------------------------------------------------------------------ D-06: one 409 with one code (API)
 
-def test_d06_the_api_answers_one_409_with_the_code_of_the_trigger(pg_client, admin_headers, pg_sessionmaker):
-    """T substitutes absence X in BOTH places (old column and live assignment). Registering T's
-    own absence in that session: the application releases the old column (current code), the
-    assignment still occupies, the database refuses at COMMIT and nothing is kept."""
+def test_d06_the_api_answers_one_409_with_the_code_of_the_trigger(pg_client, admin_headers, pg_sessionmaker, monkeypatch):
+    """T substitutes absence X. Registering T's own absence in that session with the release of
+    the application disabled: the assignment still occupies, the old column projected from it
+    too, the database refuses at COMMIT and nothing is kept."""
+    monkeypatch.setattr('app.routers.absences.make_teacher_available_for', lambda *args: [])
     from .helpers import seed_school
     slots, teachers = seed_school(pg_sessionmaker, teachers=3)
     with pg_sessionmaker() as db:
-        year(db.connection(), code='2099-2100', start='2099-09-01', end='2100-08-31')
         x = absence(db.connection(), MONDAY, slots['Monday'], teachers[0])
         assign(db.connection(), operation(db.connection()), teachers[1], absence_id=x)
-        db.execute(text('UPDATE absences SET substitute_teacher_id = :t WHERE id = :i'), {'t': teachers[1], 'i': x})
         db.commit()
     response = pg_client.post('/absences', headers=admin_headers, json={'date': str(MONDAY), 'timeslot_id': slots['Monday'],
                                                                         'absent_teacher_id': teachers[1], 'class_group': 'PgG',

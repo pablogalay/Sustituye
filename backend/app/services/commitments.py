@@ -18,11 +18,10 @@ from datetime import date
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..core.clock import SCHOOL_TZ, now_utc
 from ..core.history import OCCUPYING_STATUSES
 from ..models import Absence, AcademicYear, DutyAssignment, HallwayDuty, TimeSlot
 from .operations import Recorder, snapshot
-from .sessions import session_ended
+from .sessions import current_day, session_ended
 
 
 class CommitmentError(Exception):
@@ -86,8 +85,7 @@ def commitments_of(db: Session, teacher_id: int, day: date, slot: TimeSlot) -> l
 
 def pending_commitments(db: Session, teacher_id: int) -> list[DutyAssignment]:
     """Assignments of the teacher whose session has not ended."""
-    today = now_utc().astimezone(SCHOOL_TZ).date()
-    return [a for a in _read(db, DutyAssignment.teacher_id == teacher_id, DutyAssignment.session_date >= today)
+    return [a for a in _read(db, DutyAssignment.teacher_id == teacher_id, DutyAssignment.session_date >= current_day())
             if not session_ended(a.session_date, a.session_end)]
 
 
@@ -179,9 +177,9 @@ def cancel_need(db: Session, recorder: Recorder, need) -> DutyAssignment | None:
     if held is not None and requires_admin(held): raise CommitmentRequiresAdmin([held])
     if session_ended(need.date, slot.end_time): raise SessionEnded()
     if held is not None: close_assignment(db, recorder, held, 'CANCELLED', 'NEED_CANCELLED')
-    before = snapshot(need)
+    before, operation = snapshot(need), recorder.id  # the operation first: asking for its id flushes the session
     need.status = 'CANCELLED'
-    if isinstance(need, Absence): need.cancelled_operation_id = recorder.id
+    if isinstance(need, Absence): need.cancelled_operation_id = operation
     db.flush()
     recorder.changed(need, 'CANCEL', before)
     return held

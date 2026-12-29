@@ -86,18 +86,22 @@ def test_application_role_cannot_alter_the_schema_nor_bypass_protections(clean_d
     denied(app_engine, sql)
 
 
-@pytest.mark.parametrize('table', ['operations', 'record_changes', 'duty_assignments', 'load_adjustments', 'academic_years', 'timeslots'])
-def test_application_role_cannot_write_history_tables_nor_sessions(clean_db, app_engine, table):
+@pytest.mark.parametrize('table', ['operations', 'record_changes', 'duty_assignments', 'load_adjustments', 'academic_years', 'timeslots',
+                                   'absences', 'hallway_posts', 'assignment_statistics', 'email_logs', 'class_groups', 'classrooms'])
+def test_application_role_cannot_delete_history_nor_catalogues(clean_db, app_engine, table):
     denied(app_engine, f'DELETE FROM {table}')
+
+
+@pytest.mark.parametrize('table', ['operations', 'record_changes', 'load_adjustments', 'email_logs'])
+def test_application_role_cannot_update_append_only_tables(clean_db, app_engine, table):
     denied(app_engine, f'UPDATE {table} SET id = id')
 
 
 @pytest.mark.parametrize('sql', [
-    "INSERT INTO operations (kind, actor_type) VALUES ('CORRECTION', 'ADMIN')",
+    "INSERT INTO academic_years (code, name, starts_on, ends_on, status) VALUES ('x', 'x', '2099-09-01', '2100-08-31', 'PLANNED')",
+    'INSERT INTO assignment_statistics (teacher_id, timeslot_id, assignment_count) VALUES (1, 1, 1)',
+    'UPDATE assignment_statistics SET assignment_count = 0',
     "INSERT INTO timeslots (weekday,period_number,start_time,end_time) VALUES ('Friday',9,'20:00','21:00')",
-    'DELETE FROM idempotency_keys',
-    'DELETE FROM email_logs',
-    'DELETE FROM class_groups',
 ])
 def test_application_role_cannot_insert_or_delete_outside_its_grants(clean_db, app_engine, sql):
     denied(app_engine, sql)
@@ -106,19 +110,25 @@ def test_application_role_cannot_insert_or_delete_outside_its_grants(clean_db, a
 @pytest.mark.parametrize('sql', [
     "UPDATE absences SET source = 'LEGACY'",
     'UPDATE absences SET academic_year_id = NULL',
-    "UPDATE absences SET status = 'CANCELLED'",
+    'UPDATE absences SET substitute_teacher_id = NULL',
+    'UPDATE absences SET replaces_absence_id = NULL',
     'UPDATE absences SET created_operation_id = NULL',
     "UPDATE absences SET external_ref = 'x'",
     'UPDATE absences SET updated_at = now()',
     "UPDATE hallway_posts SET source = 'GENERATED'",
     'UPDATE hallway_posts SET generated_operation_id = NULL',
-    "UPDATE hallway_posts SET status = 'CANCELLED'",
-    'UPDATE availability SET valid_to = CURRENT_DATE',
-    'UPDATE availability SET teacher_id = teacher_id',
+    'UPDATE hallway_posts SET generated_at = NULL',
+    'UPDATE hallway_posts SET academic_year_id = NULL',
+    'UPDATE hallway_posts SET teacher_id = NULL',
+    'UPDATE hallway_posts SET weight = 2',
+    'INSERT INTO absences (substitute_teacher_id) VALUES (1)',
+    'INSERT INTO absences (academic_year_id) VALUES (1)',
+    'INSERT INTO hallway_posts (teacher_id) VALUES (1)',
+    'INSERT INTO hallway_posts (weight) VALUES (1)',
 ])
 def test_application_role_cannot_write_provenance_or_history_columns(clean_db, app_engine, sql):
-    """R-05 (transitional form): the history/provenance columns are not writable. The old
-    columns (substitute_teacher_id, hallway teacher_id/weight) still are until 1C.2."""
+    """R-05 (definitive form): neither the provenance columns nor the old columns, a projection
+    of the live assignment that only the trigger of duty_assignments writes (015)."""
     denied(app_engine, sql)
 
 
@@ -136,48 +146,33 @@ def test_columns_set_by_before_triggers_need_no_privilege(school, app_engine):
     assert updated_at is not None
 
 
-def test_history_triggers_still_apply_to_the_application_role(school, app_engine, clean_db):
-    """A LEGACY absence cannot be deleted by the application role either (the transitional
-    DELETE privilege only reaches non-history rows)."""
-    slot, teachers = school
-    with clean_db.begin() as conn:  # prepared by the migrations role
-        legacy = conn.execute(text(
-            "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,source) "
-            "VALUES (:d,:s,:t,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'legacy','LEGACY') RETURNING id"),
-            {'d': MONDAY, 's': slot, 't': teachers[0]}).scalar()
-    with app_engine.connect() as conn:
-        with pytest.raises(DBAPIError, match='cannot be deleted'):
-            with conn.begin():
-                conn.execute(text('DELETE FROM absences WHERE id = :id'), {'id': legacy})
-
-
-# --- Effective privileges of the application role: exactly the transitional set ----------------
+# --- Effective privileges of the application role: exactly the matrix of design 6.3 -------------
 EXPECTED_TABLE_PRIVILEGES = {
     # table: privileges held at TABLE level (column-level grants are checked separately)
-    'absences': {'SELECT', 'DELETE'},
-    'academic_years': {'SELECT'},
+    'absences': {'SELECT'},
+    'academic_years': {'SELECT', 'UPDATE'},
     'alembic_version': {'SELECT'},
-    'assignment_statistics': {'SELECT', 'INSERT', 'UPDATE', 'DELETE'},
-    'availability': {'SELECT', 'INSERT', 'DELETE'},
-    'class_groups': {'SELECT', 'INSERT'},
-    'classrooms': {'SELECT', 'INSERT'},
-    'duty_assignments': {'SELECT'},
+    'assignment_statistics': {'SELECT'},
+    'availability': {'SELECT', 'INSERT', 'UPDATE', 'DELETE'},
+    'class_groups': {'SELECT', 'INSERT', 'UPDATE'},
+    'classrooms': {'SELECT', 'INSERT', 'UPDATE'},
+    'duty_assignments': {'SELECT', 'INSERT', 'UPDATE'},
     'email_logs': {'SELECT', 'INSERT'},
-    'hallway_posts': {'SELECT', 'DELETE'},
-    'idempotency_keys': {'SELECT', 'INSERT', 'UPDATE'},
-    'load_adjustments': {'SELECT'},
-    'operations': {'SELECT'},
-    'record_changes': {'SELECT'},
+    'hallway_posts': {'SELECT'},
+    'idempotency_keys': {'SELECT', 'INSERT', 'UPDATE', 'DELETE'},
+    'load_adjustments': {'SELECT', 'INSERT'},
+    'operations': {'SELECT', 'INSERT'},
+    'record_changes': {'SELECT', 'INSERT'},
     'teachers': {'SELECT', 'INSERT', 'UPDATE', 'DELETE'},
-    'timeslots': {'SELECT'},
+    'timeslots': {'SELECT', 'UPDATE'},
 }
 EXPECTED_COLUMN_WRITES = {
-    ('absences', 'INSERT'): {'date', 'timeslot_id', 'absent_teacher_id', 'class_group_id', 'classroom_id', 'task_left', 'observations',
-                             'substitute_teacher_id', 'created_at'},
-    ('absences', 'UPDATE'): {'date', 'timeslot_id', 'class_group_id', 'classroom_id', 'task_left', 'observations', 'substitute_teacher_id'},
-    ('hallway_posts', 'INSERT'): {'date', 'timeslot_id', 'post', 'teacher_id', 'weight'},
-    ('hallway_posts', 'UPDATE'): {'teacher_id', 'weight'},
-    ('availability', 'UPDATE'): {'duty_type'},
+    ('absences', 'INSERT'): {'date', 'timeslot_id', 'absent_teacher_id', 'class_group_id', 'classroom_id', 'task_left', 'observations', 'created_at',
+                             'status', 'source', 'external_ref', 'created_operation_id', 'replaces_absence_id'},
+    ('absences', 'UPDATE'): {'date', 'timeslot_id', 'absent_teacher_id', 'class_group_id', 'classroom_id', 'task_left', 'observations',
+                             'status', 'cancelled_operation_id'},
+    ('hallway_posts', 'INSERT'): {'date', 'timeslot_id', 'post', 'status', 'source', 'generated_operation_id', 'generated_at'},
+    ('hallway_posts', 'UPDATE'): {'status'},
 }
 
 
@@ -223,11 +218,11 @@ def test_availability_written_by_the_orm_gets_its_history_from_the_trigger(schoo
     assert tuple(stored) == (year, True, None)
 
 
-def test_application_role_has_exactly_the_transitional_privileges(clean_db, app_engine):
+def test_application_role_has_exactly_the_privileges_of_the_design(clean_db, app_engine):
     with app_engine.connect() as conn:
         tables = [r[0] for r in conn.execute(text("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                                                   "WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1"))]
-        assert set(tables) == set(EXPECTED_TABLE_PRIVILEGES), 'a table was added: decide its privileges in grants_1c0.sql'
+        assert set(tables) == set(EXPECTED_TABLE_PRIVILEGES), 'a table was added: decide its privileges in grants.sql'
         for table in tables:
             held = {p for p in ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER')
                     if conn.execute(text('SELECT has_table_privilege(:t, :p)'), {'t': f'public.{table}', 'p': p}).scalar()}
@@ -243,9 +238,9 @@ def test_application_role_has_exactly_the_transitional_privileges(clean_db, app_
         sequences = {r[0] for r in conn.execute(text(
             "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'S' "
             "AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE') ELSE false END"))}
-        assert sequences == {'teachers_id_seq', 'class_groups_id_seq', 'classrooms_id_seq', 'availability_id_seq', 'absences_id_seq',
-                             'email_logs_id_seq', 'idempotency_keys_id_seq'} | {s for s in sequences if 'hallway' in s}
-        assert any('hallway' in s for s in sequences)
+        assert sequences == {r[0] for r in conn.execute(text("SELECT sequencename FROM pg_sequences WHERE schemaname = 'public'"))} and len(sequences) == len(SEQUENCE_TABLES)
+        assert conn.execute(text("SELECT has_table_privilege('public.v_teacher_load', 'SELECT')")).scalar()
+        assert not conn.execute(text("SELECT has_table_privilege('public.v_teacher_load', 'INSERT, UPDATE, DELETE')")).scalar()
         assert not conn.execute(text("SELECT has_schema_privilege('public', 'CREATE')")).scalar()
         assert not conn.execute(text("SELECT has_database_privilege(current_database(), 'CREATE')")).scalar()
         assert not conn.execute(text("SELECT has_database_privilege(current_database(), 'TEMPORARY')")).scalar()
@@ -254,11 +249,10 @@ def test_application_role_has_exactly_the_transitional_privileges(clean_db, app_
         assert conn.execute(text("SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = current_user")).scalar() == 0
 
 
-# --- T9 (step 025): read-only access to the sequences of the tables the API does not insert
-# into, so the v2 export can read last_value through pg_sequences. SELECT only: no nextval
-# (USAGE) and no setval (UPDATE). The 8 sequences with USAGE keep exactly what they had.
-READ_ONLY_SEQUENCE_TABLES = ('timeslots', 'academic_years', 'operations', 'record_changes', 'duty_assignments', 'load_adjustments')
-NEXTVAL_SEQUENCE_TABLES = ('teachers', 'class_groups', 'classrooms', 'availability', 'absences', 'hallway_posts', 'email_logs', 'idempotency_keys')
+# --- T9 (step 025) and design 6.3: nextval for the INSERTs and last_value for the version 2
+# export, which reads it through pg_sequences. Never setval (UPDATE).
+SEQUENCE_TABLES = ('timeslots', 'academic_years', 'operations', 'record_changes', 'duty_assignments', 'load_adjustments',
+                   'teachers', 'class_groups', 'classrooms', 'availability', 'absences', 'hallway_posts', 'email_logs', 'idempotency_keys')
 
 
 def _sequence_privileges(conn, table):
@@ -268,24 +262,25 @@ def _sequence_privileges(conn, table):
                       for p in ('SELECT', 'USAGE', 'UPDATE')}
 
 
-def test_application_role_reads_but_cannot_use_the_history_sequences(clean_db, app_engine):
+def test_application_role_uses_and_reads_every_sequence_but_cannot_set_it(clean_db, app_engine):
     with app_engine.connect() as conn:
-        for table in READ_ONLY_SEQUENCE_TABLES:
+        for table in SEQUENCE_TABLES:
             sequence, held = _sequence_privileges(conn, table)
-            assert held == {'SELECT': True, 'USAGE': False, 'UPDATE': False}, sequence
-        for table in NEXTVAL_SEQUENCE_TABLES:
-            sequence, held = _sequence_privileges(conn, table)
-            assert held == {'SELECT': False, 'USAGE': True, 'UPDATE': False}, sequence
-        # pg_sequences shows last_value only with USAGE or SELECT: now every sequence is visible
-        # (NULL here only means "never called": clean_db restarted them all).
-        names = {r[0] for r in conn.execute(text("SELECT sequencename FROM pg_sequences WHERE schemaname = 'public'"))}
-        assert len(names) == len(READ_ONLY_SEQUENCE_TABLES) + len(NEXTVAL_SEQUENCE_TABLES)
+            assert held == {'SELECT': True, 'USAGE': True, 'UPDATE': False}, sequence
+    denied(app_engine, "SELECT setval(pg_get_serial_sequence('public.operations', 'id'), 1000)")
 
 
-@pytest.mark.parametrize('call', ["SELECT nextval(pg_get_serial_sequence('public.operations', 'id'))",
-                                  "SELECT setval(pg_get_serial_sequence('public.operations', 'id'), 1000)"])
-def test_application_role_cannot_nextval_nor_setval_a_history_sequence(clean_db, app_engine, call):
-    denied(app_engine, call)
+def test_every_security_definer_function_is_closed(clean_db, app_engine):
+    """Design 6.3 and 6.4: owned by the migrations role, with a fixed search_path and executable by
+    nobody else; only the triggers reach them."""
+    with clean_db.connect() as conn:
+        found = conn.execute(text("SELECT p.oid, p.proname, pg_get_userbyid(p.proowner), p.proconfig FROM pg_proc p "
+                                  "WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef")).all()
+        assert {f[1] for f in found} == {'project_assignment'}
+        for oid, name, owner, config in found:
+            assert (owner, config) == ('sustituye_migrator', ['search_path=pg_catalog, public']), name
+            for role in ('sustituye_app', 'sustituye_diag', 'sustituye_backup'):
+                assert not conn.execute(text("SELECT has_function_privilege(:r, CAST(:o AS oid), 'EXECUTE')"), {'r': role, 'o': oid}).scalar(), (name, role)
 
 
 def test_application_role_owns_nothing(clean_db, app_engine):

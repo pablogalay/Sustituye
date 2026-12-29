@@ -1,13 +1,14 @@
 """Teacher accounts (administrator-managed)."""
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from ..auth import hash_password
 from ..core.deps import require_admin
 from ..database import get_db
-from ..models import Absence, AssignmentStatistic, Availability, HallwayDuty, Teacher
+from ..models import Absence, Availability, DutyAssignment, Teacher
 from ..schemas import TeacherIn, TeacherOut
+from ..services.commitments import CommitmentError, pending_commitments
 
 router=APIRouter()
 
@@ -23,8 +24,15 @@ def create_teacher(payload:TeacherIn,request:Request,db:Session=Depends(get_db))
 @router.put('/teachers/{teacher_id}',response_model=TeacherOut)
 def update_teacher(teacher_id:int,payload:TeacherIn,request:Request,db:Session=Depends(get_db)):
     require_admin(request)
-    item=db.get(Teacher,teacher_id)
+    # The row is locked first: the automatic assignment locks its candidates too, so nobody is
+    # given a duty between the check and the change.
+    item=db.get(Teacher,teacher_id,with_for_update={'key_share':True})
     if not item: raise HTTPException(404,'Teacher not found')
+    if item.active and not payload.active:  # D-25
+        pending=pending_commitments(db,teacher_id)
+        if pending:
+            raise CommitmentError('No se puede desactivar este profesor: tiene sustituciones o guardias de pasillo pendientes. Reasígnalas antes.','TEACHER_HAS_COMMITMENTS',
+                                  assignments=[{'id':a.id,'activity_type':a.activity_type,'date':a.session_date.isoformat(),'timeslot_id':a.timeslot_id} for a in pending])
     for key,value in payload.model_dump(exclude={'password'}).items(): setattr(item,key,value)
     if payload.password:
         if len(payload.password) < 8: raise HTTPException(422,'A teacher password must contain at least 8 characters')
@@ -35,16 +43,14 @@ def delete_teacher(teacher_id:int,request:Request,db:Session=Depends(get_db)):
     require_admin(request)
     item=db.get(Teacher,teacher_id)
     if not item: raise HTTPException(404,'Teacher not found')
-    related_absences=db.scalar(select(Absence.id).where(or_(Absence.absent_teacher_id==teacher_id,Absence.substitute_teacher_id==teacher_id)))
-    if related_absences:
+    related_absences=db.scalar(select(Absence.id).where(Absence.absent_teacher_id==teacher_id).limit(1))
+    related_assignments=db.scalar(select(DutyAssignment.id).where(DutyAssignment.teacher_id==teacher_id).limit(1))
+    if related_absences or related_assignments:
         raise HTTPException(409,'No se puede eliminar este profesor porque tiene ausencias o sustituciones asociadas')
-    # Inside the try: on PostgreSQL the history schema (009) makes these statements fail
-    # with an IntegrityError when the teacher has history (corridor posts cannot be deleted,
-    # assignments and opening balances RESTRICT the teacher), which must answer 409.
+    # Inside the try: any other history of the teacher (opening balances, operations) makes
+    # PostgreSQL refuse the deletion with an IntegrityError, which must answer 409.
     try:
         db.query(Availability).filter(Availability.teacher_id==teacher_id).delete(synchronize_session=False)
-        db.query(AssignmentStatistic).filter(AssignmentStatistic.teacher_id==teacher_id).delete(synchronize_session=False)
-        db.query(HallwayDuty).filter(HallwayDuty.teacher_id==teacher_id).delete(synchronize_session=False)
         db.delete(item)
         db.commit()
     except IntegrityError:

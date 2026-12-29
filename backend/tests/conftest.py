@@ -16,6 +16,7 @@ import os
 import shutil
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,16 @@ def _capture_application_logs(caplog):
     logger.addHandler(caplog.handler)
     yield
     logger.removeHandler(caplog.handler)
+
+@pytest.fixture(autouse=True)
+def _school_clock(request, monkeypatch):
+    """The unit tests use dates of the 2026/27 school year, some of them already past: for the
+    rules on ended sessions (services.sessions) it is always 2026-07-01, before all of them.
+    The integration tests keep the real clock, the one PostgreSQL uses."""
+    sessions = sys.modules.get('app.services.sessions')
+    if sessions is not None and 'integration' not in request.node.path.parts:
+        monkeypatch.setattr(sessions, 'now_utc', lambda: datetime(2026, 7, 1, 10, tzinfo=timezone.utc))
+
 
 _TMP_DIR = tempfile.mkdtemp(prefix='sustituye-tests-')
 _DB_PATH = Path(_TMP_DIR, 'tests.db')

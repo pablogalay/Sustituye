@@ -148,7 +148,7 @@ docker compose exec db psql -U substitutions -d substitutions
 
 # 5. Migraciones (rol de migraciones) y permisos, después de cada migración
 docker compose -f docker-compose.yml -f docker-compose.ops.yml --profile ops run --rm migrate
-docker compose exec -T db psql -U sustituye_migrator -d substitutions -v ON_ERROR_STOP=1 < ops/roles/grants_1c0.sql
+docker compose exec -T db psql -U sustituye_migrator -d substitutions -v ON_ERROR_STOP=1 < ops/roles/grants.sql
 
 # 6. Levanta toda la plataforma
 docker compose up --build -d

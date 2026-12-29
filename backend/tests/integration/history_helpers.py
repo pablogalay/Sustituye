@@ -30,14 +30,47 @@ def operation(conn, kind='AUTO_ASSIGN', actor='SYSTEM', reason=None, at=None):
     return one(conn, 'INSERT INTO operations (kind,actor_type,reason) VALUES (:k,:a,:r) RETURNING id', k=kind, a=actor, r=reason)
 
 
-def absence(conn, day, slot, absent, source=None):
-    return one(conn, "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,source) "
-                     "VALUES (:d,:s,:t,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),'x',:src) RETURNING id",
-               d=day, s=slot, t=absent, src=source)
+def record(conn, op_id, entity, entity_id, action='CREATE'):
+    """The record_changes row of a need (Phase 1C.2: every write of a need carries one)."""
+    one(conn, 'INSERT INTO record_changes (operation_id,entity_type,entity_id,action,"before","after") '
+              "VALUES (:o,:e,:i,:a,CAST(:b AS jsonb),'{}') RETURNING id", o=op_id, e=entity, i=entity_id, a=action, b=None if action == 'CREATE' else '{}')
+
+
+def absence(conn, day, slot, absent, source='MANUAL', task='x'):
+    op_id = operation(conn, 'ABSENCE_CREATE', 'ADMIN')
+    need = one(conn, "INSERT INTO absences (date,timeslot_id,absent_teacher_id,class_group_id,classroom_id,task_left,source,created_operation_id) "
+                     "VALUES (:d,:s,:t,(SELECT min(id) FROM class_groups),(SELECT min(id) FROM classrooms),:task,:src,:o) RETURNING id",
+               d=day, s=slot, t=absent, src=source, o=op_id, task=task)
+    record(conn, op_id, 'ABSENCE', need)
+    return need
 
 
 def post(conn, day, slot, name='GROUND'):
-    return one(conn, 'INSERT INTO hallway_posts (date,timeslot_id,post) VALUES (:d,:s,:p) RETURNING id', d=day, s=slot, p=name)
+    return one(conn, "INSERT INTO hallway_posts (date,timeslot_id,post,source,generated_operation_id) VALUES (:d,:s,:p,'GENERATED',:o) RETURNING id",
+               d=day, s=slot, p=name, o=operation(conn, 'HALLWAY_GENERATE'))
+
+
+def staffed_post(conn, day, slot, teacher, name='GROUND'):
+    """A corridor post and its holder."""
+    need = post(conn, day, slot, name)
+    assign(conn, operation(conn), teacher, post_id=need)
+    return need
+
+
+def change_absence(conn, need, action='UPDATE', **values):
+    """UPDATE of an absence with its record_changes, as the services write it."""
+    op_id = operation(conn, 'ABSENCE_CANCEL' if action == 'CANCEL' else 'ABSENCE_UPDATE', 'ADMIN')
+    if action == 'CANCEL': values = {'status': 'CANCELLED', 'cancelled_operation_id': op_id, **values}
+    conn.execute(text(f"UPDATE absences SET {', '.join(f'{c} = :{c}' for c in values)} WHERE id = :need"), {**values, 'need': need})
+    record(conn, op_id, 'ABSENCE', need, action)
+    return op_id
+
+
+def cancel_post(conn, need):
+    op_id = operation(conn, 'HALLWAY_CANCEL', 'ADMIN')
+    conn.execute(text("UPDATE hallway_posts SET status = 'CANCELLED' WHERE id = :i"), {'i': need})
+    record(conn, op_id, 'HALLWAY_POST', need, 'CANCEL')
+    return op_id
 
 
 def assign(conn, op_id, teacher, *, absence_id=None, post_id=None, mode='AUTO', replaces=None, weight=1.0, availability='GUARD'):

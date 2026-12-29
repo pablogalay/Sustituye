@@ -10,8 +10,9 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.models import Absence, AssignmentStatistic, Availability, HallwayDuty, Teacher, TimeSlot
-from app.services import assign_hallway_duties, assign_substitute, release_substitute_credit
+from app.models import Absence, Availability, HallwayDuty, Teacher, TimeSlot
+from app.services import assign_hallway_duties, assign_substitute, commitments
+from sqlite_school import balance, cover, load_of, open_year, recorder
 
 MONDAY = date(2026, 9, 7)
 
@@ -21,6 +22,7 @@ def db():
     engine = create_engine('sqlite://')
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()
+    open_year(session)
     yield session
     session.close()
 
@@ -32,8 +34,8 @@ def make_slot(db):
     return slot
 
 
-def absence_for(db, slot, absent_id):
-    x = Absence(date=MONDAY, timeslot_id=slot.id, absent_teacher_id=absent_id, class_group_id=1, classroom_id=1, task_left='x')
+def absence_for(db, slot, absent_id, day=MONDAY):
+    x = Absence(date=day, timeslot_id=slot.id, absent_teacher_id=absent_id, class_group_id=1, classroom_id=1, task_left='x')
     db.add(x)
     db.flush()
     return x
@@ -62,10 +64,9 @@ def test_assignment_counter_increases_by_the_teachers_duty_weight(db):
     db.commit()
 
     absence = absence_for(db, slot, absent.id)
-    assert assign_substitute(db, absence) == part_time.id
+    assert assign_substitute(db, recorder(db), absence) == part_time.id
 
-    stat = db.get(AssignmentStatistic, (part_time.id, slot.id))
-    assert stat.assignment_count == 1.5
+    assert load_of(db, part_time.id, slot.id) == 1.5
 
 
 def test_full_time_teacher_still_counts_as_one(db):
@@ -78,9 +79,9 @@ def test_full_time_teacher_still_counts_as_one(db):
     db.commit()
 
     absence = absence_for(db, slot, absent.id)
-    assign_substitute(db, absence)
+    assign_substitute(db, recorder(db), absence)
 
-    assert db.get(AssignmentStatistic, (full_time.id, slot.id)).assignment_count == 1.0
+    assert load_of(db, full_time.id, slot.id) == 1.0
 
 
 def test_part_timer_with_same_duty_count_is_deprioritized_over_full_timer(db):
@@ -96,53 +97,34 @@ def test_part_timer_with_same_duty_count_is_deprioritized_over_full_timer(db):
     db.add_all([
         Availability(teacher_id=part_time.id, timeslot_id=slot.id, duty_type='GUARD'),
         Availability(teacher_id=full_time.id, timeslot_id=slot.id, duty_type='GUARD'),
-        AssignmentStatistic(teacher_id=part_time.id, timeslot_id=slot.id, assignment_count=3.0),  # 2 duties x 1.5
-        AssignmentStatistic(teacher_id=full_time.id, timeslot_id=slot.id, assignment_count=2.0),  # 2 duties x 1.0
     ])
+    balance(db, part_time.id, slot.id, 3.0)  # 2 duties x 1.5
+    cover(db, absence_for(db, slot, absent.id, date(2026, 9, 14)), full_time.id)  # 2 duties x 1.0
+    cover(db, absence_for(db, slot, absent.id, date(2026, 9, 21)), full_time.id)
     db.commit()
 
     absence = absence_for(db, slot, absent.id)
-    assert assign_substitute(db, absence) == full_time.id
+    assert assign_substitute(db, recorder(db), absence) == full_time.id
 
 
-# --- release_substitute_credit undoes exactly the weight that was added -----
+# --- releasing an assignment undoes exactly the weight it added ---------------
 
 
-def test_release_substitute_credit_subtracts_the_teachers_weight(db):
+def test_releasing_an_assignment_subtracts_the_weight_it_was_made_with(db):
+    """The weight is the assignment's own, even if the teacher's has changed since."""
     slot = make_slot(db)
     teacher = Teacher(first_name='Part', last_name='Time', email='release@x.test', duty_weight=1.5)
     db.add(teacher)
     db.flush()
-    db.add(AssignmentStatistic(teacher_id=teacher.id, timeslot_id=slot.id, assignment_count=1.5))
-    db.commit()
-
-    release_substitute_credit(db, teacher.id, slot.id)
-
-    assert db.get(AssignmentStatistic, (teacher.id, slot.id)).assignment_count == 0.0
-
-
-def test_release_substitute_credit_does_not_go_negative(db):
-    slot = make_slot(db)
-    teacher = Teacher(first_name='Part', last_name='Time', email='release2@x.test', duty_weight=1.5)
-    db.add(teacher)
+    held = cover(db, absence_for(db, slot, 99), teacher.id, weight=1.5)
+    cover(db, absence_for(db, slot, 98, date(2026, 9, 14)), teacher.id, weight=1.5)
+    teacher.duty_weight = 2.0
     db.flush()
-    db.add(AssignmentStatistic(teacher_id=teacher.id, timeslot_id=slot.id, assignment_count=0.5))
-    db.commit()
+    assert load_of(db, teacher.id, slot.id) == 3.0
 
-    release_substitute_credit(db, teacher.id, slot.id)
+    commitments.release(db, recorder(db), [held], 'TEACHER_ABSENT')
 
-    assert db.get(AssignmentStatistic, (teacher.id, slot.id)).assignment_count == 0.0
-
-
-def test_release_substitute_credit_is_a_noop_without_an_existing_statistic(db):
-    slot = make_slot(db)
-    teacher = Teacher(first_name='Nobody', last_name='Yet', email='nobody@x.test')
-    db.add(teacher)
-    db.commit()
-
-    release_substitute_credit(db, teacher.id, slot.id)  # must not raise
-
-    assert db.get(AssignmentStatistic, (teacher.id, slot.id)) is None
+    assert load_of(db, teacher.id, slot.id) == 1.5
 
 
 # --- hallway duty load is weighted the same way -------------------------------
@@ -156,7 +138,7 @@ def test_hallway_duty_records_the_assigned_teachers_weight(db):
     db.add(Availability(teacher_id=teacher.id, timeslot_id=slot.id, duty_type='GUARD'))
     db.commit()
 
-    duties = assign_hallway_duties(db, MONDAY, slot.id)
+    duties = assign_hallway_duties(db, recorder(db), MONDAY, slot.id)
 
     ground = next(d for d in duties if d.post == 'GROUND')
     assert ground.teacher_id == teacher.id
@@ -178,17 +160,17 @@ def test_part_timer_with_same_corridor_duty_count_is_deprioritized(db):
     db.add_all([
         Availability(teacher_id=part_time.id, timeslot_id=slot.id, duty_type='GUARD'),
         Availability(teacher_id=full_time.id, timeslot_id=slot.id, duty_type='GUARD'),
-        # Two prior corridor duties each, recorded on a different slot so they don't
-        # collide with this session's own posts.
-        HallwayDuty(date=MONDAY, timeslot_id=other_slot.id, post='GROUND', teacher_id=part_time.id, weight=1.5),
-        HallwayDuty(date=MONDAY, timeslot_id=other_slot.id, post='FIRST', teacher_id=part_time.id, weight=1.5),
-        HallwayDuty(date=MONDAY, timeslot_id=other_slot.id, post='SECOND', teacher_id=full_time.id, weight=1.0),
     ])
-    db.flush()
-    db.add(HallwayDuty(date=date(2026, 9, 8), timeslot_id=other_slot.id, post='GROUND', teacher_id=full_time.id, weight=1.0))
+    # Two prior corridor duties each, on other dates and another slot so they don't collide
+    # with this session's own posts.
+    for teacher, day in ((part_time, 14), (part_time, 21), (full_time, 28), (full_time, 7)):
+        post = HallwayDuty(date=date(2026, 9, day), timeslot_id=other_slot.id, post='GROUND')
+        db.add(post)
+        db.flush()
+        cover(db, post, teacher.id, weight=teacher.duty_weight)
     db.commit()
 
-    duties = assign_hallway_duties(db, MONDAY, slot.id)
+    duties = assign_hallway_duties(db, recorder(db), MONDAY, slot.id)
 
     ground = next(d for d in duties if d.post == 'GROUND')
     assert ground.teacher_id == full_time.id

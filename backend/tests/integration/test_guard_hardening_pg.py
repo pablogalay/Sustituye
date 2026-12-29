@@ -28,7 +28,7 @@ from app.services.locking import date_lock_key
 from app.services.sessions import WEEKDAYS
 from .conftest import BACKEND_DIR, admin_engine, migrator_url, reset_schema, run_alembic
 from .helpers import seed_school
-from .history_helpers import absence, assign, close, one, operation, post, seed_people, year
+from .history_helpers import absence, assign, cancel_post, change_absence, close, one, operation, post, seed_people, staffed_post, year
 from .test_history_backfill import build_school, snapshot
 
 MADRID = ZoneInfo('Europe/Madrid')
@@ -247,8 +247,7 @@ def test_a_schema_ahead_of_pg_catalog_cannot_impersonate_the_date_lock(clean_db,
         conn.execute(text('SET LOCAL search_path = impostor, pg_catalog, public'))
         with pytest.raises(DBAPIError, match='impostor executed'):  # the trap works for a call that is not protected
             with conn.begin_nested(): conn.execute(text('SELECT pg_advisory_xact_lock(CAST(1 AS bigint))'))
-        conn.execute(text('INSERT INTO hallway_posts (date,timeslot_id,post,teacher_id) VALUES (:d,:s,:p,:t)'),
-                     {'d': MONDAY, 's': slots['Monday'], 'p': 'GROUND', 't': teachers[0]})
+        staffed_post(conn, MONDAY, slots['Monday'], teachers[0])
         conn.execute(text('SET CONSTRAINTS ALL IMMEDIATE'))
         assert held_date_lock(conn)
         conn.rollback()
@@ -268,8 +267,7 @@ def test_only_read_committed_can_write_the_activities_of_a_teacher(clean_db, pg_
 
     def write(conn):
         if kind == 'absence': absence(conn, MONDAY, slots['Monday'], teachers[0])
-        else: conn.execute(text("INSERT INTO hallway_posts (date,timeslot_id,post,teacher_id) VALUES (:d,:s,'GROUND',:t)"),
-                           {'d': MONDAY, 's': slots['Monday'], 't': teachers[0]})
+        else: staffed_post(conn, MONDAY, slots['Monday'], teachers[0])
     for isolation in ('SERIALIZABLE', 'REPEATABLE READ'):
         error = refused(clean_db, write, UNSUPPORTED, isolation=isolation)
         assert isolation in str(error.orig) and 'use READ COMMITTED' in str(error.orig)
@@ -416,7 +414,8 @@ def wait_for_date_lock(engine, day, timeout=30):
     raise AssertionError('nobody waited for the lock of the date')
 
 
-DIRECT_POST = "INSERT INTO hallway_posts (date,timeslot_id,post,teacher_id) VALUES (:d,:s,'DIRECT',:t)"
+# Whichever runs first at COMMIT: all of them answer 409 (D-06).
+REAL_TIME = {'ex_teacher_real_time', 'ex_duty_assignments_real_time', 'ex_duty_assignments_teacher_session'}
 
 
 def register(client, headers, slot, teacher):
@@ -428,9 +427,8 @@ def register(client, headers, slot, teacher):
 def test_a_direct_writer_waits_for_the_application_and_is_refused(pg_client, admin_headers, pg_sessionmaker, clean_db, monkeypatch, booked):
     """09-a, application first. POST /absences has chosen its substitute and is stopped before
     its COMMIT; a writer that knows nothing of the application books one of its teachers.
-    With the absent one, the writer waits for the lock of the date at its COMMIT. With the
-    substitute it waits before, for the teacher's row (assign_substitute holds it FOR UPDATE
-    and the foreign key needs it), and the check of the date comes afterwards."""
+    The writer waits at its COMMIT, for the lock of the date or for the transaction of the
+    application (exclusion constraint), whichever is checked first."""
     import app.routers.absences as routes
     slots, teachers = seed_school(pg_sessionmaker, teachers=2)
     teacher = teachers[0] if booked == 'absent' else teachers[1]
@@ -448,14 +446,13 @@ def test_a_direct_writer_waits_for_the_application_and_is_refused(pg_client, adm
         try:
             request = pool.submit(register, pg_client, admin_headers, slots['Monday'], teachers[0])
             assert chosen.wait(timeout=30), 'the application never reached the end of its flow'
-            pid, direct = in_background(pool, clean_db, lambda c: c.execute(text(DIRECT_POST), {'d': MONDAY, 's': slots['Monday'], 't': teacher}))
-            if booked == 'absent': wait_for_date_lock(clean_db, MONDAY)
-            else: wait_until_blocked(clean_db, pid)
+            pid, direct = in_background(pool, clean_db, lambda c: staffed_post(c, MONDAY, slots['Monday'], teacher, 'DIRECT'))
+            wait_until_blocked(clean_db, pid)
             assert not direct.done()
         finally: go_on.set()
         response, outcome = request.result(timeout=60), direct.result(timeout=60)
     assert response.status_code == 201 and response.json()['substitute_teacher_id'] == teachers[1], response.text
-    assert outcome == ('23P01', 'ex_teacher_real_time')
+    assert outcome[0] == '23P01' and outcome[1] in REAL_TIME, outcome
     with clean_db.connect() as conn:
         assert one(conn, "SELECT count(*) FROM hallway_posts WHERE post = 'DIRECT' OR teacher_id = :t", t=teacher) == 0
 
@@ -468,7 +465,7 @@ def test_the_application_waits_for_a_direct_writer_and_chooses_another_teacher(p
     with ThreadPoolExecutor(max_workers=1) as pool:
         with clean_db.connect() as direct:
             need = absence(direct, MONDAY, slots['Monday'], other_absent)
-            direct.execute(text('UPDATE absences SET substitute_teacher_id = :t WHERE id = :i'), {'t': booked, 'i': need})
+            assign(direct, operation(direct), booked, absence_id=need)
             direct.execute(text('SET CONSTRAINTS ALL IMMEDIATE'))  # the deferred check runs now, as at COMMIT
             assert held_date_lock(direct)
             request = pool.submit(register, pg_client, admin_headers, slots['Monday'], absent)
@@ -489,20 +486,15 @@ def test_a_cancelled_need_is_not_reactivated_busy_or_not(clean_db, pg_sessionmak
     slots, teachers = seed_school(pg_sessionmaker)
     slot, busy = slots['Monday'], teachers[1]
     with clean_db.begin() as conn:
-        if need == 'absences':
-            row = absence(conn, MONDAY, slot, teachers[0])
-            conn.execute(text("UPDATE absences SET substitute_teacher_id = :t, status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i"),
-                         {'t': busy, 'o': operation(conn), 'i': row})
-        else:
-            row = post(conn, MONDAY, slot)
-            conn.execute(text("UPDATE hallway_posts SET teacher_id = :t, status = 'CANCELLED' WHERE id = :i"), {'t': busy, 'i': row})
+        row = absence(conn, MONDAY, slot, teachers[1]) if need == 'absences' else post(conn, MONDAY, slot)
+        change_absence(conn, row, 'CANCEL') if need == 'absences' else cancel_post(conn, row)
     with clean_db.begin() as conn:
-        conn.execute(text(DIRECT_POST), {'d': MONDAY, 's': slot, 't': busy})
+        staffed_post(conn, MONDAY, slot, busy, 'DIRECT')
     reactivate = f"UPDATE {need} SET status = 'ACTIVE' WHERE id = :i"
     refused(clean_db, lambda c: c.execute(text(reactivate), {'i': row}), '23001', 'ck_need_reactivation')
     with clean_db.begin() as conn:
         assert one(conn, f'SELECT status FROM {need} WHERE id = :i', i=row) == 'CANCELLED'
-        conn.execute(text("UPDATE hallway_posts SET teacher_id = NULL WHERE post = 'DIRECT'"))
+        close(conn, one(conn, "SELECT id FROM duty_assignments WHERE status = 'ASSIGNED'"), 'RELEASED', operation(conn), end_reason='REASSIGNED')
     refused(clean_db, lambda c: c.execute(text(reactivate), {'i': row}), '23001', 'ck_need_reactivation')
 
 

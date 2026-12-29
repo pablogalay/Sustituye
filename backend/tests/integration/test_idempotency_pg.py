@@ -66,14 +66,14 @@ def gate(monkeypatch):
     state = {'calls': 0, 'entered': threading.Event(), 'release': threading.Event(), 'fail': False}
     lock = threading.Lock()
 
-    def held(db, day, slot):
+    def held(*args):
         with lock:
             state['calls'] += 1; first = state['calls'] == 1
         if first:
             state['entered'].set()
             assert state['release'].wait(30), 'gate never released'
             if state['fail']: raise HTTPException(409, 'conflicto forzado por la prueba')
-        return original(db, day, slot)
+        return original(*args)
 
     monkeypatch.setattr(router, 'assign_hallway_duties', held)
     return state
@@ -101,8 +101,8 @@ def test_repeated_request_returns_the_original_result(pg_client, admin_headers, 
     assert counts(app_engine) == after_first == (1, 1)
     assert len(emails) == sent  # no email on a replay
     with app_engine.connect() as conn:
-        row = conn.execute(text('SELECT response_status, completed_at IS NOT NULL, operation_id FROM idempotency_keys')).one()
-    assert tuple(row) == (201, True, None)
+        row = conn.execute(text('SELECT response_status, completed_at IS NOT NULL, operation_id = (SELECT id FROM operations) FROM idempotency_keys')).one()
+    assert tuple(row) == (201, True, True)  # the only operation, the one that created the absence
 
 
 # I-02 / test 9 ----------------------------------------------------------------------------
@@ -258,7 +258,7 @@ def test_a_failed_request_leaves_no_key_and_the_key_stays_usable(pg_client, admi
     assert pg_client.delete(f'/absences/{existing}', headers=admin_headers).status_code == 204
     retry = pg_client.post('/absences', headers={**admin_headers, 'Idempotency-Key': KEY}, json=body)
     assert retry.status_code == 201 and 'Idempotent-Replayed' not in retry.headers  # a new attempt, not a replay
-    assert counts(app_engine) == (1, 1)
+    assert retry.json()['id'] != existing and counts(app_engine) == (2, 1)  # the cancelled one is kept (D-05)
 
 
 def test_a_failure_at_commit_leaves_neither_absence_nor_key(pg_client, admin_headers, pg_sessionmaker, app_engine, emails, monkeypatch):

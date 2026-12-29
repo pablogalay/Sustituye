@@ -23,7 +23,8 @@ from sqlalchemy.pool import StaticPool
 from app.auth import hash_password
 from app.database import Base, get_db
 from app.main import app
-from app.models import Absence, AssignmentStatistic, Teacher, TimeSlot
+from app.models import Absence, Teacher, TimeSlot
+from sqlite_school import load_of, open_year, pick
 
 engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
 TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
@@ -53,6 +54,7 @@ def _use_isolated_database():
 
 # --- fixed seed: 2 timeslots, 3 teachers (2 active, 1 inactive) -------------
 with TestingSessionLocal() as _db:
+    open_year(_db)
     _db.add_all([
         TimeSlot(weekday='Monday', period_number=1, start_time=time(8, 25), end_time=time(9, 20)),
         TimeSlot(weekday='Tuesday', period_number=1, start_time=time(8, 25), end_time=time(9, 20)),
@@ -511,8 +513,7 @@ def test_force_assign_credits_statistic_and_notifies(monkeypatch):
     assert response.json()['substitute_teacher_id'] == substitute['id']
 
     with TestingSessionLocal() as db:
-        stat = db.get(AssignmentStatistic, (substitute['id'], timeslot_id))
-        assert stat.assignment_count == substitute['duty_weight']
+        assert load_of(db, substitute['id'], timeslot_id) == substitute['duty_weight']
 
     assert notified == {'substitute_teacher_id': substitute['id'], 'class_group': 'ManualG', 'classroom': 'ManualR'}
 
@@ -528,8 +529,7 @@ def test_force_assign_bypasses_availability_for_a_teacher_with_no_guard_or_suppo
     assert response.status_code == 200
     assert response.json()['substitute_teacher_id'] == substitute['id']
     with TestingSessionLocal() as db:
-        stat = db.get(AssignmentStatistic, (substitute['id'], timeslot_id))
-        assert stat.assignment_count == substitute['duty_weight']
+        assert load_of(db, substitute['id'], timeslot_id) == substitute['duty_weight']
 
 
 def test_force_assign_returns_404_for_unknown_absence():
@@ -619,11 +619,9 @@ def test_force_assign_releases_and_backfills_the_conflicting_absence(monkeypatch
     assert refreshed_other['substitute_teacher_id'] == backfill_candidate['id']
 
     with TestingSessionLocal() as db:
-        shared_stat = db.get(AssignmentStatistic, (shared_substitute['id'], timeslot_id))
         # Credited once for `other` (released) and once for `target`: net +1 weight, not +2.
-        assert shared_stat.assignment_count == shared_substitute['duty_weight']
-        backfill_stat = db.get(AssignmentStatistic, (backfill_candidate['id'], timeslot_id))
-        assert backfill_stat.assignment_count == backfill_candidate['duty_weight']
+        assert load_of(db, shared_substitute['id'], timeslot_id) == shared_substitute['duty_weight']
+        assert load_of(db, backfill_candidate['id'], timeslot_id) == backfill_candidate['duty_weight']
 
     assert (target['id'], shared_substitute['id']) in notified_absence_ids
     assert (other['id'], backfill_candidate['id']) in notified_absence_ids
@@ -654,9 +652,8 @@ def test_force_assign_does_not_crash_when_the_only_backfill_candidate_is_the_tea
     assert refreshed_other['substitute_teacher_id'] is None  # released, and left pending: nobody else was eligible
 
     with TestingSessionLocal() as db:
-        stat = db.get(AssignmentStatistic, (shared_substitute['id'], timeslot_id))
         # They now cover exactly one absence (`target`) in this slot, not two.
-        assert stat.assignment_count == shared_substitute['duty_weight']
+        assert load_of(db, shared_substitute['id'], timeslot_id) == shared_substitute['duty_weight']
 
 
 # --- GET /sessions/{day}/{timeslot_id}/teachers-status ------------------------
@@ -843,35 +840,33 @@ def test_admin_put_changing_substitute_releases_old_and_credits_new(monkeypatch)
     assert response.json()['substitute_teacher_id'] == teacher_b['id']
 
     with TestingSessionLocal() as db:
-        assert db.get(AssignmentStatistic, (teacher_a['id'], timeslot_id)).assignment_count == 0
-        assert db.get(AssignmentStatistic, (teacher_b['id'], timeslot_id)).assignment_count == teacher_b['duty_weight']
+        assert load_of(db, teacher_a['id'], timeslot_id) == 0
+        assert load_of(db, teacher_b['id'], timeslot_id) == teacher_b['duty_weight']
 
     assert ('cancel', teacher_a['id']) in notified
     assert ('assign', teacher_b['id']) in notified
 
 
-def test_admin_put_changing_session_with_same_substitute_moves_the_counter(monkeypatch):
+def test_admin_put_cannot_move_an_absence_that_already_had_a_substitute(monkeypatch):
+    """Its assignment is history of the old session. Moving it is a correction (cancel and
+    register again), which arrives with Phase 1C.3: until then it is refused, as in 1B."""
     notified = []
-    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.append(('cancel', substitute_teacher_id)) or True)
-    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: notified.append(('assign', substitute_teacher_id)) or True)
-
     old_timeslot_id = _isolated_timeslot(14)
     new_timeslot_id = _isolated_timeslot(15)
     substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutMove', 'last_name': 'Sub', 'email': 'putmovesub@x.test', 'active': True, 'password': 'validpassword123'}).json()
     absence = create_absence(admin_headers(), date='2099-07-08', absent_teacher_id=TEACHER_ONE, class_group='PutMoveG', classroom='PutMoveR', timeslot_id=old_timeslot_id).json()
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda *args: notified.append(args) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda *args: notified.append(args) or True)
 
     response = client.put(f"/absences/{absence['id']}", headers=admin_headers(), json=_put_body(
         date='2099-07-15', timeslot_id=new_timeslot_id, class_group='PutMoveG', classroom='PutMoveR', task_left='Trabajo', substitute_id=substitute['id'],
     ))
-    assert response.status_code == 200
-
+    assert response.status_code == 409
     with TestingSessionLocal() as db:
-        assert db.get(AssignmentStatistic, (substitute['id'], old_timeslot_id)).assignment_count == 0
-        assert db.get(AssignmentStatistic, (substitute['id'], new_timeslot_id)).assignment_count == substitute['duty_weight']
-
-    assert ('cancel', substitute['id']) in notified
-    assert ('assign', substitute['id']) in notified
+        assert load_of(db, substitute['id'], old_timeslot_id) == substitute['duty_weight']
+        assert load_of(db, substitute['id'], new_timeslot_id) == 0
+    assert notified == []
 
 
 def test_admin_put_unassigning_substitute_releases_credit_and_notifies_cancellation(monkeypatch):
@@ -892,7 +887,7 @@ def test_admin_put_unassigning_substitute_releases_credit_and_notifies_cancellat
     assert response.json()['substitute_teacher_id'] is None
 
     with TestingSessionLocal() as db:
-        assert db.get(AssignmentStatistic, (substitute['id'], timeslot_id)).assignment_count == 0
+        assert load_of(db, substitute['id'], timeslot_id) == 0
 
     assert cancel_spy == [substitute['id']]
     assert assign_spy == []
@@ -916,7 +911,7 @@ def test_admin_put_can_assign_a_substitute_to_a_previously_pending_absence(monke
     assert response.json()['substitute_teacher_id'] == substitute['id']
 
     with TestingSessionLocal() as db:
-        assert db.get(AssignmentStatistic, (substitute['id'], timeslot_id)).assignment_count == substitute['duty_weight']
+        assert load_of(db, substitute['id'], timeslot_id) == substitute['duty_weight']
 
     assert assign_spy == [substitute['id']]
     assert cancel_spy == []
@@ -929,7 +924,7 @@ def test_admin_put_no_op_save_sends_no_emails_and_leaves_counters_unchanged(monk
     client.patch(f"/absences/{absence['id']}/force-assign", headers=admin_headers(), json={'substitute_id': substitute['id']})
 
     with TestingSessionLocal() as db:
-        before = db.get(AssignmentStatistic, (substitute['id'], timeslot_id)).assignment_count
+        before = load_of(db, substitute['id'], timeslot_id)
 
     notified = []
     monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: notified.append(('assign', substitute_teacher_id)) or True)
@@ -942,7 +937,7 @@ def test_admin_put_no_op_save_sends_no_emails_and_leaves_counters_unchanged(monk
     assert response.status_code == 200
 
     with TestingSessionLocal() as db:
-        assert db.get(AssignmentStatistic, (substitute['id'], timeslot_id)).assignment_count == before
+        assert load_of(db, substitute['id'], timeslot_id) == before
     assert notified == []
 
 
@@ -982,36 +977,27 @@ def test_admin_put_releases_and_backfills_a_conflicting_absence(monkeypatch):
     assert refreshed_other['substitute_teacher_id'] == backfill_candidate['id']
 
     with TestingSessionLocal() as db:
-        assert db.get(AssignmentStatistic, (shared_substitute['id'], timeslot_id)).assignment_count == shared_substitute['duty_weight']
-        assert db.get(AssignmentStatistic, (backfill_candidate['id'], timeslot_id)).assignment_count == backfill_candidate['duty_weight']
+        assert load_of(db, shared_substitute['id'], timeslot_id) == shared_substitute['duty_weight']
+        assert load_of(db, backfill_candidate['id'], timeslot_id) == backfill_candidate['duty_weight']
 
     assert (target['id'], shared_substitute['id']) in notified_absence_ids
     assert (other['id'], backfill_candidate['id']) in notified_absence_ids
 
 
 def test_admin_put_does_not_crash_when_the_only_backfill_candidate_is_the_teacher_being_moved():
-    """Regression test (PUT counterpart of the force-assign one above). `shared_substitute`
-    is the ONLY teacher with real GUARD/SUPPORT availability for this weekly slot, so the
-    automatic engine assigns them to BOTH `other` (date D1) and `target` (date D2) on
-    creation -- one weekly counter, two duties on different Mondays. Editing `target` to
-    move it onto D1 (the same date `other` already occupies), keeping the same substitute,
-    must release them from `other` (left pending: nobody else is eligible) rather than
-    silently re-picking them for `other` too and double-booking them into both absences on
-    the same date/session, which would crash on the absences (date, timeslot, substitute)
-    unique constraint."""
+    """Regression test (PUT counterpart of the force-assign one above). `shared_substitute` is
+    the ONLY teacher with availability for this session. Giving them `target` on the date where
+    they already cover `other` must release `other` (left pending: nobody else is eligible)
+    rather than re-pick them for it and double-book them."""
     timeslot_id = _isolated_timeslot(29)
     shared_substitute = client.post('/teachers', headers=admin_headers(), json={'first_name': 'PutSelfConflict', 'last_name': 'Sub', 'email': 'putselfconflictsub@x.test', 'active': True, 'password': 'validpassword123'}).json()
-    client.put('/availability', headers=admin_headers(), json={'teacher_id': shared_substitute['id'], 'entries': [{'timeslot_id': timeslot_id, 'duty_type': 'GUARD'}]})
-
-    other = create_absence(admin_headers(), date='2099-08-26', absent_teacher_id=TEACHER_ONE, class_group='PutSelfConflictOtherG', classroom='PutSelfConflictOtherR', timeslot_id=timeslot_id).json()
     target = create_absence(admin_headers(), date='2099-09-02', absent_teacher_id=TEACHER_TWO, class_group='PutSelfConflictTargetG', classroom='PutSelfConflictTargetR', timeslot_id=timeslot_id).json()
-    # Both auto-assigned to the only eligible candidate; two duties in the same weekly slot.
+    assert target['substitute_teacher_id'] is None
+    client.put('/availability', headers=admin_headers(), json={'teacher_id': shared_substitute['id'], 'entries': [{'timeslot_id': timeslot_id, 'duty_type': 'GUARD'}]})
+    other = create_absence(admin_headers(), date='2099-08-26', absent_teacher_id=TEACHER_ONE, class_group='PutSelfConflictOtherG', classroom='PutSelfConflictOtherR', timeslot_id=timeslot_id).json()
     assert other['substitute_teacher_id'] == shared_substitute['id']
-    assert target['substitute_teacher_id'] == shared_substitute['id']
-    with TestingSessionLocal() as db:
-        assert db.get(AssignmentStatistic, (shared_substitute['id'], timeslot_id)).assignment_count == 2 * shared_substitute['duty_weight']
 
-    # Move `target` onto `other`'s exact date/session, substitute unchanged.
+    # Move `target` (never covered) onto `other`'s exact date/session, with its substitute.
     response = client.put(f"/absences/{target['id']}", headers=admin_headers(), json=_put_body(
         date='2099-08-26', timeslot_id=timeslot_id, class_group='PutSelfConflictTargetG', classroom='PutSelfConflictTargetR',
         task_left='Trabajo', substitute_id=shared_substitute['id'],
@@ -1023,9 +1009,8 @@ def test_admin_put_does_not_crash_when_the_only_backfill_candidate_is_the_teache
     assert refreshed_other['substitute_teacher_id'] is None  # released, and left pending: nobody else was eligible
 
     with TestingSessionLocal() as db:
-        stat = db.get(AssignmentStatistic, (shared_substitute['id'], timeslot_id))
-        # They now cover exactly one absence (`target`) in this slot, not two.
-        assert stat.assignment_count == shared_substitute['duty_weight']
+        # They now cover exactly one absence (`target`) in this session, not two.
+        assert load_of(db, shared_substitute['id'], timeslot_id) == shared_substitute['duty_weight']
 
 
 def test_admin_put_returns_404_for_unknown_absence():
@@ -1098,9 +1083,9 @@ def test_admin_put_rolls_back_everything_if_a_later_step_fails(monkeypatch):
 
     with TestingSessionLocal() as db:
         before_task = db.get(Absence, absence['id']).task_left
-        before_old_stat = db.get(AssignmentStatistic, (substitute['id'], timeslot_id)).assignment_count
+        before_old_stat = load_of(db, substitute['id'], timeslot_id)
 
-    def boom(db, day, timeslot_id):
+    def boom(db, recorder, day, timeslot_id):
         raise RuntimeError('simulated failure')
     monkeypatch.setattr('app.routers.absences.assign_hallway_duties', boom)
 
@@ -1113,9 +1098,8 @@ def test_admin_put_rolls_back_everything_if_a_later_step_fails(monkeypatch):
         after = db.get(Absence, absence['id'])
         assert after.task_left == before_task
         assert after.substitute_teacher_id == substitute['id']
-        assert db.get(AssignmentStatistic, (substitute['id'], timeslot_id)).assignment_count == before_old_stat
-        new_stat = db.get(AssignmentStatistic, (new_substitute['id'], timeslot_id))
-        assert new_stat is None or new_stat.assignment_count == 0
+        assert load_of(db, substitute['id'], timeslot_id) == before_old_stat
+        assert load_of(db, new_substitute['id'], timeslot_id) == 0
 
 
 # --- group/classroom names on absences ----------------------------------------
@@ -1191,7 +1175,8 @@ def test_create_absence_rejects_a_date_outside_the_session_weekday(day, expected
     assert not [row for row in client.get('/absences', headers=admin_headers(), params={'date_from': day, 'date_to': day}).json()]
 
 
-def test_admin_put_validates_a_new_date_or_session():
+def test_admin_put_validates_a_new_date_or_session(monkeypatch):
+    pick(monkeypatch, None)  # never covered: an absence with a substitute cannot be moved yet
     absence = create_absence(admin_headers(), date='2099-06-08', absent_teacher_id=TEACHER_ONE, class_group='SessPutG', classroom='SessPutR').json()
     body = _put_body(date='2099-06-08', timeslot_id=TIMESLOT_MONDAY, class_group='SessPutG', classroom='SessPutR', task_left='Trabajo')
     assert client.put(f"/absences/{absence['id']}", headers=admin_headers(), json={**body, 'date': '2099-06-09'}).status_code == 422

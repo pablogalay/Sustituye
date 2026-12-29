@@ -6,7 +6,7 @@
 # owner of the schema) and exits. Its credentials live ONLY in .env.migrator (outside the
 # repository, restricted permissions; template: .env.migrator.example), never in .env,
 # which the api and sync services receive. After migrating, apply the grants
-# (ops/roles/grants_1c0.sql) with the same role before starting the API: the API refuses
+# (ops/roles/grants.sql) with the same role before starting the API: the API refuses
 # to start unless the database is exactly at the revision it was built for.
 #
 # Kept out of docker-compose.yml on purpose: a missing .env.migrator must not break the

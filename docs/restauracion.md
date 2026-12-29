@@ -91,7 +91,7 @@ paso, el preflight bloquea con `E-03`.
 **5. Permisos de la aplicación y del diagnóstico** (`sustituye_migrator`)
 
 ```bash
-psql -v ON_ERROR_STOP=1 -U sustituye_migrator -d "$NUEVA" -f ops/roles/grants_1c0.sql
+psql -v ON_ERROR_STOP=1 -U sustituye_migrator -d "$NUEVA" -f ops/roles/grants.sql
 ```
 
 `--no-privileges` no restaura permisos. Sin este paso la API no puede leer nada. No lo resuelvas
@@ -178,7 +178,7 @@ restauración no tiene efecto sobre el servicio.
 
 ## Volcados antiguos
 
-`grants_1c0.sql` necesita la revisión 012 o posterior, y la API actual exige exactamente la suya.
+`grants.sql` necesita la revisión 015 o posterior, y la API actual exige exactamente la suya.
 
 - **Copia de la revisión 012:** pasos 1 a 4, migrar (`alembic upgrade head` con `sustituye_migrator`
   sobre la base nueva) y seguir en el paso 5.

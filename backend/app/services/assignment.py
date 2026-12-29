@@ -1,62 +1,77 @@
-"""Automatic and manual substitute assignment, and the weighted per-timeslot counters
-that drive the fair rotation (assignment_statistics)."""
+"""Automatic choice of the teacher who covers an absence: the fair rotation (Phase 1C.2).
+
+The choice reads the load from ``v_teacher_load`` and the result is an assignment opened by
+``commitments``; no counter is written (``assignment_statistics`` is frozen, D-08)."""
 import random
+from collections.abc import Iterable
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from ..models import Absence, AssignmentStatistic, Availability, Teacher
-from .sessions import absent_teacher_ids, other_session_hallway_teacher_ids, substituting_teacher_ids
 
-def assign_substitute(db:Session, absence:Absence) -> int|None:
-    """Choose an eligible teacher with the lowest weighted counter, safely within transaction.
+from ..models import Absence, Availability, DutyAssignment, Teacher
+from . import load
+from .commitments import make_teacher_available_for, open_assignment
+from .operations import Recorder
+from .sessions import absent_teacher_ids, session_is_valid, unreleasable_teacher_ids
 
-    Each time a teacher is chosen, their counter for this timeslot rises by their
-    duty_weight (1.0 by default) rather than a flat 1, so a part-time teacher configured
-    above 1 accumulates load faster per duty and is picked less often than full-time
-    colleagues with the same number of actual duties.
+
+def _choose(db:Session, absence:Absence) -> tuple[Teacher,str]|None:
+    """An eligible teacher with the lowest load in this session, and their kind of duty.
+
+    The load of a duty is the duty_weight the teacher had then (1.0 by default), so a
+    part-time teacher configured above 1 accumulates load faster and is chosen less often
+    than full-time colleagues with the same number of duties.
     """
     # Busy and absent are decided by real time (Phase 1B.1): a teacher covering, or absent
     # in, any session whose interval overlaps this one on that date is excluded, not only
     # in this very timeslot. Every teacher absent then is excluded (not just this absence's
     # own absent teacher), so someone out sick can't be handed a substitution. A corridor
-    # post of this same session does not exclude: the flows release it afterwards (a
-    # substitution wins); one in another overlapping session does, nothing releases it.
-    occupied = substituting_teacher_ids(absence.date, absence.timeslot_id)
+    # post of this same session does not exclude (a substitution wins and it is released),
+    # unless only an administrator could release it.
+    unavailable = unreleasable_teacher_ids(db, absence.date, absence.timeslot_id)
     absent = absent_teacher_ids(absence.date, absence.timeslot_id)
-    corridor = other_session_hallway_teacher_ids(absence.date, absence.timeslot_id)
-    base=select(Teacher,Availability.duty_type).join(Availability, Availability.teacher_id==Teacher.id).where(Availability.timeslot_id==absence.timeslot_id, Teacher.active.is_(True), Teacher.id.not_in(absent), Teacher.id.not_in(occupied), Teacher.id.not_in(corridor)).order_by(Teacher.id).with_for_update()
-    # Rows are locked in teacher-id order so two transactions locking overlapping
-    # candidate sets always queue instead of deadlocking. Ordering only fixes the lock
-    # order: the candidate set and the random pick among the lowest counters are unchanged.
-    available=db.execute(base).all()
+    # Rows are locked in teacher-id order so two transactions locking overlapping candidate
+    # sets always queue instead of deadlocking. FOR NO KEY UPDATE is enough to queue them and
+    # does not block the foreign keys of rows that merely mention a teacher.
+    available=db.execute(select(Teacher,Availability.duty_type).join(Availability, Availability.teacher_id==Teacher.id)
+                         .where(Availability.timeslot_id==absence.timeslot_id, Teacher.active.is_(True), Teacher.id.not_in(absent), Teacher.id.not_in(unavailable))
+                         .order_by(Teacher.id).with_for_update(key_share=True)).all()
     # A Support Guard is considered only when every Guard is unavailable.
-    guard=[teacher for teacher,kind in available if kind=='GUARD']
-    candidates=guard or [teacher for teacher,kind in available if kind=='SUPPORT']
+    candidates=[row for row in available if row[1]=='GUARD'] or [row for row in available if row[1]=='SUPPORT']
     if not candidates: return None
-    stats={s.teacher_id:s for s in db.scalars(select(AssignmentStatistic).where(AssignmentStatistic.timeslot_id==absence.timeslot_id, AssignmentStatistic.teacher_id.in_([t.id for t in candidates])).order_by(AssignmentStatistic.teacher_id).with_for_update())}
-    lowest=min(stats.get(t.id).assignment_count if t.id in stats else 0 for t in candidates)
-    chosen=random.choice([t for t in candidates if (stats[t.id].assignment_count if t.id in stats else 0)==lowest])
-    stat=stats.get(chosen.id)
-    if stat: stat.assignment_count+=chosen.duty_weight
-    else: db.add(AssignmentStatistic(teacher_id=chosen.id,timeslot_id=absence.timeslot_id,assignment_count=chosen.duty_weight))
-    return chosen.id
+    loads=load.substitution_loads(db,absence.timeslot_id,[teacher.id for teacher,_ in candidates])  # read after the lock
+    lowest=min(loads.get(teacher.id,0) for teacher,_ in candidates)
+    teacher,kind=random.choice([row for row in candidates if loads.get(row[0].id,0)==lowest])
+    return teacher,kind
 
 
-def release_substitute_credit(db:Session, teacher_id:int, timeslot_id:int) -> None:
-    """Undo the weighted credit `teacher_id` earned for covering this timeslot, because
-    that coverage is being reassigned to someone else."""
-    stat=db.get(AssignmentStatistic,(teacher_id,timeslot_id))
-    if not stat or stat.assignment_count<=0: return
-    teacher=db.get(Teacher,teacher_id)
-    weight=teacher.duty_weight if teacher else 1.0
-    stat.assignment_count=max(0.0,stat.assignment_count-weight)
+def assign_substitute(db:Session, recorder:Recorder, absence:Absence, *, mode:str='AUTO', replaces:DutyAssignment|None=None) -> int|None:
+    """Covers ``absence`` with the chosen teacher, releasing their corridor post of that
+    session. None, writing nothing, when nobody is available."""
+    db.flush()
+    chosen=_choose(db,absence)
+    if chosen is None: return None
+    teacher,kind=chosen
+    make_teacher_available_for(db,recorder,teacher.id,absence.date,absence.timeslot_id,'REASSIGNED')
+    open_assignment(db,recorder,absence,teacher.id,mode=mode,availability_type=kind,weight=teacher.duty_weight,replaces=replaces)
+    return teacher.id
 
-def credit_manual_assignment(db:Session, teacher_id:int, timeslot_id:int) -> None:
-    """Credits a teacher's weighted assignment counter for a session an administrator
-    force-assigned them to by hand, exactly like assign_substitute() credits an automatic
-    pick, so a manual override still counts toward the fair-rotation bookkeeping.
-    Row-locked the same way assign_substitute() locks its candidates, to stay safe if a
-    concurrent request touches the same counter."""
-    teacher=db.get(Teacher,teacher_id,with_for_update=True)
-    stat=db.get(AssignmentStatistic,(teacher_id,timeslot_id),with_for_update=True)
-    if stat: stat.assignment_count+=teacher.duty_weight
-    else: db.add(AssignmentStatistic(teacher_id=teacher_id,timeslot_id=timeslot_id,assignment_count=teacher.duty_weight))
+
+def assign_manually(db:Session, recorder:Recorder, absence:Absence, teacher:Teacher, *, replaces:DutyAssignment|None=None) -> None:
+    """The teacher an administrator chose, whatever their availability. It counts in the
+    rotation like an automatic one. Their other commitments were released before."""
+    kind=db.scalar(select(Availability.duty_type).where(Availability.teacher_id==teacher.id,Availability.timeslot_id==absence.timeslot_id))
+    open_assignment(db,recorder,absence,teacher.id,mode='MANUAL',availability_type=kind if kind in ('GUARD','SUPPORT') else 'NONE',
+                    weight=teacher.duty_weight,replaces=replaces)
+
+
+def refill(db:Session, recorder:Recorder, released:Iterable[DutyAssignment]) -> list[Absence]:
+    """ONE attempt to cover again each absence that lost its substitute (design 2.3, step 4);
+    never recursive. Returns those absences, covered or not. Corridor posts are filled by
+    assign_hallway_duties, and a record whose session does not exist that day is left alone."""
+    absences=[]
+    for assignment in released:
+        if assignment.absence_id is None: continue
+        absence=db.get(Absence,assignment.absence_id); absences.append(absence)
+        if session_is_valid(db,absence.date,absence.timeslot_id): assign_substitute(db,recorder,absence,mode='CASCADE',replaces=assignment)
+    return absences

@@ -7,7 +7,7 @@ Follows the procedure of docs/restauracion.md with the real programs and roles:
    ops/roles/create_roles.sql in it (its database-level part);
 3. ``pg_restore --no-owner --no-privileges --single-transaction --exit-on-error`` as
    sustituye_migrator;
-4. ``ALTER SCHEMA public OWNER TO sustituye_migrator`` and ops/roles/grants_1c0.sql, as
+4. ``ALTER SCHEMA public OWNER TO sustituye_migrator`` and ops/roles/grants.sql, as
    sustituye_migrator;
 5. the same rows, sequences, objects and privileges; app.history_check; the startup checks
    and the real API; the preflight in its POST phase.
@@ -191,7 +191,7 @@ def test_b05_a_backup_is_restored_complete_and_serves_the_api(populated, new_dat
     # Without the grants the application cannot even read the revision: step 5 of the procedure is needed.
     before_grants = application_problems()
     assert any(problem.startswith('[1]') and '42501' in problem for problem in before_grants), before_grants
-    run_sql_file(migrator, ROLES_DIR / 'grants_1c0.sql')
+    run_sql_file(migrator, ROLES_DIR / 'grants.sql')
 
     restored = examine(new_database)
     assert restored['contents'] == original['contents']
@@ -230,7 +230,7 @@ def test_b05_the_restored_database_accepts_new_records_and_still_protects_the_hi
     assert program('pg_dump', role_url('sustituye_backup'), '-Fc', '-f', str(dump)).returncode == 0
     migrator = restore(dump)
     own_schema(migrator)
-    run_sql_file(migrator, ROLES_DIR / 'grants_1c0.sql')
+    run_sql_file(migrator, ROLES_DIR / 'grants.sql')
 
     app = create_engine(url_for(RESTORE_DB, 'sustituye_app'), poolclass=NullPool, hide_parameters=True)
     with app.begin() as conn:
@@ -251,7 +251,7 @@ def test_b05_the_preflight_passes_on_the_restored_database_only_once_the_schema_
     dump = tmp_path / 'backup.dump'
     assert program('pg_dump', role_url('sustituye_backup'), '-Fc', '-f', str(dump)).returncode == 0
     migrator = restore(dump)
-    run_sql_file(migrator, ROLES_DIR / 'grants_1c0.sql')
+    run_sql_file(migrator, ROLES_DIR / 'grants.sql')
 
     without = run_post_preflight(monkeypatch, tmp_path / 'without')
     assert without['code'] == 2 and {code for code, check in without['checks'].items() if check['status'] != 'CORRECTO'} == {'E-03'}

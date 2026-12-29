@@ -5,7 +5,7 @@ everything migrated by the bootstrap superuser (as the old container command did
 * ``REASSIGN OWNED BY <bootstrap superuser>`` is refused (confirms the [PG] claim of 6.6);
 * the generated script (ops/roles/generate_ownership_transfer.py, read-only) transfers
   every object of schema public except the btree_gist extension members;
-* after it, grants_1c0.sql runs as the migrations role and the application role passes
+* after it, grants.sql runs as the migrations role and the application role passes
   every startup check on that database.
 The superuser is used only to prepare (create database, migrate the "old" way) and to
 clean up (drop that database), and to run the reviewed transfer, as in the deployment.
@@ -102,7 +102,7 @@ def test_reassign_owned_fails_and_the_generated_transfer_works(legacy_owned_db, 
         assert (left, functions) == (0, 0)
         assert conn.execute(text("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'")).scalar() == 'sustituye_migrator'
 
-    run_sql_file(create_engine(url_for(XFER_DB, 'sustituye_migrator'), poolclass=NullPool), ROLES_DIR / 'grants_1c0.sql')
+    run_sql_file(create_engine(url_for(XFER_DB, 'sustituye_migrator'), poolclass=NullPool), ROLES_DIR / 'grants.sql')
     app = create_engine(url_for(XFER_DB, 'sustituye_app'), poolclass=NullPool)
     try:
         assert startup_checks.collect_problems(app) == []

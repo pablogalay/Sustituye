@@ -17,7 +17,7 @@ Roles (design v3, 6.2; ops/roles):
   between tests (TRUNCATE with session_replication_role = replica), and insert
   deliberately inconsistent LEGACY rows that the triggers would refuse (``admin_engine``).
 * sustituye_migrator runs every migration (the real Alembic CLI) and applies
-  ops/roles/grants_1c0.sql; ``pg_engine`` / ``pg_sessionmaker`` connect with it. It is the
+  ops/roles/grants.sql; ``pg_engine`` / ``pg_sessionmaker`` connect with it. It is the
   schema owner, NOT a superuser: the history triggers fire for it, so the 1B raw-SQL tests
   of triggers and constraints keep their meaning, and it prepares fixture data the
   application role may not write (sessions, history rows).
@@ -175,8 +175,8 @@ def prepare_roles() -> None:
 
 
 def apply_grants() -> None:
-    """ops/roles/grants_1c0.sql, run by the migrations role (owner), as in production."""
-    run_sql_file(create_engine(migrator_url(), poolclass=NullPool, hide_parameters=True), ROLES_DIR / 'grants_1c0.sql')
+    """ops/roles/grants.sql, run by the migrations role (owner), as in production."""
+    run_sql_file(create_engine(migrator_url(), poolclass=NullPool, hide_parameters=True), ROLES_DIR / 'grants.sql')
 
 
 def run_alembic(*args: str) -> None:

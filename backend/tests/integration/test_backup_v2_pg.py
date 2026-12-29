@@ -1,6 +1,6 @@
 """Backup export format 2 against PostgreSQL 16 (design v3.1, 8.3 and 8.8; step b10), on
 SYNTHETIC data only, exported by the API AS sustituye_app with the grants of
-ops/roles/grants_1c0.sql (T9 included) and nothing else.
+ops/roles/grants.sql (T9 included) and nothing else.
 
 * B-01: completeness against information_schema (every table and column of schema public but
   alembic_version) and against pg_sequences (every sequence, with its real state).
@@ -159,7 +159,7 @@ def test_an_unreadable_sequence_fails_the_export_without_a_file(populated, api, 
     try:
         with admin_engine().begin() as conn:
             if case == 'privilege_missing':
-                conn.execute(text("REVOKE SELECT ON SEQUENCE operations_id_seq FROM sustituye_app"))
+                conn.execute(text("REVOKE ALL ON SEQUENCE operations_id_seq FROM sustituye_app"))
             else:  # rows inserted with explicit ids: the sequence reads NULL although the table has rows
                 conn.execute(text("ALTER SEQUENCE email_logs_id_seq RESTART"))  # is_called = false: pg_sequences shows NULL
                 assert conn.execute(text('SELECT count(*) FROM email_logs')).scalar() > 0

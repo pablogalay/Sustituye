@@ -76,15 +76,24 @@ def test_get_endpoints_keep_their_contract_and_write_nothing(migrated, monkeypat
     assert history_state(engine) == before
 
 
-def test_new_absences_are_registered_assigned_and_deleted_as_before(migrated):
+def test_new_absences_are_registered_assigned_and_cancelled(migrated):
     client, headers, ids, engine = migrated
     created = client.post('/absences', headers=headers, json={'date': str(FUTURE), 'timeslot_id': ids['slots'][1], 'absent_teacher_id': ids['t'][2],
                                                              'class_group': 'LG', 'classroom': 'LR', 'task_left': 'nueva'})
     assert created.status_code == 201 and created.json()['substitute_teacher_id'] not in (None, ids['t'][1], ids['t'][2])
+    absence_id, substitute = created.json()['id'], created.json()['substitute_teacher_id']
+    row = "SELECT source, status, academic_year_id IS NOT NULL, created_operation_id IS NOT NULL, substitute_teacher_id FROM absences WHERE id=:i"
     with engine.connect() as conn:
-        row = conn.execute(text('SELECT source, status, academic_year_id IS NOT NULL FROM absences WHERE id=:i'), {'i': created.json()['id']}).one()
-    assert tuple(row) == (None, 'ACTIVE', True)  # written by the pre-1C code: not part of the managed history yet
-    assert client.delete(f"/absences/{created.json()['id']}", headers=headers).status_code == 204
+        assert tuple(conn.execute(text(row), {'i': absence_id}).one()) == ('MANUAL', 'ACTIVE', True, True, substitute)
+        load = conn.execute(text('SELECT load FROM v_teacher_load WHERE teacher_id=:t AND timeslot_id=:s'), {'t': substitute, 's': ids['slots'][1]}).scalar()
+    assert client.delete(f'/absences/{absence_id}', headers=headers).status_code == 204
+    with engine.connect() as conn:
+        assert tuple(conn.execute(text(row), {'i': absence_id}).one()) == ('MANUAL', 'CANCELLED', True, True, None)
+        after = conn.execute(text('SELECT coalesce(sum(load), 0) FROM v_teacher_load WHERE teacher_id=:t AND timeslot_id=:s'), {'t': substitute, 's': ids['slots'][1]}).scalar()
+        closed = conn.execute(text('SELECT status, end_reason FROM duty_assignments WHERE absence_id=:i'), {'i': absence_id}).one()
+    assert float(load) - float(after) == (1.5 if substitute == ids['t'][5] else 1.0)  # its weight given back (t6 weighs 1.5)
+    assert tuple(closed) == ('CANCELLED', 'NEED_CANCELLED')
+    assert absence_id not in {a['id'] for a in client.get('/absences', headers=headers).json()}
 
 
 def test_legacy_absences_can_still_be_edited(migrated):
@@ -95,35 +104,31 @@ def test_legacy_absences_can_still_be_edited(migrated):
         assert conn.execute(text('SELECT updated_at IS NOT NULL FROM absences WHERE id=:i'), {'i': ids['abs']['future_sub']}).scalar()
 
 
-def test_legacy_absences_cannot_be_deleted_and_answer_409(migrated):
-    """Until Phase 1C replaces DELETE with a cancellation, deleting a migrated absence is
-    refused with 409, with or without substitute; nothing is partially applied (counters,
-    corridor roster, absence and history unchanged) and no email is sent."""
+def test_a_legacy_absence_with_substitute_cannot_be_cancelled_and_answers_409(migrated):
+    """Its LEGACY assignment can only be released by a correction of an administrator (design
+    7.6, D-25): 409 naming it, nothing partially applied and no email."""
     client, headers, ids, engine = migrated
     before = history_state(engine)
-    for key in ('future_sub', 'future_none', 'legacy_sub', 'august_none'):
+    for key in ('future_sub', 'legacy_sub'):
         response = client.delete(f"/absences/{ids['abs'][key]}", headers=headers)
         assert response.status_code == 409, key
-        assert 'historial' in response.json()['detail']
+        assert response.json()['code'] in ('COMMITMENT_REQUIRES_ADMIN', 'session_ended'), response.text
     assert history_state(engine) == before
     with engine.connect() as conn:
         assert conn.execute(text('SELECT count(*) FROM email_logs')).scalar() == 0
 
 
-def test_absences_created_after_the_migration_are_still_deleted(migrated):
+def test_a_legacy_absence_without_substitute_is_cancelled_with_its_record(migrated):
     client, headers, ids, engine = migrated
-    created = client.post('/absences', headers=headers, json={'date': str(FUTURE), 'timeslot_id': ids['slots'][1], 'absent_teacher_id': ids['t'][3],
-                                                             'class_group': 'LG', 'classroom': 'LR', 'task_left': 'temporal'}).json()
-    substitute = created['substitute_teacher_id']
+    absence_id = ids['abs']['future_none']
+    assert client.delete(f'/absences/{absence_id}', headers=headers).status_code == 204
     with engine.connect() as conn:
-        credit = conn.execute(text('SELECT assignment_count FROM assignment_statistics WHERE teacher_id=:t AND timeslot_id=:s'),
-                              {'t': substitute, 's': ids['slots'][1]}).scalar()
-    assert client.delete(f"/absences/{created['id']}", headers=headers).status_code == 204
-    with engine.connect() as conn:
-        assert conn.execute(text('SELECT count(*) FROM absences WHERE id=:i'), {'i': created['id']}).scalar() == 0
-        after = conn.execute(text('SELECT assignment_count FROM assignment_statistics WHERE teacher_id=:t AND timeslot_id=:s'),
-                             {'t': substitute, 's': ids['slots'][1]}).scalar()
-    assert after == credit - (1.5 if substitute == ids['t'][5] else 1.0)  # credit given back exactly as before 1B (t6 weighs 1.5)
+        status, kind, actor = conn.execute(text(
+            'SELECT a.status, o.kind, o.actor_type FROM absences a JOIN operations o ON o.id = a.cancelled_operation_id WHERE a.id = :i'), {'i': absence_id}).one()
+        change = conn.execute(text("SELECT action, before->>'status', after->>'status' FROM record_changes WHERE entity_type = 'ABSENCE' AND entity_id = :i"),
+                              {'i': absence_id}).all()
+    assert (status, kind, actor) == ('CANCELLED', 'ABSENCE_CANCEL', 'ADMIN')
+    assert [tuple(c) for c in change] == [('CANCEL', 'ACTIVE', 'CANCELLED')]
 
 
 def _put(client, headers, absence_id, **changes):
@@ -151,10 +156,15 @@ def test_date_or_session_of_an_absence_with_historical_assignment_cannot_change(
 
 def test_other_edits_of_legacy_absences_keep_working(migrated):
     client, headers, ids, engine = migrated
-    # same date/session: task, classroom and even the substitute can change (the history
-    # mirror of the substitute is reconciled in Phase 1C, see app.history_check drift)
-    response = _put(client, headers, ids['abs']['future_sub'], task_left='otra tarea', classroom='Aula nueva', substitute_id=ids['t'][2])
-    assert response.status_code == 200 and response.json()['substitute_teacher_id'] == ids['t'][2]
+    held = next(a for a in client.get('/absences', headers=headers).json() if a['id'] == ids['abs']['future_sub'])['substitute_teacher_id']
+    # same date/session: task and classroom can change; the LEGACY substitute cannot be replaced
+    # until the corrections of 1C.3 (design 7.6)
+    response = _put(client, headers, ids['abs']['future_sub'], task_left='otra tarea', classroom='Aula nueva')
+    assert response.status_code == 200 and response.json()['substitute_teacher_id'] == held
+    before = history_state(engine)
+    refused = _put(client, headers, ids['abs']['future_sub'], substitute_id=ids['t'][2])
+    assert refused.status_code == 409 and refused.json()['code'] == 'COMMITMENT_REQUIRES_ADMIN', refused.text
+    assert history_state(engine) == before
     # an absence without historical assignment can still move inside an open year
     later = str(date.fromisoformat(str(FUTURE)) + timedelta(days=7))
     response = _put(client, headers, ids['abs']['future_none'], date=later)
@@ -184,26 +194,23 @@ def test_reset_year_and_backup_restore_are_refused(migrated):
     assert history_state(engine) == before
 
 
-def test_invariant_checker_passes_and_reports_post_migration_drift(migrated):
+def test_the_history_stays_consistent_after_the_application_writes(migrated):
+    """Until 1C.2 the routes only wrote the old columns and the checker reported drift. Now
+    every write goes through the history and the old columns are its projection."""
     from app.history_check import run
     client, headers, ids, engine = migrated
     with engine.connect() as conn:
-        failures, drift = run(conn)
-    assert failures == {} and drift == {}
-    # 1C.1 (design 3.1 and 3.6, D-02): the pre-1C cascade would move the legacy future substitution
-    # held by t3, but its LEGACY assignment is live and occupies: the absence is refused at COMMIT.
+        assert run(conn) == ({}, {})
+    # t3 holds a LEGACY substitution in that session: only an administrator can release it
     cascade = client.post('/absences', headers=headers, json={'date': str(FUTURE), 'timeslot_id': ids['slots'][0], 'absent_teacher_id': ids['t'][3],
                                                              'class_group': 'LG', 'classroom': 'LR', 'task_left': 'cascada'})
-    assert cascade.status_code == 409 and cascade.json()['code'] == 'ex_teacher_real_time', cascade.text
-    with engine.connect() as conn:
-        assert run(conn) == ({}, {})
-    # the pre-1C code assigns a new absence in the old columns only: the history does not see it yet
+    assert cascade.status_code == 409 and cascade.json()['code'] == 'COMMITMENT_REQUIRES_ADMIN', cascade.text
     new = client.post('/absences', headers=headers, json={'date': str(FUTURE), 'timeslot_id': ids['slots'][0], 'absent_teacher_id': ids['t'][2],
                                                          'class_group': 'LG', 'classroom': 'LR', 'task_left': 'nueva'})
     assert new.status_code == 201 and new.json()['substitute_teacher_id'] is not None, new.text
     with engine.connect() as conn:
         failures, drift = run(conn)
+        assert conn.execute(text("SELECT count(*) FROM absences a LEFT JOIN duty_assignments d ON d.absence_id = a.id AND d.status IN ('ASSIGNED','COMPLETED') "
+                                 'WHERE a.substitute_teacher_id IS DISTINCT FROM d.teacher_id')).scalar() == 0
     assert failures == {}
-    assert any(name.startswith('substitution counters differ') for name in drift)
-    moved = drift['absences whose current substitute is not the live assignment (changed after the migration)']
-    assert new.json()['id'] in {row.id for row in moved}
+    assert not any('substitute is not the live assignment' in name for name in drift), drift

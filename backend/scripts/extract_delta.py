@@ -20,7 +20,7 @@ teachers who were e-mailed (10.4 points 5 and 6):
 
 Role: the delta contains personal data (absences.observations, email_logs.recipient_email and
 error_message). sustituye_diag cannot read the e-mail columns (column privileges of
-ops/roles/grants_1c0.sql), so the COMPLETE delta is extracted with sustituye_backup
+ops/roles/grants.sql), so the COMPLETE delta is extracted with sustituye_backup
 (pg_read_all_data, reads everything and writes nothing), as 10.4 foresees. With a role that
 lacks a needed privilege the script names the missing table.column, writes nothing and exits
 with 2 (stop condition P-6). It never changes privileges.

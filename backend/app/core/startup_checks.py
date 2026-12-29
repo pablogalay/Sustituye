@@ -18,7 +18,7 @@ the database it was given and REFUSES TO START (uvicorn exits with a non-zero co
 
 Check 5 of 6.7 (UPDATE privilege on the projected columns) belongs to the final 1C
 privilege model and is deferred to Phase 1C.2, together with the withdrawal of the
-transitional grants (ops/roles/grants_1c0.sql).
+definitive grants (ops/roles/grants.sql).
 
 Checks 1 to 6 run for EVERY PostgreSQL connection, whatever SUSTITUYE_ENV says (stricter
 than 6.7, which only required them in production): a developer runs the API with the

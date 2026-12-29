@@ -33,13 +33,14 @@ class AssignmentStatistic(Base):
     __tablename__='assignment_statistics'; teacher_id: Mapped[int]=mapped_column(ForeignKey('teachers.id',ondelete='CASCADE'),primary_key=True); timeslot_id: Mapped[int]=mapped_column(ForeignKey('timeslots.id',ondelete='CASCADE'),primary_key=True); assignment_count: Mapped[float]=mapped_column(Float,default=0.0,server_default='0')
 class Absence(Base):
     __tablename__='absences'; __table_args__=(UniqueConstraint('date','timeslot_id','substitute_teacher_id'),)
-    id: Mapped[int]=mapped_column(primary_key=True); date: Mapped[date]=mapped_column(Date); timeslot_id: Mapped[int]=mapped_column(ForeignKey('timeslots.id')); absent_teacher_id: Mapped[int]=mapped_column(ForeignKey('teachers.id')); class_group_id: Mapped[int]=mapped_column(ForeignKey('class_groups.id')); classroom_id: Mapped[int]=mapped_column(ForeignKey('classrooms.id')); task_left: Mapped[str]=mapped_column(Text); observations: Mapped[str|None]=mapped_column(Text,nullable=True); substitute_teacher_id: Mapped[int|None]=mapped_column(ForeignKey('teachers.id'),nullable=True); created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now_utc)
+    id: Mapped[int]=mapped_column(primary_key=True); date: Mapped[date]=mapped_column(Date); timeslot_id: Mapped[int]=mapped_column(ForeignKey('timeslots.id')); absent_teacher_id: Mapped[int]=mapped_column(ForeignKey('teachers.id')); class_group_id: Mapped[int]=mapped_column(ForeignKey('class_groups.id')); classroom_id: Mapped[int]=mapped_column(ForeignKey('classrooms.id')); task_left: Mapped[str]=mapped_column(Text); observations: Mapped[str|None]=mapped_column(Text,nullable=True); substitute_teacher_id: Mapped[int|None]=mapped_column(ForeignKey('teachers.id'),nullable=True,server_default=FetchedValue()); created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now_utc)
     # History (Phase 1B), nullable during the transition and deferred so the current code
     # (which serialises Absence rows directly in /dashboard) neither loads nor exposes them.
-    # substitute_teacher_id stays the source of truth for the current services until 1C.
+    # substitute_teacher_id is a projection of the live assignment (duty_assignments), written
+    # by a trigger of migration 015: the services never write it, except on SQLite.
     # FetchedValue() (Phase 1C.0a, R-05): the ORM must leave these columns OUT of its INSERT.
     # Without it SQLAlchemy sends an explicit NULL for every column with no default, and the
-    # application role has no INSERT privilege on them (ops/roles/grants_1c0.sql), so
+    # application role has no INSERT privilege on them (ops/roles/grants.sql), so
     # PostgreSQL would refuse every new absence. Omitted, they take the same value as the
     # NULL sent before (no DEFAULT in the database; triggers fill academic_year_id). No DDL.
     academic_year_id: Mapped[int|None]=mapped_column(ForeignKey('academic_years.id',ondelete='RESTRICT'),nullable=True,server_default=FetchedValue(),deferred=True)
@@ -66,9 +67,9 @@ class HallwayDuty(Base):
     __tablename__='hallway_posts'; __table_args__=(UniqueConstraint('date','timeslot_id','post',name='uq_hallway_duty_post'),)
     # weight stores the assigned teacher's duty_weight at assignment time, so the load
     # tally reflects the weight that applied then even if it's changed since.
-    id: Mapped[int]=mapped_column(primary_key=True); date: Mapped[date]=mapped_column(Date); timeslot_id: Mapped[int]=mapped_column(ForeignKey('timeslots.id',ondelete='RESTRICT')); post: Mapped[str]=mapped_column(String(20)); teacher_id: Mapped[int|None]=mapped_column(ForeignKey('teachers.id'),nullable=True); weight: Mapped[float]=mapped_column(Float,default=1.0,server_default='1')
-    # History (Phase 1B). teacher_id/weight remain the live roster used by the services
-    # until Phase 1C; the history of who held the post lives in duty_assignments.
+    id: Mapped[int]=mapped_column(primary_key=True); date: Mapped[date]=mapped_column(Date); timeslot_id: Mapped[int]=mapped_column(ForeignKey('timeslots.id',ondelete='RESTRICT')); post: Mapped[str]=mapped_column(String(20)); teacher_id: Mapped[int|None]=mapped_column(ForeignKey('teachers.id'),nullable=True,server_default=FetchedValue()); weight: Mapped[float]=mapped_column(Float,server_default='1')
+    # History (Phase 1B). teacher_id/weight are a projection of the live assignment, written by a
+    # trigger of migration 015; the history of who held the post lives in duty_assignments.
     # source LEGACY = post that existed before the history migration: its staffing may have
     # been recalculated on the fly before Phase 0, so it is only partially reconstructible
     # and is excluded by default from rankings and comparisons.
@@ -90,13 +91,13 @@ class EmailLog(Base):
 
 # ---------------------------------------------------------------------------------------
 # Permanent history (Phase 1B). Created by migration 009_history_schema and filled with the
-# pre-existing data by 010_history_backfill. Nothing in the services writes these tables
-# yet (Phase 1C). The PostgreSQL-only guarantees (exclusion constraints, composite FKs,
+# pre-existing data by 010_history_backfill. Written by services.operations and
+# services.commitments since Phase 1C.2. The PostgreSQL-only guarantees (exclusion constraints, composite FKs,
 # partial unique indexes and immutability triggers) live in the migrations; the CHECKs
 # below mirror the simple ones so the SQLite unit-test schema stays faithful.
 # See app/core/history.py for the meaning of every status and code.
 # ---------------------------------------------------------------------------------------
-_JSONB=JSON().with_variant(JSONB(),'postgresql')
+_JSONB=JSON(none_as_null=True).with_variant(JSONB(none_as_null=True),'postgresql')
 
 
 class AcademicYear(Base):

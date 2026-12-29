@@ -16,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 from app.database import Base
 from app.models import Absence, Availability, EmailLog, Teacher, TimeSlot
 from app.services import assign_substitute, send_substitution_cancelled_email, send_substitution_email
+from sqlite_school import open_year, recorder
 
 
 # --- assign_substitute: SUPPORT fallback -------------------------------------
@@ -26,6 +27,7 @@ def db():
     engine = create_engine('sqlite://')
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()
+    open_year(session)
     yield session
     session.close()
 
@@ -43,7 +45,7 @@ def test_assign_substitute_falls_back_to_support_when_no_guard_available(db):
     db.add(absence)
     db.flush()
 
-    assert assign_substitute(db, absence) == support.id
+    assert assign_substitute(db, recorder(db), absence) == support.id
 
 
 def test_assign_substitute_prefers_guard_over_support(db):
@@ -63,7 +65,7 @@ def test_assign_substitute_prefers_guard_over_support(db):
     db.add(absence)
     db.flush()
 
-    assert assign_substitute(db, absence) == guard.id
+    assert assign_substitute(db, recorder(db), absence) == guard.id
 
 
 # --- send_substitution_email --------------------------------------------------

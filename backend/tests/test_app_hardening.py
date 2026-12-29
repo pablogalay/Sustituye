@@ -18,8 +18,9 @@ from sqlalchemy.pool import StaticPool
 
 from app.database import Base, engine as application_engine, get_db
 from app.main import app
-from app.models import Absence, AssignmentStatistic, Availability, ClassGroup, Classroom, HallwayDuty, Teacher, TimeSlot
-from app.services.sessions import absent_teacher_ids, other_session_hallway_teacher_ids, overlapping_commitments, substituting_teacher_ids, teacher_absent_in
+from app.models import Absence, Availability, ClassGroup, Classroom, DutyAssignment, HallwayDuty, Teacher, TimeSlot
+from app.services.sessions import absent_teacher_ids, busy_teacher_ids, overlapping_commitments, teacher_absent_in
+from sqlite_school import cover, open_year
 
 MONDAY = date(2099, 9, 7)
 NEXT_MONDAY = date(2099, 9, 14)
@@ -32,6 +33,7 @@ def sessions():
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     with factory() as db:
+        open_year(db)
         db.add_all([TimeSlot(id=P1, weekday='Monday', period_number=1, start_time=time(8, 25), end_time=time(9, 20)),
                     TimeSlot(id=P2, weekday='Monday', period_number=2, start_time=time(9, 20), end_time=time(10, 15)),
                     TimeSlot(id=ODD, weekday='Tuesday', period_number=1, start_time=time(9, 0), end_time=time(9, 30)),
@@ -67,15 +69,19 @@ def headers(client):
 @pytest.mark.parametrize('status, counts', [('ACTIVE', True), (None, True), ('CANCELLED', False)])
 def test_only_needs_not_cancelled_occupy_their_teachers(sessions, status, counts):
     with sessions() as db:
-        db.add_all([Absence(date=MONDAY, timeslot_id=ODD, absent_teacher_id=1, substitute_teacher_id=2, class_group_id=1, classroom_id=1, task_left='x'),
-                    HallwayDuty(date=MONDAY, timeslot_id=ODD, post='GROUND', teacher_id=3)])
-        db.flush()
+        needs = [Absence(date=MONDAY, timeslot_id=ODD, absent_teacher_id=1, class_group_id=1, classroom_id=1, task_left='x'),
+                    HallwayDuty(date=MONDAY, timeslot_id=ODD, post='GROUND')]
+        db.add_all(needs); db.flush()
+        for need, teacher in zip(needs, (2, 3)): cover(db, need, teacher)
         # Core UPDATE: the ORM replaces an explicit None by the server default on INSERT.
         db.execute(update(Absence).values(status=status)); db.execute(update(HallwayDuty).values(status=status))
         db.commit()
         assert db.scalars(absent_teacher_ids(MONDAY, P1)).all() == ([1] if counts else [])
-        assert db.scalars(substituting_teacher_ids(MONDAY, P1)).all() == ([2] if counts else [])
-        assert db.scalars(other_session_hallway_teacher_ids(MONDAY, P1)).all() == ([3] if counts else [])
+        # The assignments, not the status of the need, say who is busy (Phase 1C.2); a cancelled
+        # need cannot keep one, which the database checks (015).
+        assert sorted(db.scalars(busy_teacher_ids(MONDAY, P1))) == [2, 3]
+        db.execute(update(DutyAssignment).values(status='ASSIGNED' if counts else 'RELEASED')); db.commit()
+        assert sorted(db.scalars(busy_teacher_ids(MONDAY, P1))) == ([2, 3] if counts else [])
         assert len(overlapping_commitments(db, 2, MONDAY, P1)) == (1 if counts else 0)
         assert len(overlapping_commitments(db, 3, MONDAY, P1)) == (1 if counts else 0)
         assert teacher_absent_in(db, 1, MONDAY, P1) is counts
@@ -121,7 +127,7 @@ def test_an_absence_moved_by_another_request_answers_409_and_changes_nothing(cli
         row = db.get(Absence, absence_id)
         expected = {'date': MONDAY, 'timeslot_id': P1, **change}
         assert (row.date, row.timeslot_id, row.substitute_teacher_id, row.task_left) == (expected['date'], expected['timeslot_id'], None, 'original')
-        assert db.scalar(select(func.count()).select_from(AssignmentStatistic)) == 0
+        assert db.scalar(select(func.count()).select_from(DutyAssignment)) == 0
         assert db.scalar(select(func.count()).select_from(HallwayDuty)) == 0
 
 

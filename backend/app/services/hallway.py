@@ -12,11 +12,14 @@ Reads and writes are deliberately separate:
   called from write endpoints (absence changes and POST /hallway-duties/generate).
 """
 import random
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 from ..models import Availability, HallwayDuty, Teacher, TimeSlot
-from .sessions import WEEKDAYS, absent_teacher_ids, check_session, other_session_hallway_teacher_ids, substituting_teacher_ids
+from .commitments import CommitmentRequiresAdmin, assignment_of, open_assignment, release, released_by, requires_admin
+from .load import hallway_loads
+from .operations import Recorder
+from .sessions import WEEKDAYS, absent_teacher_ids, busy_teacher_ids, check_session, session_ended
 
 # Corridor posts that must be staffed in every session, in the order they are filled
 # once the substitutions of that session are already covered.
@@ -28,21 +31,32 @@ def _free_teachers(db:Session, day, timeslot_id) -> list[tuple[Teacher,str]]:
     """Teachers with duty availability in a session who, at any moment of its real interval
     on that date, are neither absent, nor covering a class, nor holding a corridor post of
     another overlapping session (Phase 1B.1: real time, not only the same timeslot)."""
-    occupied = substituting_teacher_ids(day, timeslot_id)
     absent = absent_teacher_ids(day, timeslot_id)
-    corridor = other_session_hallway_teacher_ids(day, timeslot_id)
-    return db.execute(select(Teacher,Availability.duty_type).join(Availability, Availability.teacher_id==Teacher.id).where(Availability.timeslot_id==timeslot_id, Teacher.active.is_(True), Teacher.id.not_in(absent), Teacher.id.not_in(occupied), Teacher.id.not_in(corridor))).all()
+    busy = busy_teacher_ids(day, timeslot_id)
+    return db.execute(select(Teacher,Availability.duty_type).join(Availability, Availability.teacher_id==Teacher.id).where(Availability.timeslot_id==timeslot_id, Teacher.active.is_(True), Teacher.id.not_in(absent), Teacher.id.not_in(busy))).all()
 
 
-def _hallway_duty_counts(db:Session, teacher_ids) -> dict[int,float]:
-    """Corridor duty load already done per teacher, weighted the same way as
-    substitutions: each past duty contributes the duty_weight recorded for it."""
-    if not teacher_ids: return {}
-    rows = db.execute(select(HallwayDuty.teacher_id, func.sum(HallwayDuty.weight)).where(HallwayDuty.teacher_id.in_(teacher_ids)).group_by(HallwayDuty.teacher_id)).all()
-    return {teacher_id:float(total or 0) for teacher_id,total in rows}
+def _create_missing_posts(db:Session, recorder:Recorder, day, timeslot_id, posts_of_session) -> dict[str,HallwayDuty]:
+    duties={x.post:x for x in db.scalars(posts_of_session)}
+    missing=[post for post in HALLWAY_POSTS if post not in duties]
+    if not missing: return duties
+    operation=recorder.operation  # written before the savepoint, which may be rolled back
+    # Two requests may open the same session at once; the unique constraint stops the
+    # duplicate inside a savepoint, so the outer transaction survives and the posts
+    # created by the other request are used instead.
+    try:
+        with db.begin_nested():
+            for post in missing:
+                db.add(HallwayDuty(date=day,timeslot_id=timeslot_id,post=post,status='ACTIVE',source='GENERATED',
+                                   generated_operation_id=operation.id,generated_at=operation.occurred_at))
+    except IntegrityError as error:
+        # Only the race on uq_hallway_duty_post (another transaction created the posts
+        # first) is expected here; anything else (e.g. ck_session_weekday) propagates.
+        if getattr(getattr(error,'orig',None),'sqlstate','23505')!='23505': raise
+    return {x.post:x for x in db.scalars(posts_of_session)}
 
 
-def assign_hallway_duties(db:Session, day, timeslot_id) -> list[HallwayDuty]:
+def assign_hallway_duties(db:Session, recorder:Recorder, day, timeslot_id) -> list[HallwayDuty]:
     """Keep the three corridor posts of one session staffed with the teachers left free.
 
     Substitutions always come first: whoever became absent or is now covering a class is
@@ -54,47 +68,45 @@ def assign_hallway_duties(db:Session, day, timeslot_id) -> list[HallwayDuty]:
     (Phase 1B.1): posts are never created for a session that does not exist that day.
     Callers restaffing the session of an existing record check session_is_valid() first,
     so records stored with an incompatible session are left untouched.
+
+    A holder whose assignment only an administrator can release (LEGACY, closed, ended)
+    keeps the post, unless they are absent or covering a class in a session still to end:
+    then CommitmentRequiresAdmin (design 2.3 and 7.6).
     """
-    check_session(db,day,timeslot_id)
+    slot=check_session(db,day,timeslot_id)
+    db.flush()
     candidates=_free_teachers(db,day,timeslot_id)
     free_ids={teacher.id for teacher,_ in candidates}
-    posts_of_session=select(HallwayDuty).where(HallwayDuty.date==day, HallwayDuty.timeslot_id==timeslot_id)
-    duties={x.post:x for x in db.scalars(posts_of_session)}
-    missing=[post for post in HALLWAY_POSTS if post not in duties]
-    if missing:
-        # Two requests may open the same session at once; the unique constraint stops the
-        # duplicate inside a savepoint, so the outer transaction survives and the posts
-        # created by the other request are used instead.
-        try:
-            with db.begin_nested():
-                for post in missing: db.add(HallwayDuty(date=day,timeslot_id=timeslot_id,post=post))
-        except IntegrityError as error:
-            # Only the race on uq_hallway_duty_post (another transaction created the posts
-            # first) is expected here; anything else (e.g. ck_session_weekday) propagates.
-            if getattr(getattr(error,'orig',None),'sqlstate','23505')!='23505': raise
-        duties={x.post:x for x in db.scalars(posts_of_session)}
+    duties=_create_missing_posts(db,recorder,day,timeslot_id,
+                                 select(HallwayDuty).where(HallwayDuty.date==day,HallwayDuty.timeslot_id==timeslot_id).options(undefer(HallwayDuty.status)))
+    held={post:assignment_of(db,duties[post]) for post in HALLWAY_POSTS}
+    leaving={post:a for post,a in held.items() if a is not None and a.teacher_id not in free_ids}
+    fixed=[a for a in leaving.values() if requires_admin(a)]
+    if fixed and not session_ended(day,slot.end_time):
+        conflicting=set(db.scalars(absent_teacher_ids(day,timeslot_id)))|set(db.scalars(busy_teacher_ids(day,timeslot_id)))
+        if any(a.teacher_id in conflicting for a in fixed): raise CommitmentRequiresAdmin(a for a in fixed if a.teacher_id in conflicting)
+    for post,assignment in leaving.items():
+        if assignment in fixed: continue
+        release(db,recorder,[assignment],'REASSIGNED'); held[post]=None
+    taken={a.teacher_id for a in held.values() if a is not None}
+    loads=hallway_loads(db,free_ids)
     for post in HALLWAY_POSTS:
-        duty=duties[post]
-        if duty.teacher_id is not None and duty.teacher_id not in free_ids: duty.teacher_id=None
-    taken={x.teacher_id for x in duties.values() if x.teacher_id is not None}
-    counts=_hallway_duty_counts(db,free_ids)
-    for post in HALLWAY_POSTS:
-        if duties[post].teacher_id is not None: continue
+        if held[post] is not None or duties[post].status=='CANCELLED': continue
         # A Support Guard covers a corridor only when every Guard is already busy.
-        pool=[t for t,kind in candidates if kind=='GUARD' and t.id not in taken] or [t for t,kind in candidates if kind=='SUPPORT' and t.id not in taken]
+        pool=[row for row in candidates if row[1]=='GUARD' and row[0].id not in taken] or [row for row in candidates if row[1]=='SUPPORT' and row[0].id not in taken]
         if not pool: break
-        lowest=min(counts.get(t.id,0) for t in pool)
-        chosen=random.choice([t for t in pool if counts.get(t.id,0)==lowest])
-        duties[post].teacher_id=chosen.id; duties[post].weight=chosen.duty_weight; taken.add(chosen.id); counts[chosen.id]=counts.get(chosen.id,0)+chosen.duty_weight
-    db.flush()
+        lowest=min(loads.get(teacher.id,0) for teacher,_ in pool)
+        chosen,kind=random.choice([row for row in pool if loads.get(row[0].id,0)==lowest])
+        # A post left empty by this same operation (here or by a substitution) is a cascade.
+        previous=released_by(db,recorder,duties[post])
+        open_assignment(db,recorder,duties[post],chosen.id,mode='CASCADE' if previous else 'AUTO',availability_type=kind,weight=chosen.duty_weight,replaces=previous)
+        taken.add(chosen.id); loads[chosen.id]=loads.get(chosen.id,0)+chosen.duty_weight
     return [duties[post] for post in HALLWAY_POSTS]
 
 
-def ensure_hallway_duties_for_date(db:Session, day) -> list[HallwayDuty]:
+def ensure_hallway_duties_for_date(db:Session, recorder:Recorder, day) -> list[HallwayDuty]:
     """Staff the corridor posts of every session of one school day."""
-    if day.weekday() >= len(WEEKDAYS): return []
-    slots=db.scalars(select(TimeSlot).where(TimeSlot.weekday==WEEKDAYS[day.weekday()]).order_by(TimeSlot.period_number)).all()
-    return [duty for slot in slots for duty in assign_hallway_duties(db,day,slot.id)]
+    return [duty for slot in school_slots_for(db,day) for duty in assign_hallway_duties(db,recorder,day,slot.id)]
 
 
 def school_slots_for(db:Session, day) -> list[TimeSlot]:

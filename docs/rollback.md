@@ -118,7 +118,7 @@ Si falta una variable, Compose se niega a arrancar.
    - **Rol:** el delta incluye datos personales (`observations`, `recipient_email`,
      `error_message`).
      - `sustituye_diag` no puede leer las columnas de correo (permisos por columna de
-       `ops/roles/grants_1c0.sql`): con él, el script sale con 2 y nombra las columnas que
+       `ops/roles/grants.sql`): con él, el script sale con 2 y nombra las columnas que
        faltan.
      - El delta completo se extrae con **`sustituye_backup`** (`pg_read_all_data`: lee todo y no
        escribe nada).

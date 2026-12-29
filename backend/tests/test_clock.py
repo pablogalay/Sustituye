@@ -20,6 +20,7 @@ from app.database import Base, get_db
 from app.main import app
 from app.models import Absence, EmailLog, Teacher, TimeSlot
 from app.schemas import AbsenceOut, EmailLogOut
+from sqlite_school import open_year
 
 UTC = timezone.utc
 
@@ -108,6 +109,7 @@ def _use_isolated_database():
 
 
 with TestingSessionLocal() as _db:
+    open_year(_db)
     _db.add_all([TimeSlot(weekday=day, period_number=1, start_time=time(8, 25), end_time=time(9, 20)) for day in ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday')])
     _db.add(Teacher(first_name='Clock', last_name='Teacher', email='clock@x.test', active=True))
     _db.commit()

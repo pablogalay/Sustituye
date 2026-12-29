@@ -1,0 +1,219 @@
+"""Every write of the API is one operation of the permanent history (design 2.1, 2.3 and 7.3;
+Phase 1C.2): who did it, the before and after of the needs it changed, and the assignments it
+opened and closed. Own in-memory database per test."""
+import os
+os.environ.setdefault('JWT_SECRET', 'test-secret')
+
+from datetime import date, datetime, time, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.auth import hash_password
+from app.database import Base, get_db
+from app.main import app
+from app.models import Absence, Availability, DutyAssignment, HallwayDuty, Operation, RecordChange, Teacher, TimeSlot
+from sqlite_school import cover, open_year, recorder
+
+DAY = '2099-09-07'  # a Monday
+
+
+@pytest.fixture()
+def sessions():
+    engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with factory() as db:
+        open_year(db)
+        db.add(TimeSlot(id=1, weekday='Monday', period_number=1, start_time=time(8, 25), end_time=time(9, 20)))
+        db.add_all([Teacher(id=i, first_name='Hist', last_name=f'T{i}', email=f'hist{i}@x.test', active=True, password_hash=hash_password('password123') if i == 1 else None)
+                    for i in range(1, 8)])
+        db.commit()
+    yield factory
+    engine.dispose()
+
+
+@pytest.fixture()
+def client(sessions):
+    def override():
+        db = sessions()
+        try: yield db
+        finally: db.close()
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    yield TestClient(app)
+    if previous is None: del app.dependency_overrides[get_db]
+    else: app.dependency_overrides[get_db] = previous
+
+
+def login(client, email='admin@school.local', password='admin123'):
+    return {'Authorization': 'Bearer ' + client.post('/auth/login', json={'email': email, 'password': password}).json()['access_token']}
+
+
+@pytest.fixture()
+def admin(client): return login(client)
+
+
+def available(sessions, *teachers):
+    with sessions() as db:
+        db.add_all([Availability(teacher_id=t, timeslot_id=1, duty_type='GUARD') for t in teachers]); db.commit()
+
+
+def register(client, headers, teacher=1, day=DAY, task='x'):
+    return client.post('/absences', headers=headers, json={'date': day, 'timeslot_id': 1, 'absent_teacher_id': teacher, 'class_group': 'G', 'classroom': 'R', 'task_left': task})
+
+
+def history(sessions, after=0):
+    """Operations with id > ``after``: (id, kind, actor_type, actor_teacher_id) and their changes."""
+    with sessions() as db:
+        operations = [(o.id, o.kind, o.actor_type, o.actor_teacher_id) for o in db.scalars(select(Operation).where(Operation.id > after).order_by(Operation.id))]
+        changes = [(c.entity_type, c.entity_id, c.action) for c in db.scalars(select(RecordChange).where(RecordChange.operation_id > after).order_by(RecordChange.id))]
+        return operations, changes
+
+
+def assignments(sessions, **where):
+    with sessions() as db:
+        return [(a.teacher_id, a.status, a.mode, a.end_reason, a.replaces_assignment_id is not None)
+                for a in db.scalars(select(DutyAssignment).filter_by(**where).order_by(DutyAssignment.id))]
+
+
+def test_registering_an_absence_is_one_operation_with_its_creation_and_assignment(client, admin, sessions):
+    available(sessions, 2)
+    body = register(client, admin).json()
+    (operation,), changes = history(sessions)
+    assert operation[1:] == ('ABSENCE_CREATE', 'ADMIN', None)
+    assert ('ABSENCE', body['id'], 'CREATE') in changes
+    assert assignments(sessions, absence_id=body['id']) == [(2, 'ASSIGNED', 'AUTO', None, False)]
+    with sessions() as db:
+        absence = db.get(Absence, body['id'])
+        assert (absence.source, absence.status, absence.created_operation_id) == ('MANUAL', 'ACTIVE', operation[0])
+
+
+def test_a_teacher_registering_their_own_absence_is_the_actor(client, sessions):
+    register(client, login(client, 'hist1@x.test', 'password123'))
+    (operation,), _ = history(sessions)
+    assert operation[1:] == ('ABSENCE_CREATE', 'TEACHER', 1)
+
+
+def test_a_substitute_who_becomes_absent_is_replaced_in_the_same_operation(client, admin, sessions):
+    available(sessions, 2)
+    covered = register(client, admin).json()['id']
+    available(sessions, 3)
+    register(client, admin, teacher=2)
+    operations, _ = history(sessions)
+    assert len(operations) == 2
+    rows = assignments(sessions, absence_id=covered)
+    assert rows == [(2, 'RELEASED', 'AUTO', 'TEACHER_ABSENT', False), (3, 'ASSIGNED', 'CASCADE', None, True)]
+
+
+def test_deleting_is_a_cancellation_that_releases_the_substitute_and_is_idempotent(client, admin, sessions):
+    available(sessions, 2)
+    absence_id = register(client, admin).json()['id']
+    last = history(sessions)[0][-1][0]
+    assert client.delete(f'/absences/{absence_id}', headers=admin).status_code == 204
+    (operation,), changes = history(sessions, last)
+    assert operation[1] == 'ABSENCE_CANCEL' and ('ABSENCE', absence_id, 'CANCEL') in changes
+    assert assignments(sessions, absence_id=absence_id) == [(2, 'CANCELLED', 'AUTO', 'NEED_CANCELLED', False)]
+    with sessions() as db:
+        row = db.get(Absence, absence_id)
+        assert (row.status, row.cancelled_operation_id, row.substitute_teacher_id) == ('CANCELLED', operation[0], None)
+    assert client.delete(f'/absences/{absence_id}', headers=admin).status_code == 204
+    assert history(sessions, operation[0]) == ([], [])
+
+
+@pytest.mark.parametrize('request_', ['patch', 'put', 'force-assign'])
+def test_a_cancelled_absence_admits_no_other_change(client, admin, sessions, request_):
+    absence_id = register(client, admin).json()['id']
+    client.delete(f'/absences/{absence_id}', headers=admin)
+    last = history(sessions)[0][-1][0]
+    if request_ == 'patch': response = client.patch(f'/absences/{absence_id}', headers=admin, json={'task_left': 'y'})
+    elif request_ == 'force-assign': response = client.patch(f'/absences/{absence_id}/force-assign', headers=admin, json={'substitute_id': 3})
+    else: response = client.put(f'/absences/{absence_id}', headers=admin, json={'date': DAY, 'timeslot_id': 1, 'class_group': 'G', 'classroom': 'R', 'task_left': 'y', 'observations': None, 'substitute_id': None})
+    assert (response.status_code, response.json()['code']) == (409, 'absence_cancelled')
+    assert history(sessions, last) == ([], [])
+
+
+def test_editing_the_task_records_before_and_after_and_a_no_op_writes_nothing(client, admin, sessions):
+    absence_id = register(client, admin, task='antes').json()['id']
+    last = history(sessions)[0][-1][0]
+    assert client.patch(f'/absences/{absence_id}', headers=admin, json={'task_left': 'después'}).status_code == 200
+    (operation,), changes = history(sessions, last)
+    assert operation[1] == 'ABSENCE_UPDATE' and changes == [('ABSENCE', absence_id, 'UPDATE')]
+    with sessions() as db:
+        change = db.scalar(select(RecordChange).where(RecordChange.operation_id == operation[0]))
+        assert (change.before['task_left'], change.after['task_left']) == ('antes', 'después')
+    assert client.patch(f'/absences/{absence_id}', headers=admin, json={'task_left': 'después'}).status_code == 200
+    assert history(sessions, operation[0]) == ([], [])
+
+
+def test_changing_the_substitute_closes_one_assignment_and_opens_another(client, admin, sessions):
+    absence_id = register(client, admin).json()['id']
+    client.patch(f'/absences/{absence_id}/force-assign', headers=admin, json={'substitute_id': 3})
+    body = {'date': DAY, 'timeslot_id': 1, 'class_group': 'G', 'classroom': 'R', 'task_left': 'x', 'observations': None, 'substitute_id': 4}
+    assert client.put(f'/absences/{absence_id}', headers=admin, json=body).status_code == 200
+    rows = assignments(sessions, absence_id=absence_id)
+    assert [(r[0], r[1], r[2], r[4]) for r in rows] == [(3, 'RELEASED', 'MANUAL', False), (4, 'ASSIGNED', 'MANUAL', True)]
+
+
+def test_generating_the_corridors_is_one_operation_and_repeating_it_none(client, admin, sessions):
+    available(sessions, 2, 3)
+    assert client.post('/hallway-duties/generate', headers=admin, params={'day': DAY}).status_code == 200
+    (operation,), _ = history(sessions)
+    assert operation[1:3] == ('HALLWAY_GENERATE', 'ADMIN')
+    with sessions() as db:
+        posts = db.scalars(select(HallwayDuty)).all()
+        assert len(posts) == 3 and {(p.source, p.generated_operation_id) for p in posts} == {('GENERATED', operation[0])}
+    client.post('/hallway-duties/generate', headers=admin, params={'day': DAY})
+    assert history(sessions, operation[0]) == ([], [])
+
+
+@pytest.mark.parametrize('path', ['absence', 'corridors'])
+def test_a_date_outside_every_academic_year_is_refused(client, admin, sessions, path):
+    day = '2101-09-05'  # a Monday, after the only year
+    response = register(client, admin, day=day) if path == 'absence' else client.post('/hallway-duties/generate', headers=admin, params={'day': day})
+    assert (response.status_code, response.json()['code']) == (422, 'no_academic_year')
+    assert history(sessions) == ([], [])
+
+
+def test_a_teacher_with_pending_duties_cannot_be_deactivated(client, admin, sessions):
+    """D-25: 409 naming them; once released, it is accepted."""
+    absence_id = register(client, admin).json()['id']
+    client.patch(f'/absences/{absence_id}/force-assign', headers=admin, json={'substitute_id': 2})
+    body = {'first_name': 'Hist', 'last_name': 'T2', 'email': 'hist2@x.test', 'active': False}
+    refused = client.put('/teachers/2', headers=admin, json=body)
+    assert (refused.status_code, refused.json()['code']) == (409, 'TEACHER_HAS_COMMITMENTS')
+    assert [(a['activity_type'], a['date']) for a in refused.json()['assignments']] == [('SUBSTITUTION', DAY)]
+    client.delete(f'/absences/{absence_id}', headers=admin)
+    assert client.put('/teachers/2', headers=admin, json=body).status_code == 200
+
+
+def test_the_substitution_of_an_ended_session_cannot_be_undone(client, admin, sessions, monkeypatch):
+    """Design 7.6: only the corrections of an administrator (1C.3) change what already happened."""
+    available(sessions, 2)
+    absence_id = register(client, admin).json()['id']
+    monkeypatch.setattr('app.services.sessions.now_utc', lambda: datetime(2099, 9, 7, 12, tzinfo=timezone.utc))
+    last = history(sessions)[0][-1][0]
+    assert client.delete(f'/absences/{absence_id}', headers=admin).status_code == 409
+    assert history(sessions, last) == ([], [])
+
+
+def test_statistics_come_from_the_assignments(client, admin, sessions):
+    available(sessions, 2)
+    register(client, admin)
+    with sessions() as db:
+        post = HallwayDuty(date=date(2099, 9, 14), timeslot_id=1, post='GROUND')
+        db.add(post); db.flush(); cover(db, post, 2, weight=1.5, rec=recorder(db)); db.commit()
+    row = next(r for r in client.get('/statistics', headers=admin).json() if r['teacher']['id'] == 2)
+    assert (row['total'], row['hallway_total']) == (1.0, 1.5)
+
+
+def test_the_first_record_of_a_need_has_a_real_null_before(client, admin, sessions):
+    """NULL, not the JSON value null: ck_record_changes_snapshots tells one from the other."""
+    register(client, admin)
+    with sessions() as db:
+        assert db.execute(text("SELECT count(*) FROM record_changes WHERE action = 'CREATE' AND before IS NULL")).scalar() >= 1
+        assert db.execute(text("SELECT count(*) FROM record_changes WHERE action = 'CREATE' AND before IS NOT NULL")).scalar() == 0

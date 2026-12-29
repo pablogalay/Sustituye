@@ -412,11 +412,12 @@ def test_completion_can_be_confirmed_once_by_an_administrator(live):
 
 # ------------------------------------------------------------------ needs, deletions and availability
 
-def test_legacy_and_managed_absences_cannot_be_deleted_but_transitional_ones_can(world):
+def test_no_absence_with_a_source_can_be_deleted(world):
+    """Only the rows of the 1B code had none, and since 1C.2 every absence has one."""
     legacy = accepted(world.engine, lambda c: absence(c, DAY, world.slots[0], world.teachers[0], source='LEGACY'))
     refused(world.engine, lambda c: c.execute(text('DELETE FROM absences WHERE id=:id'), {'id': legacy}), 'cannot be deleted')
-    transitional = accepted(world.engine, lambda c: absence(c, DAY, world.slots[0], world.teachers[1]))
-    accepted(world.engine, lambda c: c.execute(text('DELETE FROM absences WHERE id=:id'), {'id': transitional}))
+    manual = accepted(world.engine, lambda c: absence(c, DAY, world.slots[0], world.teachers[1]))
+    refused(world.engine, lambda c: c.execute(text('DELETE FROM absences WHERE id=:id'), {'id': manual}), 'cannot be deleted')
 
 
 def test_hallway_posts_cannot_be_deleted(world):
@@ -427,7 +428,7 @@ def test_hallway_posts_cannot_be_deleted(world):
 def test_a_need_with_an_assignment_cannot_change_session_or_be_deleted(live):
     absence_id = accepted(live.engine, lambda c: one(c, 'SELECT absence_id FROM duty_assignments WHERE id=:i', i=live.assignment))
     refused(live.engine, lambda c: c.execute(text('UPDATE absences SET date=:d WHERE id=:id'), {'d': OTHER_DAY, 'id': absence_id}), 'fk_duty_assignments_absence')
-    refused(live.engine, lambda c: c.execute(text('DELETE FROM absences WHERE id=:id'), {'id': absence_id}), 'fk_duty_assignments_absence|duty_assignments_absence_id_fkey')
+    refused(live.engine, lambda c: c.execute(text('DELETE FROM absences WHERE id=:id'), {'id': absence_id}), 'cannot be deleted')
 
 
 def test_deleting_teachers_or_sessions_never_erases_history(live):
@@ -498,8 +499,7 @@ def test_provenance_cannot_be_rewritten_to_reopen_deletion(world):
     refused(world.engine, lambda c: c.execute(text('UPDATE absences SET source=NULL WHERE id=:id'), {'id': legacy}), 'provenance')
     refused(world.engine, lambda c: c.execute(text("UPDATE absences SET source='MANUAL' WHERE id=:id"), {'id': legacy}), 'provenance')
     p = accepted(world.engine, lambda c: post(c, DAY, world.slots[0]))
-    accepted(world.engine, lambda c: c.execute(text("UPDATE hallway_posts SET source='LEGACY' WHERE id=:id"), {'id': p}))  # first classification
-    refused(world.engine, lambda c: c.execute(text("UPDATE hallway_posts SET source='GENERATED' WHERE id=:id"), {'id': p}), 'provenance')
+    refused(world.engine, lambda c: c.execute(text("UPDATE hallway_posts SET source='LEGACY' WHERE id=:id"), {'id': p}), 'provenance')
 
 
 def test_academic_year_of_a_record_cannot_be_detached_or_rewritten(world):

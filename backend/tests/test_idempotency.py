@@ -21,6 +21,7 @@ from app.core import idempotency
 from app.database import Base, get_db
 from app.main import app
 from app.models import Absence, Availability, IdempotencyKey, Teacher, TimeSlot
+from sqlite_school import open_year
 
 engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
 Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
@@ -43,6 +44,7 @@ def _isolated_database():
 
 
 with Session() as _db:
+    open_year(_db)
     _db.add(TimeSlot(weekday='Monday', period_number=1, start_time=time(8, 25), end_time=time(9, 20)))
     _db.add_all([Teacher(first_name=f'T{i}', last_name=f'Idem{i}', email=f'idem{i}@x.test') for i in range(1, 5)])
     _db.flush()

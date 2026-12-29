@@ -32,6 +32,7 @@ from app.backup_format import EXPORT_TABLES, global_sha256, sha256_of
 from app.database import Base, get_db
 from app.main import app, configure_logging
 from app.models import Absence, AssignmentStatistic, Availability, ClassGroup, Classroom, Teacher, TimeSlot
+from sqlite_school import open_year
 
 engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
 TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
@@ -239,7 +240,9 @@ def test_import_round_trips_a_format_1_file_while_the_history_is_empty(identity)
     for name in ('teachers', 'timeslots', 'class_groups', 'classrooms', 'availability', 'assignment_statistics', 'absences', 'hallway_posts'):
         assert after['manifest']['tables'][name]['sha256'] == before['manifest']['tables'][name]['sha256'], name
 
-    # The restored teacher/timeslot ids must still satisfy new FK inserts.
+    # The restored teacher/timeslot ids must still satisfy new FK inserts, once the school has
+    # an academic year again (a format 1 file holds none; migration 010 creates it).
+    with TestingSessionLocal() as db: open_year(db)
     absence_response = client.post('/absences', headers=admin_headers(), json={
         'date': '2026-08-17', 'timeslot_id': 1, 'absent_teacher_id': 2,
         'class_group': '3ESOA', 'classroom': 'B-204', 'task_left': 'Otra tarea', 'observations': None,

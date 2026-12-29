@@ -14,14 +14,14 @@
 --     \password sustituye_backup
 --
 -- Then: transfer ownership to sustituye_migrator (ops/roles/generate_ownership_transfer.py),
--- migrate with sustituye_migrator, and apply ops/roles/grants_1c0.sql with sustituye_migrator.
+-- migrate with sustituye_migrator, and apply ops/roles/grants.sql with sustituye_migrator.
 --
 -- Roles:
 --   sustituye_migrator  Alembic only (one-off container). Owner of schema public and of every
 --                       table, sequence and function. CREATE + TEMPORARY on the database
 --                       (btree_gist is a trusted extension; migration 010 uses temp tables).
 --   sustituye_app       FastAPI. Not superuser, owns nothing, inherits nothing, no DDL.
---                       Object privileges: ops/roles/grants_1c0.sql.
+--                       Object privileges: ops/roles/grants.sql.
 --   sustituye_diag      Read-only diagnostics (preflight, history_check). No access to
 --                       password hashes nor e-mail addresses (column privileges, grants file).
 --   sustituye_backup    pg_dump. Member of pg_read_all_data (reads everything, writes nothing).
@@ -51,7 +51,7 @@ ALTER ROLE sustituye_diag     LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASS
 ALTER ROLE sustituye_backup   LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS NOREPLICATION INHERIT;
 
 -- Diagnostics: read-only by default and bounded. NOT a barrier (a session can change them):
--- the barrier is having no write privilege at all (grants_1c0.sql).
+-- the barrier is having no write privilege at all (grants.sql).
 ALTER ROLE sustituye_diag SET default_transaction_read_only = on;
 ALTER ROLE sustituye_diag SET statement_timeout = '60s';
 

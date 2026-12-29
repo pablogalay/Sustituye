@@ -20,10 +20,11 @@ rows whose status is NULL, which count as active.
 """
 from datetime import date, datetime, time
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, aliased
-from ..core.clock import SCHOOL_TZ, now_utc
-from ..models import Absence, HallwayDuty, TimeSlot
+from ..core.clock import SCHOOL_TZ, local_date, now_utc
+from ..core.history import OCCUPYING_STATUSES
+from ..models import Absence, DutyAssignment, TimeSlot
 
 # TimeSlot.weekday values indexed by date.weekday(); Saturday and Sunday have no sessions.
 WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday')
@@ -43,6 +44,10 @@ def weekday_name(day: date) -> str:
 def session_ended(day: date, end: time, now: datetime | None = None) -> bool:
     """``end`` is a local time of Madrid, exclusive."""
     return datetime.combine(day, end, SCHOOL_TZ) <= (now or now_utc())
+
+
+def current_day() -> date:
+    return local_date(now_utc())
 
 
 def session_problem(day: date, slot: TimeSlot | None) -> str | None:
@@ -94,33 +99,41 @@ def absent_teacher_ids(day: date, timeslot_id: int):
                                                    Absence.status.is_distinct_from('CANCELLED'))
 
 
-def substituting_teacher_ids(day: date, timeslot_id: int):
-    """Teachers covering an absence whose real interval overlaps the session on ``day``
-    (the session itself included)."""
-    return select(Absence.substitute_teacher_id).where(Absence.date == day, Absence.timeslot_id.in_(overlapping_slot_ids(timeslot_id)),
-                                                       Absence.substitute_teacher_id.is_not(None), Absence.status.is_distinct_from('CANCELLED'))
+def _occupying(day: date, timeslot_id: int):
+    """Condition: assignments that occupy their teacher at any moment of the session's real
+    interval on ``day`` (Phase 1C.2: duty_assignments, not the old projected columns)."""
+    me = aliased(TimeSlot)
+    start, end = (select(column).where(me.id == timeslot_id).scalar_subquery() for column in (me.start_time, me.end_time))
+    return and_(DutyAssignment.session_date == day, DutyAssignment.status.in_(OCCUPYING_STATUSES),
+                DutyAssignment.session_start < end, DutyAssignment.session_end > start)
 
 
-def other_session_hallway_teacher_ids(day: date, timeslot_id: int):
-    """Teachers holding a corridor post in ANOTHER session that overlaps this one on
-    ``day``. Posts of the session itself are excluded on purpose: the flows release them
-    (a substitution always wins over a corridor post of the same session)."""
-    return select(HallwayDuty.teacher_id).where(HallwayDuty.date == day, HallwayDuty.timeslot_id != timeslot_id,
-                                                HallwayDuty.timeslot_id.in_(overlapping_slot_ids(timeslot_id)),
-                                                HallwayDuty.teacher_id.is_not(None), HallwayDuty.status.is_distinct_from('CANCELLED'))
+def busy_teacher_ids(day: date, timeslot_id: int):
+    """Teachers covering an absence then, or holding a corridor post of ANOTHER session that
+    overlaps this one. The posts of the session itself are left out on purpose: the flows
+    release them (a substitution always wins over a corridor post of the same session)."""
+    return select(DutyAssignment.teacher_id).where(_occupying(day, timeslot_id),
+                                                   or_(DutyAssignment.activity_type == 'SUBSTITUTION', DutyAssignment.timeslot_id != timeslot_id))
+
+
+def unreleasable_teacher_ids(db: Session, day: date, timeslot_id: int):
+    """The busy ones plus whoever holds a corridor post of this very session that no flow may
+    release (design 2.3 and 7.6): LEGACY, already COMPLETED, or every one once it ended."""
+    slot = db.get(TimeSlot, timeslot_id)
+    if session_ended(day, slot.end_time): return select(DutyAssignment.teacher_id).where(_occupying(day, timeslot_id))
+    return select(DutyAssignment.teacher_id).where(_occupying(day, timeslot_id), or_(
+        DutyAssignment.activity_type == 'SUBSTITUTION', DutyAssignment.timeslot_id != timeslot_id,
+        DutyAssignment.mode == 'LEGACY', DutyAssignment.status != 'ASSIGNED'))
 
 
 def overlapping_commitments(db: Session, teacher_id: int, day: date, timeslot_id: int, exclude_absence_id: int | None = None) -> list[str]:
     """Activities of ``teacher_id`` on ``day`` in OTHER sessions overlapping this one, which
     no flow can release (descriptions with internal ids, for the error message)."""
-    substitutions = select(Absence.id).where(Absence.date == day, Absence.substitute_teacher_id == teacher_id, Absence.timeslot_id != timeslot_id,
-                                             Absence.timeslot_id.in_(overlapping_slot_ids(timeslot_id)), Absence.status.is_distinct_from('CANCELLED'))
-    if exclude_absence_id is not None: substitutions = substitutions.where(Absence.id != exclude_absence_id)
-    found = [f'sustitución de la ausencia {absence_id}' for absence_id in db.scalars(substitutions)]
-    found += [f'puesto de pasillo {post_id}' for post_id in db.scalars(
-        select(HallwayDuty.id).where(HallwayDuty.date == day, HallwayDuty.teacher_id == teacher_id, HallwayDuty.timeslot_id != timeslot_id,
-                                     HallwayDuty.timeslot_id.in_(overlapping_slot_ids(timeslot_id)), HallwayDuty.status.is_distinct_from('CANCELLED')))]
-    return found
+    rows = db.execute(select(DutyAssignment.absence_id, DutyAssignment.hallway_post_id).where(
+        _occupying(day, timeslot_id), DutyAssignment.teacher_id == teacher_id, DutyAssignment.timeslot_id != timeslot_id)
+        .order_by(DutyAssignment.activity_type.desc(), DutyAssignment.id)).all()
+    return [f'sustitución de la ausencia {absence}' if absence is not None else f'puesto de pasillo {post}'
+            for absence, post in rows if absence is None or absence != exclude_absence_id]
 
 
 def teacher_absent_in(db: Session, teacher_id: int, day: date, timeslot_id: int) -> bool:

@@ -119,7 +119,7 @@ def _read_sequences(conn, row_counts: dict) -> list[dict]:
                       name, table, row_counts.get(table))
             raise BackupExportError(500, 'BACKUP_SEQUENCE_UNREADABLE',
                                     'La exportación se ha cancelado: el rol de la aplicación no puede leer el estado de una secuencia. '
-                                    'No se ha generado ningún archivo. Revise los permisos (ops/roles/grants_1c0.sql).')
+                                    'No se ha generado ningún archivo. Revise los permisos (ops/roles/grants.sql).')
         sequences.append({'name': name, 'table': table, 'column': column, 'start_value': start,
                           'is_called': last is not None, 'last_value': last if last is not None else start})
     return sequences

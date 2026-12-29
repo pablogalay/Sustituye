@@ -6,12 +6,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from .auth import verify
 from .backup import router as backup_router
 from .core import startup_checks
+from .core.history import is_history_protection
 from .core.idempotency import IdempotencyError
 from .database import engine
+from .services.commitments import CommitmentError
 from .routers import absences, admin, auth, catalog, hallway, reports, statistics, teachers
 
 log=logging.getLogger('sustituye.api')
@@ -66,12 +68,22 @@ TEMPORAL_GUARDS = {
                                   'que se solapan en el tiempo el mismo día. No se ha guardado ningún cambio.'),
     'ck_session_weekday': (422, 'La fecha no corresponde al día de la semana de la sesión, o es fin de semana. '
                                 'No se ha guardado ningún cambio.'),
+    # Migration 009 and 015: history that a request tried to change. The services check first;
+    # these answer the races and whatever they did not foresee.
+    'need_already_assigned': (409, 'Esa ausencia o puesto ya tiene un profesor asignado. No se ha guardado ningún cambio.'),
+    'need_cancelled': (409, 'La ausencia o el puesto está anulado. No se ha guardado ningún cambio.'),
+    'history_protected': (409, 'La operación cambiaría datos protegidos del historial. No se ha guardado ningún cambio.'),
 }
 # Migration 014 / D-06: the exclusion constraints of duty_assignments detect the same conflict
 # as ex_teacher_real_time (whichever fires first at COMMIT), so they answer with its code.
 GUARD_CODES = {
     'ex_duty_assignments_real_time': 'ex_teacher_real_time',
     'ex_duty_assignments_teacher_session': 'ex_teacher_real_time',
+    'uq_substitute_per_slot': 'ex_teacher_real_time',
+    'uq_duty_assignments_absence_live': 'need_already_assigned',
+    'uq_duty_assignments_hallway_live': 'need_already_assigned',
+    'ck_need_cancelled_without_assignment': 'need_cancelled',
+    'ck_need_reactivation': 'need_cancelled',
 }
 
 
@@ -80,12 +92,28 @@ async def temporal_guard_violation(request:Request, error:IntegrityError):
     diag = getattr(getattr(error, 'orig', None), 'diag', None)
     constraint = getattr(diag, 'constraint_name', None)
     code = GUARD_CODES.get(constraint, constraint)
+    if code not in TEMPORAL_GUARDS and is_history_protection(error): code = 'history_protected'
     guard = TEMPORAL_GUARDS.get(code)
     if guard is None: raise error  # any other constraint keeps its previous behaviour (500)
     status, message = guard
     log.warning('%s %s refused by %s: %s', request.method, request.url.path, constraint,
                 getattr(diag, 'message_primary', None))
     return JSONResponse(status_code=status, content={'detail': message, 'code': code})
+
+
+@app.exception_handler(ProgrammingError)
+async def insufficient_privilege(request:Request, error:ProgrammingError):
+    """42501 (design 4.6): the application role tried something it may never do. It is a bug
+    or a wrong configuration of the roles, never the user's fault: 500, and an ERROR line."""
+    if getattr(getattr(error, 'orig', None), 'sqlstate', None) != '42501': raise error
+    log.error('%s %s refused by the database privileges: %s', request.method, request.url.path,
+              getattr(getattr(error.orig, 'diag', None), 'message_primary', None))
+    return JSONResponse(status_code=500, content={'detail': 'Error interno del servidor. No se ha guardado ningún cambio.', 'code': 'insufficient_privilege'})
+
+
+@app.exception_handler(CommitmentError)
+async def commitment_error(request:Request, error:CommitmentError):
+    return JSONResponse(status_code=error.status, content={'detail': error.detail, 'code': error.code, **error.ids})
 
 
 @app.exception_handler(IdempotencyError)
