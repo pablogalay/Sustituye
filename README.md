@@ -515,6 +515,30 @@ npm run dev                # Vite en http://localhost:5173, proxy /api → :8000
 pytest sync/tests          # cubre mapping.py y state_store.py sin red ni credenciales
 ```
 
+### Pruebas del frontend
+
+```bash
+cd frontend
+npm install
+npx vitest run             # componentes con una API simulada (tests/unit), sin servicios
+```
+
+**Prueba de extremo a extremo** (`frontend/tests/e2e`): un navegador real recorre la aplicación
+compilada contra la API y un PostgreSQL reales. El administrador entra, registra una ausencia, ve
+quién la cubre, la anula e intenta exportar sin clave pública (503).
+
+```bash
+cd frontend
+PLAYWRIGHT_SKIP_BROWSER_GC=1 npx playwright install chromium   # una vez; en Windows, a %LOCALAPPDATA%\ms-playwright
+python tests/e2e/run.py                                        # con el Python de las pruebas del backend
+```
+
+Usa las mismas variables que las pruebas de integración de PostgreSQL y el mismo clúster desechable.
+Crea en él la base `sustituye_e2e` con datos sintéticos y la borra al terminar, también si falla. La
+API y el frontend escuchan en puertos libres de `127.0.0.1`, sin SMTP ni servicio de sincronización.
+Sin `PLAYWRIGHT_SKIP_BROWSER_GC=1`, el instalador borra los navegadores de otras versiones de
+Playwright que considere sin uso.
+
 ---
 
 ## 🗺️ Estado del desarrollo
@@ -616,7 +640,6 @@ rama `fase-1c5`, sin publicar), probada con las mismas baterías:
 - identificar la imagen y el commit que hay hoy en producción, por etiqueta y *digest* (P-1);
 - decidir la estrategia de rollback tras reabrir el servicio y el rol que usaría la versión
   anterior (D-18 y D-30, documentadas en [docs/rollback.md](docs/rollback.md));
-- probar el frontend en el navegador;
 - definir `SYNC_API_TOKEN` en el servidor (el preflight HOST lo comprueba, E-15);
 - registrar las tareas programadas en el servidor ([docs/tareas-programadas.md](docs/tareas-programadas.md));
 - completar la subfase 1C.6 y el ensayo integral con autorización expresa.
