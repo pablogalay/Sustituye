@@ -29,7 +29,7 @@ def test_hallway_model_maps_the_renamed_table_and_keeps_its_old_name():
 
 def test_new_absence_columns_are_deferred_so_current_responses_do_not_change():
     deferred = {name for name, prop in Absence.__mapper__.column_attrs.items() if prop.deferred}
-    assert deferred == {'academic_year_id', 'status', 'source', 'external_ref', 'created_operation_id', 'cancelled_operation_id', 'updated_at'}
+    assert deferred == {'academic_year_id', 'status', 'source', 'external_ref', 'created_operation_id', 'cancelled_operation_id', 'updated_at', 'replaces_absence_id'}
 
 
 def test_history_guards_engage_only_once_a_year_exists(db):

@@ -337,7 +337,7 @@ def test_migrations_role_downgrades_and_upgrades_012(clean_db, app_engine):
         run_alembic('downgrade', '011_temporal_guards')
     assert 'idempotency_keys is not empty' in error.value.stderr
     with clean_db.connect() as conn:  # nothing was dropped: the downgrades of 014 and 013 ran in the same transaction and were undone too
-        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == '014_assignment_intervals'
+        assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar() == '015_projection_and_ledgers'
         assert conn.execute(text("SELECT count(*) FROM pg_constraint WHERE conname = 'ck_timeslots_weekday'")).scalar() == 1
         assert conn.execute(text('SELECT count(*) FROM idempotency_keys')).scalar() == 1
 

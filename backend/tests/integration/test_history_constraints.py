@@ -462,12 +462,13 @@ def test_new_availability_gets_a_known_start_and_periods_cannot_overlap(world):
 def test_load_adjustments_are_append_only(world):
     def build(c):
         return one(c, "INSERT INTO load_adjustments (academic_year_id,teacher_id,activity_type,timeslot_id,amount,kind,operation_id) "
-                      "VALUES (:y,:t,'SUBSTITUTION',:s,2,'MANUAL',:o) RETURNING id", y=world.year, t=world.teachers[0], s=world.slots[0], o=operation(c, actor='ADMIN'))
+                      "VALUES (:y,:t,'SUBSTITUTION',:s,2,'MANUAL',:o) RETURNING id", y=world.year, t=world.teachers[0], s=world.slots[0], o=operation(c, 'LOAD_ADJUSTMENT', 'ADMIN', 'synthetic'))
     adj = accepted(world.engine, build)
     refused(world.engine, lambda c: c.execute(text('UPDATE load_adjustments SET amount=3 WHERE id=:id'), {'id': adj}), 'append-only')
     refused(world.engine, lambda c: c.execute(text('DELETE FROM load_adjustments WHERE id=:id'), {'id': adj}), 'append-only')
     refused(world.engine, lambda c: c.execute(text("INSERT INTO load_adjustments (academic_year_id,teacher_id,activity_type,amount,kind,operation_id) "
-                                                   "VALUES (:y,:t,'SUBSTITUTION',1,'MANUAL',:o)"), {'y': world.year, 't': world.teachers[0], 'o': operation(c)}),
+                                                   "VALUES (:y,:t,'SUBSTITUTION',1,'MANUAL',:o)"),
+                                              {'y': world.year, 't': world.teachers[0], 'o': operation(c, 'LOAD_ADJUSTMENT', 'ADMIN', 'synthetic')}),
             'ck_load_adjustments_timeslot')
 
 

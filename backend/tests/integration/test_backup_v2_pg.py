@@ -68,12 +68,13 @@ def test_b01_export_is_complete_against_information_schema_and_pg_sequences(popu
         schema = {}
         for table, column, nullable in conn.execute(text(
                 "SELECT table_name, column_name, is_nullable FROM information_schema.columns "
-                "WHERE table_schema = 'public' AND table_name <> 'alembic_version' ORDER BY table_name, ordinal_position")):
+                "WHERE table_schema = 'public' AND table_name NOT IN ('alembic_version', 'v_teacher_load') ORDER BY table_name, ordinal_position")):
             schema.setdefault(table, []).append((column, nullable == 'YES'))
         counts = {table: conn.execute(text(f'SELECT count(*) FROM {table}')).scalar() for table in schema}
         sequences = {name: tuple(conn.execute(text(f'SELECT last_value, is_called FROM {name}')).one())
                      for (name,) in conn.execute(text("SELECT sequencename FROM pg_sequences WHERE schemaname = 'public'"))}
     # every table and every column of the database is in the file: nothing more, nothing less
+    # (the view v_teacher_load is derived from two of them)
     assert set(schema) == set(document['tables']) == set(manifest['tables']) == set(EXPORT_TABLES)
     for table, columns in schema.items():
         entry = manifest['tables'][table]

@@ -18,7 +18,7 @@ Checks, in order (each finding has a stable code):
    including the composite keys of migration 009 (duty assignment -> absence / corridor post
    with the same date, session and academic year) and the polymorphic reference of
    record_changes (entity_type + entity_id);
-5. the CHECK constraints of the schema at revision 014 (V-CHECK, with the constraint name);
+5. the CHECK constraints of the schema at revision 015 (V-CHECK, with the constraint name);
 6. history invariants: at most one live assignment per need (V-LIVE), one live activity per
    teacher and session (V-TEACHER-SESSION), no two occupying non-LEGACY assignments of one
    teacher overlapping in real time, [session_start, session_end) on the same date
@@ -80,6 +80,7 @@ FOREIGN_KEYS = (
     ('absences', ('academic_year_id',), 'academic_years', ('id',)),
     ('absences', ('created_operation_id',), 'operations', ('id',)),
     ('absences', ('cancelled_operation_id',), 'operations', ('id',)),
+    ('absences', ('replaces_absence_id',), 'absences', ('id',)),  # 015
     ('hallway_posts', ('timeslot_id',), 'timeslots', ('id',)),
     ('hallway_posts', ('teacher_id',), 'teachers', ('id',)),
     ('hallway_posts', ('academic_year_id',), 'academic_years', ('id',)),
@@ -166,6 +167,7 @@ CHECKS = {
         'ck_absences_status': lambda r: _in(r['status'], 'ACTIVE', 'CANCELLED'),
         'ck_absences_source': lambda r: _in(r['source'], 'MANUAL', 'SYNC', 'LEGACY'),
         'ck_absences_cancellation': lambda r: r['status'] != 'CANCELLED' or r['cancelled_operation_id'] is not None,
+        'ck_absences_not_self_replacing': lambda r: r.get('replaces_absence_id') is None or r['replaces_absence_id'] != r['id'],  # 015: absent before it
     },
     'availability': {
         'ck_availability_validity': lambda r: r['valid_from'] is None or r['valid_to'] is None or r['valid_to'] > r['valid_from'],
@@ -264,7 +266,7 @@ def _check_tables(document, report) -> dict:
     """Structure, counts, nullability, primary keys and hashes. Returns {table: primary key}."""
     manifest, tables = document['manifest'], document['tables']
     if list(manifest.get('table_order') or []) != list(EXPORT_TABLES) or set(manifest['tables']) != set(EXPORT_TABLES) or set(tables) != set(EXPORT_TABLES):
-        report.error('V-TABLES', 'the set of tables differs from the 15 of revision 014')
+        report.error('V-TABLES', 'the set of tables differs from the 15 of revision 015')
     keys = {}
     for name in EXPORT_TABLES:
         entry, rows = manifest['tables'].get(name), tables.get(name)

@@ -41,8 +41,9 @@ def timeline(clean_db):
         to_cancel = absence(conn, FUTURE + timedelta(days=14), slots[1], people[4], source='MANUAL')
         old_change = one(conn, "INSERT INTO record_changes (operation_id, entity_type, entity_id, action, \"after\") "
                                "VALUES (:o, 'ABSENCE', :i, 'CREATE', '{\"synthetic\": true}') RETURNING id", o=old_op, i=old_need)
+        old_admin_op = operation(conn, 'LOAD_ADJUSTMENT', 'ADMIN', 'synthetic')
         old_adjustment = one(conn, "INSERT INTO load_adjustments (academic_year_id, teacher_id, activity_type, amount, kind, operation_id) "
-                                   "VALUES (:y, :t, 'HALLWAY', 1.0, 'MANUAL', :o) RETURNING id", y=year_id, t=people[5], o=old_op)
+                                   "VALUES (:y, :t, 'HALLWAY', 1.0, 'MANUAL', :o) RETURNING id", y=year_id, t=people[5], o=old_admin_op)
         old_mail = one(conn, "INSERT INTO email_logs (recipient_email, subject, status) VALUES ('antes@x.test', 'Aviso anterior', 'SUCCESS') RETURNING id")
     with engine.connect() as conn:
         since = conn.execute(text('SELECT clock_timestamp()')).scalar()
@@ -59,18 +60,19 @@ def timeline(clean_db):
         conn.execute(text("UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i"), {'o': cancel_op, 'i': to_cancel})
         new_change = one(conn, "INSERT INTO record_changes (operation_id, entity_type, entity_id, action, \"before\", \"after\") "
                                "VALUES (:o, 'ABSENCE', :i, 'CANCEL', '{\"status\": \"ACTIVE\"}', '{\"status\": \"CANCELLED\"}') RETURNING id", o=cancel_op, i=to_cancel)
+        admin_op = operation(conn, 'LOAD_ADJUSTMENT', 'ADMIN', 'synthetic')
         new_adjustment = one(conn, "INSERT INTO load_adjustments (academic_year_id, teacher_id, activity_type, amount, kind, operation_id) "
-                                   "VALUES (:y, :t, 'HALLWAY', -0.5, 'MANUAL', :o) RETURNING id", y=year_id, t=people[5], o=new_op)
+                                   "VALUES (:y, :t, 'HALLWAY', -0.5, 'MANUAL', :o) RETURNING id", y=year_id, t=people[5], o=admin_op)
         new_mail = one(conn, "INSERT INTO email_logs (recipient_email, subject, status) VALUES ('despues@x.test', 'Aviso posterior', 'SUCCESS') RETURNING id")
     expected = {
-        'operations': {new_op, close_op, cancel_op},
+        'operations': {new_op, close_op, cancel_op, admin_op},
         'record_changes': {new_change},
         'absences': {new_need, to_cancel},
         'duty_assignments': {new_assignment, old_assignment},
         'load_adjustments': {new_adjustment},
         'email_logs': {new_mail},
     }
-    before = {'operations': {old_op}, 'record_changes': {old_change}, 'absences': {old_need, quiet_need},
+    before = {'operations': {old_op, old_admin_op}, 'record_changes': {old_change}, 'absences': {old_need, quiet_need},
               'duty_assignments': {quiet_assignment}, 'load_adjustments': {old_adjustment}, 'email_logs': {old_mail}}
     return engine, since.isoformat(), expected, before
 

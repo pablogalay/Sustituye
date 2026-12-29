@@ -37,9 +37,9 @@ def test_exit_code_priority(checks, expected):
 
 @pytest.mark.parametrize('phase, versions, accepted', [
     ('PRE', ['007_email_logs'], True), ('PRE', ['008_utc_timestamps'], True), ('PRE', ['006_duty_weight'], False),
-    ('PRE', ['013_guard_hardening'], False), ('PRE', ['014_assignment_intervals'], False), ('PRE', [], False),
+    ('PRE', ['014_assignment_intervals'], False), ('PRE', ['015_projection_and_ledgers'], False), ('PRE', [], False),
     ('PRE', ['007_email_logs', '008_utc_timestamps'], False),
-    ('POST', ['014_assignment_intervals'], True), ('POST', ['013_guard_hardening'], False), ('POST', ['012_idempotency_keys'], False),
+    ('POST', ['015_projection_and_ledgers'], True), ('POST', ['014_assignment_intervals'], False), ('POST', ['012_idempotency_keys'], False),
     ('POST', ['008_utc_timestamps'], False)])
 def test_e01_accepted_revisions(phase, versions, accepted):
     assert preflight.revision_accepted(phase, versions) is accepted

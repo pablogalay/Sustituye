@@ -95,7 +95,7 @@ def refer(conn, table, slot, teachers):
         if table == 'duty_assignments': assign(conn, operation(conn), teachers[1], absence_id=absence(conn, MONDAY, slot, teachers[0]))
         else:
             conn.execute(text("INSERT INTO load_adjustments (academic_year_id,teacher_id,activity_type,timeslot_id,amount,kind,operation_id) "
-                              "VALUES (:y,:t,'SUBSTITUTION',:s,1,'MANUAL',:o)"), {'y': year_id, 't': teachers[0], 's': slot, 'o': operation(conn, actor='ADMIN')})
+                              "VALUES (:y,:t,'SUBSTITUTION',:s,1,'MANUAL',:o)"), {'y': year_id, 't': teachers[0], 's': slot, 'o': operation(conn, 'LOAD_ADJUSTMENT', 'ADMIN', 'synthetic')})
 
 
 def test_every_table_that_references_sessions_is_protected(clean_db):
@@ -218,7 +218,9 @@ PINNED = (
     'temporal_check_hallway_post()', 'idempotency_check_completed()', 'timeslots_lock_references()', 'timeslots_protect_referenced()',
     # 014_assignment_intervals
     'duty_assignment_session_times()', 'duty_assignment_real_time_check()',
-    'temporal_assignment_conflicts(integer,date,time without time zone,time without time zone,integer,boolean)')
+    'temporal_assignment_conflicts(integer,date,time without time zone,time without time zone,integer,boolean)',
+    # 015_projection_and_ledgers
+    'operation_transaction()', 'need_reject_reactivation()', 'need_cancelled_check()', 'load_adjustment_operation()')
 
 
 @pytest.mark.parametrize('function', PINNED)
@@ -481,9 +483,9 @@ def test_the_application_waits_for_a_direct_writer_and_chooses_another_teacher(p
 
 
 @pytest.mark.parametrize('need', ['absences', 'hallway_posts'])
-def test_a_cancelled_need_is_not_reactivated_if_its_teacher_is_busy(clean_db, pg_sessionmaker, need):
-    """09-c, protected since 011. With the teacher free again the same reactivation is accepted:
-    it is the conflict, and not the reactivation itself, that is refused (until 015)."""
+def test_a_cancelled_need_is_not_reactivated_busy_or_not(clean_db, pg_sessionmaker, need):
+    """09-c. 011 refused it only while the teacher was busy; since 015 (D-04) the reactivation
+    itself is refused, also with the teacher free again."""
     slots, teachers = seed_school(pg_sessionmaker)
     slot, busy = slots['Monday'], teachers[1]
     with clean_db.begin() as conn:
@@ -497,11 +499,11 @@ def test_a_cancelled_need_is_not_reactivated_if_its_teacher_is_busy(clean_db, pg
     with clean_db.begin() as conn:
         conn.execute(text(DIRECT_POST), {'d': MONDAY, 's': slot, 't': busy})
     reactivate = f"UPDATE {need} SET status = 'ACTIVE' WHERE id = :i"
-    refused(clean_db, lambda c: c.execute(text(reactivate), {'i': row}), '23P01', 'ex_teacher_real_time')
+    refused(clean_db, lambda c: c.execute(text(reactivate), {'i': row}), '23001', 'ck_need_reactivation')
     with clean_db.begin() as conn:
         assert one(conn, f'SELECT status FROM {need} WHERE id = :i', i=row) == 'CANCELLED'
         conn.execute(text("UPDATE hallway_posts SET teacher_id = NULL WHERE post = 'DIRECT'"))
-    with clean_db.begin() as conn: conn.execute(text(reactivate), {'i': row})
+    refused(clean_db, lambda c: c.execute(text(reactivate), {'i': row}), '23001', 'ck_need_reactivation')
 
 
 # ------------------------------------------------------------------ the rehearsal clock (design 1.10)

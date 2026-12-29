@@ -1,10 +1,12 @@
 """Alembic migrations run on a real PostgreSQL and match the ORM models."""
+import importlib.util
 import subprocess
 from datetime import datetime, timezone
 
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from sqlalchemy import inspect, text
 
 from app.core.startup_checks import EXPECTED_ALEMBIC_REVISION
@@ -264,3 +266,85 @@ def test_014_aborts_on_overlapping_rows_that_are_not_legacy(disposable_schema):
         run_alembic('upgrade', '014_assignment_intervals')
     assert 'ex_duty_assignments_real_time' in error.value.stderr, error.value.stderr
     assert state_without_014_columns(disposable_schema) == before  # still at 013, nothing applied
+
+
+# ------------------------------------------------------------------ 015_projection_and_ledgers
+
+ADDED_BY_015 = {
+    'functions': {'operation_transaction()', 'need_reject_reactivation()', 'need_cancelled_check()', 'load_adjustment_operation()'},
+    'constraints': {'absences.fk_absences_replaces', 'absences.uq_absences_replaces', 'absences.ck_absences_not_self_replacing'},
+    'triggers': {'operations.trg_operations_transaction', 'absences.trg_absences_replaces_once', 'absences.trg_absences_no_reactivation',
+                 'hallway_posts.trg_hallway_posts_no_reactivation', 'absences.trg_absences_cancelled', 'hallway_posts.trg_hallway_posts_cancelled',
+                 'duty_assignments.trg_duty_assignments_need_active', 'load_adjustments.trg_load_adjustments_operation'},
+    'columns': {'operations.txid', 'absences.replaces_absence_id', 'v_teacher_load.teacher_id', 'v_teacher_load.activity_type',
+                'v_teacher_load.timeslot_id', 'v_teacher_load.load'},
+}
+COLUMNS_OF_014 = {'operations': ('id', 'kind', 'actor_type', 'actor_teacher_id', 'actor_label', 'reason', 'occurred_at', 'request_id')}
+
+
+def state_at_014_columns(engine):
+    """state() with ``operations`` read by the columns it had in 014 (015 adds txid)."""
+    version, objects, (school, history) = state(engine)
+    with engine.connect() as connection:
+        for table, columns in COLUMNS_OF_014.items():
+            history[table] = connection.execute(text(f"SELECT {', '.join(columns)} FROM {table} ORDER BY id")).all()
+    return version, objects, (school, history)
+
+
+def database_at_014(engine):
+    database_at_013(engine)
+    run_alembic('upgrade', '014_assignment_intervals')
+
+
+def test_015_is_reversible_and_its_downgrade_restores_014_exactly(disposable_schema):
+    database_at_014(disposable_schema)
+    version, at_014, data = state_at_014_columns(disposable_schema)
+    assert version == '014_assignment_intervals'
+    assert [row.mode for row in data[1]['duty_assignments']].count('LEGACY') == len(data[1]['duty_assignments']) > 0
+
+    run_alembic('upgrade', '015_projection_and_ledgers')
+    version, at_015, after = state_at_014_columns(disposable_schema)
+    assert version == '015_projection_and_ledgers' and after == data
+    added = {kind: set(at_015[kind]) - set(at_014[kind]) for kind in at_014}
+    assert added == ADDED_BY_015
+    for kind in at_014:  # 015 only adds: nothing that existed changes
+        assert {k: v for k, v in at_015[kind].items() if k in at_014[kind]} == at_014[kind], kind
+    source = (BACKEND_DIR / 'alembic' / 'versions' / '015_projection_and_ledgers.py').read_text(encoding='utf-8')
+    assert 'DISABLE TRIGGER' not in source and 'session_replication_role' not in source
+
+    run_alembic('downgrade', '014_assignment_intervals')
+    version, back, after = state_at_014_columns(disposable_schema)
+    assert version == '014_assignment_intervals' and after == data
+    for kind in at_014: assert back[kind] == at_014[kind], kind
+
+    run_alembic('upgrade', '015_projection_and_ledgers')
+    version, again, after = state_at_014_columns(disposable_schema)
+    assert version == '015_projection_and_ledgers' and after == data
+    for kind in at_015: assert again[kind] == at_015[kind], kind
+
+
+def migration_015():
+    spec = importlib.util.spec_from_file_location('migration_015', BACKEND_DIR / 'alembic' / 'versions' / '015_projection_and_ledgers.py')
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
+def test_015_downgrade_is_refused_once_something_was_written(disposable_schema):
+    """Design 9.4 (DT-14): with any operation other than LEGACY_MIGRATION, nothing changes."""
+    database_at_014(disposable_schema)
+    at_014 = state(disposable_schema)[1]
+    run_alembic('upgrade', '015_projection_and_ledgers')
+    with disposable_schema.begin() as connection:
+        connection.execute(text("INSERT INTO operations (kind, actor_type) VALUES ('AUTO_ASSIGN', 'SYSTEM')"))
+    before = state(disposable_schema)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        run_alembic('downgrade', '014_assignment_intervals')
+    assert 'Refusing to downgrade 015_projection_and_ledgers: 1 operation(s)' in error.value.stderr, error.value.stderr
+    assert state(disposable_schema) == before
+
+    # The statements themselves work with those data: only the refusal stops them. Rolled back.
+    with disposable_schema.connect() as connection:
+        with Operations.context(MigrationContext.configure(connection)): migration_015().apply_downgrade()
+        assert definitions(connection) == at_014
+        connection.rollback()
+    assert state(disposable_schema) == before

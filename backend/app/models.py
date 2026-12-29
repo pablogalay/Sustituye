@@ -1,5 +1,5 @@
 from datetime import date, datetime, time
-from sqlalchemy import CHAR, JSON, Boolean, CheckConstraint, Date, DateTime, FetchedValue, Float, ForeignKey, Integer, SmallInteger, String, Text, Time, UniqueConstraint
+from sqlalchemy import CHAR, DDL, JSON, BigInteger, Boolean, CheckConstraint, Date, DateTime, FetchedValue, Float, ForeignKey, Integer, SmallInteger, String, Text, Time, UniqueConstraint, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .core.clock import now_utc
@@ -49,6 +49,8 @@ class Absence(Base):
     created_operation_id: Mapped[int|None]=mapped_column(ForeignKey('operations.id',ondelete='RESTRICT'),nullable=True,server_default=FetchedValue(),deferred=True)
     cancelled_operation_id: Mapped[int|None]=mapped_column(ForeignKey('operations.id',ondelete='RESTRICT'),nullable=True,server_default=FetchedValue(),deferred=True)
     updated_at: Mapped[datetime|None]=mapped_column(DateTime(timezone=True),nullable=True,server_default=FetchedValue(),deferred=True)
+    # Migration 015 (D-03): the absence this one corrects (new date or session). Written once.
+    replaces_absence_id: Mapped[int|None]=mapped_column(ForeignKey('absences.id',ondelete='RESTRICT'),nullable=True,unique=True,server_default=FetchedValue(),deferred=True)
     # Read-only lookups of the group/classroom names, so API responses and notification
     # emails always carry them straight from the DB instead of depending on callers to
     # attach them by hand (or on clients' possibly stale cached group/classroom lists).
@@ -125,6 +127,8 @@ class Operation(Base):
     actor_label: Mapped[str|None]=mapped_column(String(255),nullable=True)
     reason: Mapped[str|None]=mapped_column(Text,nullable=True)
     request_id: Mapped[str|None]=mapped_column(String(64),nullable=True)
+    # Migration 015: the transaction that wrote the row, set by a trigger (never by the ORM).
+    txid: Mapped[int|None]=mapped_column(BigInteger,server_default=FetchedValue(),deferred=True)
 
 
 class RecordChange(Base):
@@ -200,6 +204,20 @@ class LoadAdjustment(Base):
     amount: Mapped[float]=mapped_column(Float)
     kind: Mapped[str]=mapped_column(String(30))
     operation_id: Mapped[int]=mapped_column(ForeignKey('operations.id',ondelete='RESTRICT'))
+
+
+# Load of every teacher (design 1.8), derived from the ledger and from the occupying
+# assignments; LEGACY substitutions weigh NULL because their load is in the opening balances.
+# PostgreSQL has the view of migration 015 (a test compares both); SQLite creates this one.
+TEACHER_LOAD_SQL="""
+SELECT x.teacher_id, x.activity_type, x.timeslot_id, sum(x.amount) AS load FROM (
+    SELECT l.teacher_id, l.activity_type, CASE WHEN l.activity_type = 'SUBSTITUTION' THEN l.timeslot_id END AS timeslot_id, l.amount
+      FROM load_adjustments l
+    UNION ALL
+    SELECT d.teacher_id, d.activity_type, CASE WHEN d.activity_type = 'SUBSTITUTION' THEN d.timeslot_id END, COALESCE(d.weight, 0)
+      FROM duty_assignments d WHERE d.status IN ('ASSIGNED', 'COMPLETED')) x
+GROUP BY x.teacher_id, x.activity_type, x.timeslot_id"""
+event.listen(Base.metadata,'after_create',DDL(f'CREATE VIEW IF NOT EXISTS v_teacher_load AS {TEACHER_LOAD_SQL}').execute_if(dialect='sqlite'))
 
 
 class IdempotencyKey(Base):

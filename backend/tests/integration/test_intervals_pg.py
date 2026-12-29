@@ -310,14 +310,15 @@ def test_an_absence_of_a_teacher_with_an_occupying_assignment_cannot_be_committe
         absence(conn, date(2099, 9, 14), p1, t[2])  # another Monday: no conflict
 
 
-def test_reactivating_a_cancelled_absence_checks_it_against_the_assignments(clean_db):
+def test_a_cancelled_absence_is_not_reactivated_over_an_assignment(clean_db):
+    """Until 014 the interval rule refused it; since 015 no cancelled need is reactivated (D-04)."""
     (p1, _), t = school(clean_db)
     with clean_db.begin() as conn:
         mine = absence(conn, MONDAY, p1, t[2])
         conn.execute(text("UPDATE absences SET status = 'CANCELLED', cancelled_operation_id = :o WHERE id = :i"),
                      {'o': operation(conn, 'ABSENCE_CANCEL', 'ADMIN'), 'i': mine})
         assign(conn, operation(conn), t[2], absence_id=absence(conn, MONDAY, p1, t[0]))
-    refused(clean_db, lambda c: c.execute(text("UPDATE absences SET status = 'ACTIVE' WHERE id = :i"), {'i': mine}), *CONFLICT)
+    refused(clean_db, lambda c: c.execute(text("UPDATE absences SET status = 'ACTIVE' WHERE id = :i"), {'i': mine}), RESTRICT, 'ck_need_reactivation')
 
 
 def test_a_completed_assignment_occupies_and_a_released_one_does_not(clean_db):
