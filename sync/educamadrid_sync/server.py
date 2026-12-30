@@ -7,7 +7,7 @@ from fastapi import FastAPI, Header, HTTPException
 
 from . import mapping, state_store
 from .run import run
-from .settings import get_settings
+from .settings import get_files
 
 logger = logging.getLogger(__name__)
 
@@ -36,10 +36,12 @@ def _require_token(x_sync_token: str | None) -> None:
 def pending_responses(x_sync_token: str | None = Header(default=None)):
     """The answers waiting for an administrator, with the reason (D-19). Only reads data/."""
     _require_token(x_sync_token)
-    settings = get_settings()
-    columns = mapping.load_field_mapping(settings.field_mapping_path)["columns"]
-    return state_store.review_list(state_store.load_pending(settings.pending_responses_path),
-                                   state_store.load_reasons(settings.pending_reasons_path), columns)
+    files = get_files()  # a school without EducaMadrid account has an empty list, not an error
+    pending = state_store.load_pending(files.pending_responses_path)
+    if not pending:
+        return []
+    columns = mapping.load_field_mapping(files.field_mapping_path)["columns"]
+    return state_store.review_list(pending, state_store.load_reasons(files.pending_reasons_path), columns)
 
 
 @app.post("/run")

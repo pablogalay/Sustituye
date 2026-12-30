@@ -17,8 +17,20 @@ def _require(name: str) -> str:
     return value
 
 
-class Settings:
+class Files:
+    """Where the service keeps its files. Needs no credential."""
     def __init__(self) -> None:
+        self.data_dir = DATA_DIR
+        self.pending_responses_path = DATA_DIR / "pending_responses.json"
+        self.pending_reasons_path = DATA_DIR / "pending_reasons.json"
+        self.imported_ids_path = DATA_DIR / "imported_ids.json"
+        self.log_path = DATA_DIR / "sync.log"
+        self.field_mapping_path = CONFIG_DIR / "field_mapping.json"
+
+
+class Settings(Files):
+    def __init__(self) -> None:
+        super().__init__()
         self.educamadrid_username = _require("EDUCAMADRID_USERNAME")
         self.educamadrid_password = _require("EDUCAMADRID_PASSWORD")
         self.survey_url = _require("EDUCAMADRID_SURVEY_URL")
@@ -27,22 +39,18 @@ class Settings:
         self.sync_api_token = _require("SYNC_API_TOKEN")
         self.headless = os.getenv("EDUCAMADRID_HEADLESS", "true").strip().lower() not in {"0", "false", "no"}
 
-        self.data_dir = DATA_DIR
-        self.pending_responses_path = DATA_DIR / "pending_responses.json"
-        self.pending_reasons_path = self.data_dir / "pending_reasons.json"
-        self.imported_ids_path = DATA_DIR / "imported_ids.json"
-        self.log_path = DATA_DIR / "sync.log"
-
-        mapping_path = CONFIG_DIR / "field_mapping.json"
-        if not mapping_path.exists():
+        if not self.field_mapping_path.exists():
             raise RuntimeError(
-                f"Missing {mapping_path}. Copy config/field_mapping.example.json to "
+                f"Missing {self.field_mapping_path}. Copy config/field_mapping.example.json to "
                 "config/field_mapping.json and fill in the real question codes first."
             )
-        self.field_mapping_path = mapping_path
 
     def ensure_data_dir(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
+
+
+def get_files() -> Files:
+    return Files()
 
 
 def get_settings() -> Settings:

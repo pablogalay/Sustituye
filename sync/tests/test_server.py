@@ -91,7 +91,7 @@ def test_pending_needs_the_token_and_lists_the_reasons(monkeypatch, tmp_path):
     settings = SimpleNamespace(field_mapping_path=mapping_path, pending_responses_path=tmp_path / "pending.json",
                                pending_reasons_path=tmp_path / "missing.json")
     monkeypatch.setenv("SYNC_TRIGGER_TOKEN", "correct-token")
-    with patch("educamadrid_sync.server.get_settings", return_value=settings):
+    with patch("educamadrid_sync.server.get_files", return_value=settings):
         assert client.get("/pending").status_code == 403
         response = client.get("/pending", headers={"X-Sync-Token": "correct-token"})
     assert response.status_code == 200 and "private" not in response.text
@@ -102,3 +102,15 @@ def test_run_returns_409_when_a_run_was_started_outside_the_service(monkeypatch)
     monkeypatch.setenv("SYNC_TRIGGER_TOKEN", "correct-token")
     with patch("educamadrid_sync.server.run", side_effect=AlreadyRunning("x")):
         assert client.post("/run", headers={"X-Sync-Token": "correct-token"}).status_code == 409
+
+
+def test_pending_answers_without_an_educamadrid_account(monkeypatch, tmp_path):
+    """The dashboard asks for the list on every visit: a school that does not use EducaMadrid has an
+    empty one, not an error (regression of Phase 1C.3)."""
+    monkeypatch.setenv("SYNC_TRIGGER_TOKEN", "correct-token")
+    for name in ("EDUCAMADRID_USERNAME", "EDUCAMADRID_PASSWORD", "EDUCAMADRID_SURVEY_URL", "EDUCAMADRID_SURVEY_ID"):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setattr("educamadrid_sync.settings.DATA_DIR", tmp_path)
+    monkeypatch.setattr("educamadrid_sync.settings.CONFIG_DIR", tmp_path)
+    response = client.get("/pending", headers={"X-Sync-Token": "correct-token"})
+    assert (response.status_code, response.json()) == (200, [])
