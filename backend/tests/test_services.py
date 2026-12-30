@@ -16,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 from app.database import Base
 from app.models import Absence, Availability, EmailLog, Teacher, TimeSlot
 from app.services import assign_substitute, send_substitution_cancelled_email, send_substitution_email
+from sqlite_school import open_year, recorder
 
 
 # --- assign_substitute: SUPPORT fallback -------------------------------------
@@ -26,6 +27,7 @@ def db():
     engine = create_engine('sqlite://')
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()
+    open_year(session)
     yield session
     session.close()
 
@@ -43,7 +45,7 @@ def test_assign_substitute_falls_back_to_support_when_no_guard_available(db):
     db.add(absence)
     db.flush()
 
-    assert assign_substitute(db, absence) == support.id
+    assert assign_substitute(db, recorder(db), absence) == support.id
 
 
 def test_assign_substitute_prefers_guard_over_support(db):
@@ -63,7 +65,7 @@ def test_assign_substitute_prefers_guard_over_support(db):
     db.add(absence)
     db.flush()
 
-    assert assign_substitute(db, absence) == guard.id
+    assert assign_substitute(db, recorder(db), absence) == guard.id
 
 
 # --- send_substitution_email --------------------------------------------------
@@ -172,8 +174,8 @@ def test_uses_ssl_transport_when_use_ssl_enabled(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
     monkeypatch.setenv('SMTP_USE_SSL', 'true')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     assert send_substitution_email(_fake_db_with_recipients(), _absence(), 1) is True
     assert RecordingSMTP.calls[0][0] == 'SMTP_SSL'
@@ -185,8 +187,8 @@ def test_uses_ssl_transport_and_logs_in_when_both_configured(monkeypatch):
     monkeypatch.setenv('SMTP_USE_SSL', 'true')
     monkeypatch.setenv('SMTP_USERNAME', 'user@example.com')
     monkeypatch.setenv('SMTP_PASSWORD', 'secret')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     assert send_substitution_email(_fake_db_with_recipients(), _absence(), 1) is True
     assert RecordingSMTP.calls[0][0] == 'SMTP_SSL'
@@ -197,8 +199,8 @@ def test_skips_starttls_when_tls_disabled(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
     monkeypatch.setenv('SMTP_USE_TLS', 'false')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     assert send_substitution_email(_fake_db_with_recipients(), _absence(), 1) is True
     assert ('starttls',) not in RecordingSMTP.calls
@@ -207,8 +209,8 @@ def test_skips_starttls_when_tls_disabled(monkeypatch):
 def test_calls_starttls_when_tls_enabled_by_default(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     assert send_substitution_email(_fake_db_with_recipients(), _absence(), 1) is True
     assert ('starttls',) in RecordingSMTP.calls
@@ -217,8 +219,8 @@ def test_calls_starttls_when_tls_enabled_by_default(monkeypatch):
 def test_skips_login_when_no_credentials_configured(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     assert send_substitution_email(_fake_db_with_recipients(), _absence(), 1) is True
     assert not any(call[0] == 'login' for call in RecordingSMTP.calls)
@@ -229,8 +231,8 @@ def test_logs_in_when_credentials_configured(monkeypatch):
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
     monkeypatch.setenv('SMTP_USERNAME', 'user@example.com')
     monkeypatch.setenv('SMTP_PASSWORD', 'secret')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     assert send_substitution_email(_fake_db_with_recipients(), _absence(), 1) is True
     assert ('login', 'user@example.com', 'secret') in RecordingSMTP.calls
@@ -251,8 +253,8 @@ def test_returns_false_when_smtp_transport_raises(monkeypatch, exception):
         def send_message(self, message):
             raise exception
 
-    monkeypatch.setattr('app.services.smtplib.SMTP', RaisingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RaisingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RaisingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RaisingSMTP)
 
     assert send_substitution_email(_fake_db_with_recipients(), _absence(), 1) is False
 
@@ -260,8 +262,8 @@ def test_returns_false_when_smtp_transport_raises(monkeypatch, exception):
 def test_bcc_added_to_sender_mailbox_as_an_auditable_copy(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     assert send_substitution_email(_fake_db_with_recipients(), _absence(), 1) is True
     sent_message = next(call[1] for call in RecordingSMTP.calls if call[0] == 'send_message')
@@ -271,8 +273,8 @@ def test_bcc_added_to_sender_mailbox_as_an_auditable_copy(monkeypatch):
 def test_bcc_not_duplicated_when_sender_is_already_the_recipient(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'ana@example.com')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     assert send_substitution_email(_fake_db_with_recipients(), _absence(), 1) is True
     sent_message = next(call[1] for call in RecordingSMTP.calls if call[0] == 'send_message')
@@ -282,8 +284,8 @@ def test_bcc_not_duplicated_when_sender_is_already_the_recipient(monkeypatch):
 def test_logs_a_success_entry_in_email_log(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     db = _fake_db_with_recipients()
     assert send_substitution_email(db, _absence(), 1) is True
@@ -303,8 +305,8 @@ def test_logs_an_error_entry_in_email_log_when_smtp_transport_raises(monkeypatch
         def send_message(self, message):
             raise smtplib.SMTPConnectError(421, 'cannot connect')
 
-    monkeypatch.setattr('app.services.smtplib.SMTP', RaisingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RaisingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RaisingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RaisingSMTP)
 
     db = _fake_db_with_recipients()
     assert send_substitution_email(db, _absence(), 1) is False
@@ -317,8 +319,8 @@ def test_logs_an_error_entry_in_email_log_when_smtp_transport_raises(monkeypatch
 def test_email_body_falls_back_to_placeholder_when_group_and_classroom_missing(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     absence = _absence(class_group=None, classroom=None, observations=None)
     assert send_substitution_email(_fake_db_with_recipients(), absence, 1) is True
@@ -354,8 +356,8 @@ def test_cancellation_returns_false_when_timeslot_missing(monkeypatch):
 def test_cancellation_sends_to_the_previously_assigned_substitute(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     assert send_substitution_cancelled_email(_fake_db_with_recipients(), _absence(), 1) is True
     sent_message = next(call[1] for call in RecordingSMTP.calls if call[0] == 'send_message')
@@ -368,8 +370,8 @@ def test_cancellation_sends_to_the_previously_assigned_substitute(monkeypatch):
 def test_cancellation_email_body_falls_back_to_placeholder_when_group_and_classroom_missing(monkeypatch):
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.com')
     monkeypatch.setenv('SMTP_FROM', 'no-reply@example.com')
-    monkeypatch.setattr('app.services.smtplib.SMTP', RecordingSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', RecordingSMTP_SSL)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', RecordingSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', RecordingSMTP_SSL)
 
     absence = _absence(class_group=None, classroom=None)
     assert send_substitution_cancelled_email(_fake_db_with_recipients(), absence, 1) is True

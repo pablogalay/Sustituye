@@ -17,11 +17,15 @@ de EducaMadrid, y expone un pequeño endpoint HTTP (`POST /run`) para dispararlo
    EDUCAMADRID_SURVEY_URL=https://formularios.educa.madrid.org/index.php/admin/survey/sa/view/surveyid/266389
    EDUCAMADRID_SURVEY_ID=266389
    SYNC_TRIGGER_TOKEN=un-secreto-largo-y-aleatorio
+   SYNC_API_TOKEN=otro-secreto-distinto-de-32-caracteres-o-mas
    ```
 
    `SYNC_TRIGGER_TOKEN` es un secreto compartido entre `api` y `sync`: solo la propia
-   aplicación (autenticada como administrador) puede disparar una ejecución. La API propia
-   se autentica reutilizando `ADMIN_EMAIL`/`ADMIN_PASSWORD`, ya presentes en el `.env` raíz.
+   aplicación (autenticada como administrador) puede disparar una ejecución.
+   `SYNC_API_TOKEN` es la credencial con la que `sync` entra en la API: solo permite leer el
+   profesorado y las sesiones y registrar ausencias. Debe tener al menos 32 caracteres; sin
+   ella la API rechaza las importaciones. El contenedor ya no recibe la contraseña del
+   administrador ni el resto del `.env`: `docker-compose.yml` le pasa solo estas variables.
    `APP_API_URL` no hace falta tocarlo: `docker-compose.yml` lo apunta automáticamente a
    `http://api:8000` (la red interna de Docker).
 
@@ -42,8 +46,8 @@ de EducaMadrid, y expone un pequeño endpoint HTTP (`POST /run`) para dispararlo
 docker compose up --build
 ```
 
-Esto construye la imagen de `sync` (incluye `playwright install --with-deps chromium`, por
-lo que la primera build tarda unos minutos) y la deja escuchando internamente en el puerto
+Esto construye la imagen de `sync` (parte de la imagen oficial de Playwright, así que
+la primera vez tarda unos minutos en descargarla) y la deja escuchando internamente en el puerto
 8080, solo accesible desde la red interna de Docker — no se publica ningún puerto al host.
 
 ## Cómo se dispara una ejecución
@@ -75,7 +79,7 @@ variar del valor por defecto asumido en `educamadrid_sync/browser_login.py` y
 cd sync
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install --require-hashes -r requirements.lock
 playwright install chromium
 $env:EDUCAMADRID_HEADLESS = "false"
 python -m educamadrid_sync.run
@@ -85,6 +89,10 @@ Revisa `data/sync.log` y `data/pending_responses.json` tras la ejecución. Las r
 que no se puedan mapear (profesor o sesión no encontrados) se quedan en
 `pending_responses.json` con un aviso en el log — no se importan a ciegas, y se reintentan
 solas en la siguiente ejecución.
+
+Solo puede haber **una ejecución a la vez**, se lance como se lance. Si hay otra en marcha, el
+comando termina con código 3 y el botón responde 409. Si un proceso muere a mitad, su marca
+(`data/run.lock`) deja de contar a los 30 minutos.
 
 ## Qué hace cada ejecución
 
@@ -107,6 +115,14 @@ pytest sync/tests
 
 Cubren `mapping.py` y `state_store.py` con datos de ejemplo, sin necesidad de red ni
 credenciales.
+
+## Repeticiones y ejecuciones simultáneas
+
+- Cada respuesta se envía con su identificador de LimeSurvey (`external_ref`). Si una ejecución
+  cae después de que la API la registre, la siguiente recibe la misma ausencia y no crea otra.
+- Una ausencia importada y después anulada en la aplicación no se vuelve a importar (D-29).
+- Solo hay una ejecución a la vez: si el botón y la tarea programada coinciden, la segunda
+  recibe un 409 y no hace nada.
 
 ## Seguridad
 

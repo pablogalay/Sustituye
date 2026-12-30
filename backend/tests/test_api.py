@@ -2,15 +2,16 @@
 import os
 from datetime import date, time
 from types import SimpleNamespace
-os.environ['DATABASE_URL']='sqlite:///./test_api.db'
 os.environ['JWT_SECRET']='test-secret'
 import httpx
 from fastapi.testclient import TestClient
 from app.database import SessionLocal, Base, engine
 from app.main import app
 from app.models import Absence, AssignmentStatistic, Teacher, TimeSlot
-from app.seed import main as seed
-Base.metadata.drop_all(engine); Base.metadata.create_all(engine); seed()
+from sqlite_school import load_of, open_year, pick
+from app.devtools.seed_demo import populate
+Base.metadata.drop_all(engine); Base.metadata.create_all(engine)
+with SessionLocal() as _db: populate(_db); open_year(_db)
 client=TestClient(app)
 def auth(): return {'Authorization':'Bearer '+client.post('/auth/login',json={'email':'admin@school.local','password':'admin123'}).json()['access_token']}
 def test_login_and_protected_teachers_endpoint():
@@ -22,16 +23,16 @@ def test_dashboard_endpoint():
 
 def test_create_absence_triggers_notification(monkeypatch):
     called={}
-    monkeypatch.setattr('app.main.assign_substitute', lambda db, absence: 1)
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: called.update({'substitute_teacher_id': substitute_teacher_id}) or True)
+    pick(monkeypatch,1)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: called.update({'substitute_teacher_id': substitute_teacher_id}) or True)
     response=client.post('/absences',headers=auth(),json={'date':'2026-08-10','timeslot_id':1,'absent_teacher_id':2,'class_group':'1A','classroom':'A1','task_left':'Trabajo','observations':'-'})
     assert response.status_code==201
     assert called['substitute_teacher_id']==1
 
 def test_create_absence_rejects_exact_duplicate(monkeypatch):
-    monkeypatch.setattr('app.main.assign_substitute', lambda db, absence: None)
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
-    payload={'date':'2026-09-01','timeslot_id':2,'absent_teacher_id':6,'class_group':'DupTest','classroom':'DupRoom','task_left':'Tarea duplicada','observations':None}
+    pick(monkeypatch,None)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
+    payload={'date':'2026-09-07','timeslot_id':2,'absent_teacher_id':6,'class_group':'DupTest','classroom':'DupRoom','task_left':'Tarea duplicada','observations':None}
     first=client.post('/absences',headers=auth(),json=payload)
     assert first.status_code==201
     duplicate=client.post('/absences',headers=auth(),json=payload)
@@ -41,34 +42,37 @@ def test_create_absence_rejects_exact_duplicate(monkeypatch):
     assert different.status_code==201
 
 def test_delete_absence_and_block_teacher_delete(monkeypatch):
-    monkeypatch.setattr('app.main.assign_substitute', lambda db, absence: 2)
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
+    pick(monkeypatch,2)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
     substitute_teacher=client.post('/teachers',headers=auth(),json={'first_name':'Sust','last_name':'Ituto','email':'sustituto@example.com','active':True,'password':'password123'})
     assert substitute_teacher.status_code==201
     substitute_teacher_id=substitute_teacher.json()['id']
     absent_teacher=client.post('/teachers',headers=auth(),json={'first_name':'Aus','last_name':'Ente','email':'ausente@example.com','active':True,'password':'password123'})
     assert absent_teacher.status_code==201
     absent_teacher_id=absent_teacher.json()['id']
-    monkeypatch.setattr('app.main.assign_substitute', lambda db, absence: substitute_teacher_id)
+    pick(monkeypatch,substitute_teacher_id)
     created=client.post('/absences',headers=auth(),json={'date':'2026-08-10','timeslot_id':1,'absent_teacher_id':absent_teacher_id,'class_group':'1A','classroom':'A1','task_left':'Trabajo','observations':'-'})
     assert created.status_code==201
     assert client.delete(f'/teachers/{substitute_teacher_id}',headers=auth()).status_code==409
     absence_id=created.json()['id']
     assert client.delete(f'/absences/{absence_id}',headers=auth()).status_code==204
-    assert client.delete(f'/teachers/{substitute_teacher_id}',headers=auth()).status_code==204
+    # Cancelled, not erased: the substitution stays in the history of the teacher.
+    assert client.delete(f'/teachers/{substitute_teacher_id}',headers=auth()).status_code==409
+    assert all(x['id']!=absence_id for x in client.get('/absences',headers=auth()).json())
+    assert client.delete(f'/absences/{absence_id}',headers=auth()).status_code==204
 
 def test_delete_absence_notifies_the_substitute_of_the_cancellation(monkeypatch):
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
     notified={}
-    monkeypatch.setattr('app.main.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.update(substitute_teacher_id=substitute_teacher_id, class_group=absence.class_group, classroom=absence.classroom) or True)
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: notified.update(substitute_teacher_id=substitute_teacher_id, class_group=absence.class_group_name, classroom=absence.classroom_name) or True)
 
     substitute_teacher=client.post('/teachers',headers=auth(),json={'first_name':'Notif','last_name':'Icado','email':'notificado@example.com','active':True,'password':'password123'})
     assert substitute_teacher.status_code==201
     substitute_teacher_id=substitute_teacher.json()['id']
     absent_teacher=client.post('/teachers',headers=auth(),json={'first_name':'Aus2','last_name':'Ente2','email':'ausente2@example.com','active':True,'password':'password123'})
     assert absent_teacher.status_code==201
-    monkeypatch.setattr('app.main.assign_substitute', lambda db, absence: substitute_teacher_id)
-    created=client.post('/absences',headers=auth(),json={'date':'2026-08-13','timeslot_id':1,'absent_teacher_id':absent_teacher.json()['id'],'class_group':'NotifGroup','classroom':'NotifRoom','task_left':'Trabajo','observations':'-'})
+    pick(monkeypatch,substitute_teacher_id)
+    created=client.post('/absences',headers=auth(),json={'date':'2026-08-17','timeslot_id':1,'absent_teacher_id':absent_teacher.json()['id'],'class_group':'NotifGroup','classroom':'NotifRoom','task_left':'Trabajo','observations':'-'})
     assert created.status_code==201
 
     assert client.delete(f"/absences/{created.json()['id']}",headers=auth()).status_code==204
@@ -77,11 +81,11 @@ def test_delete_absence_notifies_the_substitute_of_the_cancellation(monkeypatch)
 
 def test_delete_absence_skips_cancellation_email_when_never_covered(monkeypatch):
     called=[]
-    monkeypatch.setattr('app.main.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: called.append(substitute_teacher_id) or True)
-    monkeypatch.setattr('app.main.assign_substitute', lambda db, absence: None)
+    monkeypatch.setattr('app.routers.absences.send_substitution_cancelled_email', lambda db, absence, substitute_teacher_id: called.append(substitute_teacher_id) or True)
+    pick(monkeypatch,None)
     absent_teacher=client.post('/teachers',headers=auth(),json={'first_name':'Aus3','last_name':'Ente3','email':'ausente3@example.com','active':True,'password':'password123'})
     assert absent_teacher.status_code==201
-    created=client.post('/absences',headers=auth(),json={'date':'2026-08-14','timeslot_id':1,'absent_teacher_id':absent_teacher.json()['id'],'class_group':'NoSub','classroom':'NoSubRoom','task_left':'Trabajo','observations':'-'})
+    created=client.post('/absences',headers=auth(),json={'date':'2026-08-24','timeslot_id':1,'absent_teacher_id':absent_teacher.json()['id'],'class_group':'NoSub','classroom':'NoSubRoom','task_left':'Trabajo','observations':'-'})
     assert created.status_code==201
     assert created.json()['substitute_teacher_id'] is None
 
@@ -98,23 +102,22 @@ def test_delete_absence_releases_substitute_statistic():
     absent_id=absent.json()['id']
     assert client.put('/availability',headers=auth(),json={'teacher_id':substitute_id,'entries':[{'timeslot_id':3,'duty_type':'GUARD'}]}).status_code==200
 
-    created=client.post('/absences',headers=auth(),json={'date':'2026-08-12','timeslot_id':3,'absent_teacher_id':absent_id,'class_group':'1A','classroom':'A1','task_left':'Trabajo','observations':'-'})
+    created=client.post('/absences',headers=auth(),json={'date':'2026-08-31','timeslot_id':3,'absent_teacher_id':absent_id,'class_group':'1A','classroom':'A1','task_left':'Trabajo','observations':'-'})
     assert created.status_code==201
     assigned_id=created.json()['substitute_teacher_id']
     assert assigned_id is not None
 
     db=SessionLocal()
-    stat_before=db.get(AssignmentStatistic,(assigned_id,3))
     weight=db.get(Teacher,assigned_id).duty_weight
-    count_before=stat_before.assignment_count
+    count_before=load_of(db,assigned_id,3)
     db.close()
 
     assert client.delete(f"/absences/{created.json()['id']}",headers=auth()).status_code==204
 
     db=SessionLocal()
-    stat_after=db.get(AssignmentStatistic,(assigned_id,3))
+    count_after=load_of(db,assigned_id,3)
     db.close()
-    assert stat_after.assignment_count==count_before-weight
+    assert count_after==count_before-weight
 
 def test_sync_educamadrid_relays_result(monkeypatch):
     captured={}
@@ -125,7 +128,7 @@ def test_sync_educamadrid_relays_result(monkeypatch):
     def fake_post(url,headers=None,timeout=None):
         captured['url']=url; captured['headers']=headers
         return FakeResponse()
-    monkeypatch.setattr('app.main.httpx.post', fake_post)
+    monkeypatch.setattr('app.routers.admin.httpx.post', fake_post)
     response=client.post('/admin/sync-educamadrid',headers=auth())
     assert response.status_code==200
     assert response.json()=={'fetched':1,'complete':1,'imported':1,'pending':0}
@@ -135,18 +138,17 @@ def test_sync_educamadrid_relays_result(monkeypatch):
 def test_sync_educamadrid_reports_service_unavailable(monkeypatch):
     def fake_post(url,headers=None,timeout=None):
         raise httpx.RequestError('boom')
-    monkeypatch.setattr('app.main.httpx.post', fake_post)
+    monkeypatch.setattr('app.routers.admin.httpx.post', fake_post)
     response=client.post('/admin/sync-educamadrid',headers=auth())
     assert response.status_code==503
 
-def test_reset_year_clears_absences_and_statistics_but_keeps_teachers(monkeypatch):
-    monkeypatch.setattr('app.main.assign_substitute', lambda db, absence: 3)
-    monkeypatch.setattr('app.main.send_substitution_email', lambda db, absence, substitute_teacher_id: True)
-    created=client.post('/absences',headers=auth(),json={'date':'2026-08-10','timeslot_id':1,'absent_teacher_id':4,'class_group':'2A','classroom':'A2','task_left':'Trabajo','observations':'-'})
-    assert created.status_code==201
-    db=SessionLocal()
-    db.add(AssignmentStatistic(teacher_id=3,timeslot_id=1,assignment_count=2))
-    db.commit(); db.close()
+def test_reset_year_clears_absences_and_statistics_but_keeps_teachers():
+    # Only a database without academic years can still be reset (Phase 1B): this one loses its own here.
+    Base.metadata.drop_all(engine); Base.metadata.create_all(engine)
+    with SessionLocal() as db:
+        populate(db); db.flush()
+        db.add(Absence(date=date(2026,8,10),timeslot_id=1,absent_teacher_id=4,class_group_id=1,classroom_id=1,task_left='Trabajo'))
+        db.add(AssignmentStatistic(teacher_id=3,timeslot_id=1,assignment_count=2)); db.commit()
     teachers_before=client.get('/teachers',headers=auth()).json()
 
     response=client.post('/admin/reset-year',headers=auth())
@@ -185,8 +187,8 @@ def test_send_substitution_email_uses_transient_group_and_classroom(monkeypatch)
         def send_message(self, message):
             captured['message']=message
 
-    monkeypatch.setattr('app.services.smtplib.SMTP', FakeSMTP)
-    monkeypatch.setattr('app.services.smtplib.SMTP_SSL', FakeSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP', FakeSMTP)
+    monkeypatch.setattr('app.services.notifications.smtplib.SMTP_SSL', FakeSMTP)
 
     substitute=SimpleNamespace(id=1, first_name='Ana', last_name='López', email='ana@example.com')
     absent=SimpleNamespace(first_name='Luis', last_name='Pérez')

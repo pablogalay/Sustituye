@@ -1,0 +1,15 @@
+.venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+tests/
+**/*.db
+**/*.log
+**/.env*
+**/*.dump*
+**/*.sqlite*
+**/*.key
+**/*.age
+**/copia*.json
+**/backup-*.json
+**/informe-ensayo-*.md

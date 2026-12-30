@@ -1,6 +1,13 @@
 .venv/
 data/
-__pycache__/
-*.pyc
+**/__pycache__/
+**/*.pyc
 tests/
 .pytest_cache/
+**/.env*
+**/*.log
+**/*.key
+**/*.age
+**/copia*.json
+**/backup-*.json
+**/informe-ensayo-*.md

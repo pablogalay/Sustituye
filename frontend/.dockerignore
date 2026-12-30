@@ -1,0 +1,10 @@
+node_modules/
+dist/
+tests/
+*.tsbuildinfo
+**/.env*
+**/*.key
+**/*.age
+**/copia*.json
+**/backup-*.json
+**/informe-ensayo-*.md

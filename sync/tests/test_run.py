@@ -4,6 +4,8 @@ at the module boundary, while mapping.py and state_store.py run for real
 against tmp_path so the persist-before-notify ordering and per-row error
 handling are exercised end-to-end, the way they actually run in production."""
 import json
+import os
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -21,7 +23,7 @@ FIELD_MAPPING = {
         "class_group": "Q04", "classroom": "Q05", "task_left": "Q06", "observations": "Q07",
     },
 }
-TEACHERS = [{"id": 1, "email": "ana.garcia@educa.madrid.org"}]
+TEACHERS = [{"id": 1, "email": "ana.garcia@school.local"}]
 TIMESLOTS = [{"id": 10, "weekday": "Thursday", "period_number": 3, "start_time": "11:10:00", "end_time": "12:05:00"}]
 
 
@@ -33,10 +35,11 @@ def _make_settings(tmp_path):
     settings = SimpleNamespace(
         survey_url="https://formularios.educa.madrid.org/survey",
         educamadrid_username="user", educamadrid_password="pass", survey_id="42",
-        app_api_url="https://app.example.test", admin_email="admin@school.local", admin_password="admin123",
+        app_api_url="https://app.example.test", sync_api_token="own-token",
         headless=True, data_dir=data_dir,
         pending_responses_path=data_dir / "pending_responses.json",
         imported_ids_path=data_dir / "imported_ids.json",
+        pending_reasons_path=data_dir / "pending_reasons.json",
         log_path=data_dir / "sync.log",
         field_mapping_path=field_mapping_path,
     )
@@ -82,8 +85,8 @@ def test_run_happy_path_imports_complete_rows_and_persists_state(tmp_path):
     result, settings = _run_with(tmp_path, [_row()], client)
 
     assert result == {"fetched": 1, "complete": 1, "imported": 1, "pending": 0}
-    client.login.assert_called_once()
     client.create_absence.assert_called_once()
+    assert client.create_absence.call_args.args[0]["external_ref"] == "1"  # makes a repeated import harmless (5.6)
     client.close.assert_called_once()
 
     assert json.loads(settings.pending_responses_path.read_text(encoding="utf-8")) == {}
@@ -107,7 +110,6 @@ def test_run_with_zero_fetched_rows_does_not_crash(tmp_path):
 
     assert result == {"fetched": 0, "complete": 0, "imported": 0, "pending": 0}
     client.create_absence.assert_not_called()
-    client.login.assert_called_once()  # login still happens even with nothing to import
     client.close.assert_called_once()
 
 
@@ -246,12 +248,9 @@ def test_run_persists_pending_file_before_touching_the_app_api(tmp_path):
     settings = _make_settings(tmp_path)
 
     class OrderCheckingAppClient:
-        def __init__(self, base_url, admin_email, admin_password):
+        def __init__(self, base_url, token):
             on_disk = json.loads(settings.pending_responses_path.read_text(encoding="utf-8"))
             assert "1" in on_disk, "pending_responses.json must be written before the app API client is constructed"
-
-        def login(self):
-            pass
 
         def get_teachers(self):
             return TEACHERS
@@ -319,3 +318,143 @@ def test_main_exits_2_when_run_raises_an_unhandled_exception():
         with pytest.raises(SystemExit) as exc_info:
             run_module.main()
     assert exc_info.value.code == 2
+
+
+# --- the review list of the administrator (D-19) -----------------------------------
+
+
+def test_run_keeps_why_each_response_stayed_pending_until_it_is_imported(tmp_path):
+    def refuse(payload):
+        if payload["external_ref"] == "1":
+            raise AppClientError("409 x", 409, "COMMITMENT_REQUIRES_ADMIN", "Tiene una guardia", [31, 32])
+        if payload["external_ref"] == "2":
+            raise ValueError("invalid JSON")
+        return {"id": 1}
+
+    rows = [_row("1"), _row("2"), _row("3", Q01="nobody"), _row("4")]
+    _, settings = _run_with(tmp_path, rows, _fake_app_client(create_absence_side_effect=refuse))
+    reasons = json.loads(settings.pending_reasons_path.read_text(encoding="utf-8"))
+    assert reasons["1"] == {"code": "COMMITMENT_REQUIRES_ADMIN", "detail": "Tiene una guardia", "assignment_ids": [31, 32]}
+    assert (reasons["2"], reasons["3"]["code"], set(reasons)) == ({"code": "UNEXPECTED", "detail": None}, "MAPPING", {"1", "2", "3"})
+
+    _run_with(tmp_path, [], _fake_app_client())
+    assert list(json.loads(settings.pending_reasons_path.read_text(encoding="utf-8"))) == ["3"]
+
+
+def test_an_answer_already_registered_as_an_identical_absence_is_done_with(tmp_path):
+    """The same form sent twice. Were the second answer kept, it would come back by itself the
+    day somebody cancels the absence of the first (D-29)."""
+    refused = AppClientError("409", 409, "DUPLICATE_ABSENCE", "Ya existe")
+    client = _fake_app_client(create_absence_side_effect=[{"id": 1}, refused])
+    result, settings = _run_with(tmp_path, [_row("101"), _row("102")], client)
+    assert (result["imported"], result["pending"]) == (2, 0)
+    assert json.loads(settings.pending_responses_path.read_text(encoding="utf-8")) == {}
+    assert json.loads(settings.imported_ids_path.read_text(encoding="utf-8")) == {"imported_ids": ["101", "102"]}
+
+
+# --- 030, R2-05: the reasons survive an API that stops answering --------------------
+
+
+def _run_until_it_fails(tmp_path, rows, client, error):
+    settings = _make_settings(tmp_path)
+    with patch("educamadrid_sync.run.get_settings", return_value=settings), \
+         patch("educamadrid_sync.run.browser_login.login", return_value={"cookies": []}), \
+         patch("educamadrid_sync.run.limesurvey_export.fetch_responses", return_value=rows), \
+         patch("educamadrid_sync.run.AppClient", return_value=client):
+        with pytest.raises(error):
+            run_module.run()
+    return settings, json.loads(settings.pending_reasons_path.read_text(encoding="utf-8"))
+
+
+def _refuse_then(error):
+    def answer(payload):
+        if payload["external_ref"] == "1":
+            raise AppClientError("409 x", 409, "COMMITMENT_REQUIRES_ADMIN", "Tiene una guardia", [31])
+        raise error
+    return answer
+
+
+def test_an_outage_halfway_keeps_the_reasons_already_known(tmp_path):
+    client = _fake_app_client(_refuse_then(httpx.ConnectError("refused")))
+    _, reasons = _run_until_it_fails(tmp_path, [_row(row_id=str(i)) for i in range(1, 5)], client, httpx.ConnectError)
+    assert reasons == {"1": {"code": "COMMITMENT_REQUIRES_ADMIN", "detail": "Tiene una guardia", "assignment_ids": [31]}}
+    client.close.assert_called_once()
+
+
+def test_a_slow_answer_leaves_that_response_pending_and_goes_on(tmp_path):
+    def answer(payload):
+        if payload["external_ref"] == "1":
+            raise httpx.ReadTimeout("slow")
+        return {"id": 1}
+    result, settings = _run_with(tmp_path, [_row(row_id="1"), _row(row_id="2")], _fake_app_client(answer))
+    assert result == {"fetched": 2, "complete": 2, "imported": 1, "pending": 1}
+    assert json.loads(settings.pending_reasons_path.read_text(encoding="utf-8")) == {"1": {"code": "NO_ANSWER", "detail": None}}
+
+
+def test_it_does_not_insist_forever_on_an_api_that_never_answers(tmp_path):
+    client = _fake_app_client(httpx.ReadTimeout("slow"))
+    _, reasons = _run_until_it_fails(tmp_path, [_row(row_id=str(i)) for i in range(1, 7)], client, httpx.ReadTimeout)
+    assert client.create_absence.call_count == run_module.MAX_UNANSWERED == len(reasons)
+
+
+# --- 030, R2-09: one run at a time, whoever starts it --------------------------------
+
+
+def test_a_run_started_elsewhere_stops_this_one_before_it_does_anything(tmp_path):
+    settings = _make_settings(tmp_path)
+    (settings.data_dir / "run.lock").touch()
+    with patch("educamadrid_sync.run.get_settings", return_value=settings), \
+         patch("educamadrid_sync.run.browser_login.login") as login:
+        with pytest.raises(run_module.state_store.AlreadyRunning):
+            run_module.run()
+        with pytest.raises(SystemExit) as exc_info:
+            run_module.main()
+    login.assert_not_called()
+    assert exc_info.value.code == 3 and (settings.data_dir / "run.lock").exists()  # the lock of the other one
+
+
+def test_the_lock_is_released_after_a_run_and_after_a_failure(tmp_path):
+    _, settings = _run_with(tmp_path, [_row()], _fake_app_client())
+    assert not (settings.data_dir / "run.lock").exists()
+    settings, _ = _run_until_it_fails(tmp_path, [_row(row_id="2")], _fake_app_client(httpx.ConnectError("x")), httpx.ConnectError)
+    assert not (settings.data_dir / "run.lock").exists()
+
+
+def test_of_two_that_find_a_stale_lock_only_one_goes_on(tmp_path):
+    """The second one judged the lock before the first one replaced it."""
+    lock, store = tmp_path / "run.lock", run_module.state_store
+    lock.touch()
+    os.utime(lock, (0, 0))
+    real, first = os.rename, []
+
+    def rename(source, target):
+        if not first:
+            first.append(store.only_run(lock))
+            first[0].__enter__()
+        real(source, target)
+
+    with patch.object(store.os, "rename", side_effect=rename), pytest.raises(store.AlreadyRunning):
+        with store.only_run(lock):
+            pass
+    assert lock.exists()
+    first[0].__exit__(None, None, None)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_run_that_went_on_for_too_long_keeps_the_lock_of_the_next_one(tmp_path):
+    lock, store = tmp_path / "run.lock", run_module.state_store
+    with store.only_run(lock):
+        os.utime(lock, (0, 0))
+        following = store.only_run(lock)
+        following.__enter__()
+    assert lock.exists()
+    following.__exit__(None, None, None)
+    assert not lock.exists()
+
+
+def test_the_lock_of_a_process_that_died_expires(tmp_path):
+    lock = _make_settings(tmp_path).data_dir / "run.lock"
+    lock.touch()
+    old = time.time() - run_module.state_store.STALE_LOCK_SECONDS - 60
+    os.utime(lock, (old, old))
+    assert _run_with(tmp_path, [_row()], _fake_app_client())[0]["imported"] == 1

@@ -5,7 +5,10 @@ services:
     environment:
       POSTGRES_DB: substitutions
       POSTGRES_USER: substitutions
-      POSTGRES_PASSWORD: substitutions
+      # Bootstrap superuser: only used by the image to initialise an EMPTY volume (an
+      # existing volume keeps its password). Give it from the operator's shell at that
+      # moment, never in .env, which api receives (design 1C, 6.5).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U substitutions -d substitutions"]
       interval: 5s
@@ -14,30 +17,46 @@ services:
     volumes: [postgres_data:/var/lib/postgresql/data]
   api:
     build: ./backend
+    image: sustituye-api:${SUSTITUYE_TAG:-local}
     restart: unless-stopped
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+psycopg://substitutions:substitutions@db:5432/substitutions
+      # Phase 1C.0a: the API connects with the unprivileged application role
+      # (sustituye_app, see ops/roles). No default: without it the API refuses to start.
+      # At startup it checks the Alembic revision and the role; it never migrates nor
+      # seeds (migrations: docker-compose.ops.yml).
+      DATABASE_URL: ${APP_DATABASE_URL}
+      SUSTITUYE_ENV: production
       JWT_SECRET: ${JWT_SECRET:-change-this-secret-in-production}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@school.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
       SYNC_SERVICE_URL: http://sync:8080
       SYNC_TRIGGER_TOKEN: ${SYNC_TRIGGER_TOKEN:-change-this-token-in-production}
+      # Credential of the sync service in this API. Empty: it has none, and imports are refused.
+      SYNC_API_TOKEN: ${SYNC_API_TOKEN:-}
     depends_on:
       db: { condition: service_healthy }
     ports: ["8000:8000"]
   web:
     build: ./frontend
+    image: sustituye-web:${SUSTITUYE_TAG:-local}
     restart: unless-stopped
     depends_on: [api]
     ports: ["3000:80"]
   sync:
     build: ./sync
+    image: sustituye-sync:${SUSTITUYE_TAG:-local}
     restart: unless-stopped
-    env_file: .env
+    # Only its own variables, never the whole .env: it has neither the administrator's password,
+    # nor JWT_SECRET, nor the database URL (Phase 1C.3, D-17).
     environment:
       APP_API_URL: http://api:8000
       SYNC_TRIGGER_TOKEN: ${SYNC_TRIGGER_TOKEN:-change-this-token-in-production}
+      SYNC_API_TOKEN: ${SYNC_API_TOKEN:-}
+      EDUCAMADRID_USERNAME: ${EDUCAMADRID_USERNAME:-}
+      EDUCAMADRID_PASSWORD: ${EDUCAMADRID_PASSWORD:-}
+      EDUCAMADRID_SURVEY_URL: ${EDUCAMADRID_SURVEY_URL:-}
+      EDUCAMADRID_SURVEY_ID: ${EDUCAMADRID_SURVEY_ID:-}
     volumes:
       - ./sync/data:/app/data
       - ./sync/config:/app/config:ro

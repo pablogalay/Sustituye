@@ -5,8 +5,8 @@ from email.message import EmailMessage
 import pytest
 
 @pytest.mark.skipif(
-    not os.getenv('RUN_SMTP_TEST'),
-    reason="Sends a real email via SMTP; set RUN_SMTP_TEST=1 to run it intentionally",
+    not (os.getenv('RUN_SMTP_TEST') and os.getenv('SMTP_TEST_RECIPIENT')),
+    reason="Sends a real email via SMTP; set RUN_SMTP_TEST=1 and SMTP_TEST_RECIPIENT to run it intentionally",
 )
 def test_email():
     # Leer variables de entorno (Docker las inyecta automáticamente)
@@ -16,8 +16,8 @@ def test_email():
     password = os.getenv('SMTP_PASSWORD')
     sender = os.getenv('SMTP_FROM')
     
-    # ⚠️ CAMBIA ESTO por el correo donde quieres recibir la prueba
-    receiver = "SinLegendariasNoMola@gmail.com"
+    # Quien recibe la prueba: nunca se escribe en el código
+    receiver = os.environ['SMTP_TEST_RECIPIENT']
 
     print("Configuración cargada:")
     print(f"- Host: {host}:{port}")
