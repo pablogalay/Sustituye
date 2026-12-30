@@ -127,6 +127,11 @@ def load_payload(path: Path):
         payload = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise Abort(f'Cannot read the JSON file: {error}')
+    return payload, check_payload(payload)
+
+
+def check_payload(payload) -> datetime:
+    """Format 1 with its eight tables, or Abort. Returns the instant of the export."""
     if not isinstance(payload, dict) or set(payload) != {'version', 'exported_at', 'tables'}:
         raise Abort(f'Unexpected top-level keys: {sorted(payload) if isinstance(payload, dict) else type(payload).__name__}')
     if payload['version'] != EXPECTED_VERSION: raise Abort(f'Unsupported format version {payload["version"]!r}')
@@ -138,7 +143,8 @@ def load_payload(path: Path):
     for name in EXPECTED_TABLES:
         if not isinstance(tables[name], list) or not all(isinstance(r, dict) for r in tables[name]):
             raise Abort(f'"{name}" must be a list of objects')
-    return payload, parse_instant(payload['exported_at'])
+    try: return parse_instant(payload['exported_at'])
+    except ValueError: raise Abort('exported_at is not an instant') from None
 
 
 def convert(column: sa.Column, value, where: str):

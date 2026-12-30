@@ -118,6 +118,10 @@ credenciales. Las migraciones se ejecutan a mano con el servicio de un solo uso 
 
 ## 🚀 Puesta en marcha
 
+> **¿Servidor nuevo con los datos de la versión anterior?** Lo hace un guion, paso a paso:
+> [`docs/primer-despliegue.md`](docs/primer-despliegue.md). Qué cambia para quien usa la aplicación:
+> [`docs/notas-version-1c.md`](docs/notas-version-1c.md).
+
 ### Requisitos
 
 - [Docker](https://docs.docker.com/get-docker/) y Docker Compose v2.
@@ -354,6 +358,7 @@ AppGema/
 ├── docker-compose.ops.yml     # Servicio de un solo uso «migrate» (perfil ops)
 ├── docker-compose.rollback.yml  # Plantilla de vuelta a la versión anterior a 1C (docs/rollback.md)
 ├── ops/roles/                 # Roles PostgreSQL, permisos y transferencia de propiedad
+├── ops/deploy/                # Primer despliegue desde un JSON: guiones .sh y .ps1 (docs/primer-despliegue.md)
 ├── .env.example               # Plantilla de variables de entorno
 ├── backend/                   # API FastAPI
 │   ├── app/
@@ -379,7 +384,7 @@ AppGema/
 │   ├── educamadrid_sync/
 │   ├── config/field_mapping.example.json
 │   └── README.md
-└── docs/                      # restauracion.md (restaurar una copia) · tareas-programadas.md · rollback.md (volver a la
+└── docs/                      # primer-despliegue.md · notas-version-1c.md · restauracion.md (restaurar una copia) · tareas-programadas.md · rollback.md (volver a la
                                #   versión anterior a 1C) · screenshots/ (imágenes)
 ```
 
