@@ -82,6 +82,8 @@ leer_secretos() {
     for clave in "$POSTGRES_PASSWORD" "$clave_app" "$clave_migrador" "$clave_diag" "$clave_copias"; do
         [[ $clave =~ ^[A-Za-z0-9_-]{16,}$ ]] || fallo 'Una contraseña de .env, .env.migrator o .env.deploy falta o no vale: 16 o más letras, cifras, «-» o «_».'
     done
+    # Con otros signos, Compose y las tareas programadas podrían leer una contraseña distinta de la escrita.
+    [[ $(valor_de .env ADMIN_PASSWORD) =~ ^[A-Za-z0-9_-]{12,}$ ]] || fallo 'ADMIN_PASSWORD en .env no vale: 12 o más letras sin acento, cifras, «-» o «_», sin comillas.'
     [ -n "$(valor_de .env SUSTITUYE_TAG)" ] || fallo 'Falta SUSTITUYE_TAG en .env.'
     url_admin="postgresql+psycopg://substitutions:$POSTGRES_PASSWORD@db:5432/substitutions"
 }
@@ -99,8 +101,12 @@ desplegar() {
     fi
 
     # Antes de construir nada: en un servidor terminado las imágenes desplegadas no se cambian.
-    local marca=''
-    if [ -n "$(dc ps -q db)" ]; then marca=$(psql_admin -At -c "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()"); fi
+    local marca='' nombre volumen; nombre=$(dc config | sed -n 's/^name: //p')
+    volumen=$(docker volume ls -q --filter "label=com.docker.compose.project=$nombre" --filter label=com.docker.compose.volume=postgres_data)
+    if [ -n "$volumen" ]; then
+        dc up -d --wait db
+        marca=$(psql_admin -At -c "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()")
+    fi
     case $marca in 'sustituye: primer despliegue terminado'*) terminado ;; esac
 
     paso '2. Construcción de las imágenes'
@@ -108,6 +114,7 @@ desplegar() {
     url=$url_admin
     herramienta check-env
     herramienta check-json < "$json"
+    if [ $sin_sync = 0 ]; then herramienta check-sync < sync/data/imported_ids.json; fi
 
     paso '3. Base de datos'
     dc up -d --wait db
@@ -116,9 +123,9 @@ desplegar() {
     echo "Estado: $estado"
     case $estado in
         TERMINADA) terminado ;;
-        EN_USO) fallo 'La aplicación ya se ha usado con esta base: no se ha tocado nada. Para actualizarla, docs/acta-despliegue-1c.md.' ;;
+        EN_USO) fallo 'La aplicación ya se ha usado con esta base: no se han tocado sus datos. Lea «Si algo falla» en docs/primer-despliegue.md.' ;;
         DESCONOCIDA) fallo 'La base tiene datos que no son de este procedimiento: no se ha tocado nada.' ;;
-        VACIA|SIN_CARGAR|CARGADA|MIGRADA) ;;
+        VACIA|SIN_CARGAR|CARGADA|MIGRADA|COMPROBADA) ;;
         *) fallo 'No se reconoce el estado de la base.' ;;
     esac
 
@@ -133,13 +140,13 @@ ALTER ROLE sustituye_diag PASSWORD '$clave_diag';
 ALTER ROLE sustituye_backup PASSWORD '$clave_copias';
 SQL
 
-    if [ "$estado" != MIGRADA ]; then
+    if [ "$estado" != MIGRADA ] && [ "$estado" != COMPROBADA ]; then
         paso '5 y 6. Base en la revisión 008 y carga del JSON'
         herramienta load < "$json"
         local codigo=0; herramienta preflight || codigo=$?
         case $codigo in
             0) ;;
-            1|3) [ "$aceptar" = $codigo ] || fallo "La validación previa pide una decisión. Lea «La validación previa» en docs/primer-despliegue.md y, si se acepta, repita la orden con --aceptar $codigo" ;;
+            11|13) codigo=$((codigo - 10)); [ "$aceptar" = $codigo ] || fallo "La validación previa pide una decisión. Lea «La validación previa» en docs/primer-despliegue.md y, si se acepta, repita la orden con --aceptar $codigo" ;;
             *) fallo 'La validación previa impide migrar. Lea «La validación previa» en docs/primer-despliegue.md.' ;;
         esac
 
@@ -156,8 +163,10 @@ SQL
     dc exec -T db psql -X -q -v ON_ERROR_STOP=1 -U sustituye_migrator -d substitutions < ops/roles/grants.sql
 
     paso '10. Comprobación del historial y equivalencia con el JSON'
-    python_api -m app.history_check | grep -E '^(==|All)'
-    herramienta compare < "$json"
+    local historial; historial=$(python_api -m app.history_check) || { printf '%s\n' "$historial"; fallo 'El historial no pasa la comprobación.'; }
+    printf '%s\n' "$historial" | grep -E '^(==|All)'
+    # Comprobada una vez, no se repite: desde el paso 11 los datos ya pueden cambiar con el uso.
+    [ "$estado" = COMPROBADA ] || herramienta compare < "$json"
 
     paso '11. Arranque'
     dc up -d --wait
@@ -169,8 +178,8 @@ SQL
 comprobaciones() {
     paso '12. Comprobaciones finales'
     url=$url_app
-    # La API puede tardar unos segundos en aceptar conexiones.
-    for _ in $(seq 30); do dc exec -T api python -c 'import socket; socket.create_connection(("127.0.0.1", 8000), 2)' 2>/dev/null && break; sleep 1; done
+    # La API y el sync pueden tardar unos segundos en aceptar conexiones.
+    for _ in $(seq 30); do dc exec -T api python -c 'import socket; [socket.create_connection(a, 2) for a in (("127.0.0.1", 8000), ("sync", 8080))]' 2>/dev/null && break; sleep 1; done
     herramienta check
 }
 

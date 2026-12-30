@@ -40,7 +40,7 @@ def run(monkeypatch, capsys):
 def state(run): return run('state')[1].strip()
 
 
-def test_from_the_file_to_the_finished_deployment(run, export):
+def test_from_the_file_to_the_finished_deployment(run, export, legacy_db):
     assert state(run) == tool.EMPTY
     assert run('preflight')[0] == tool.REFUSED  # nothing loaded yet
     assert run('load', export)[0] == tool.OK and state(run) == tool.LOADED
@@ -50,9 +50,15 @@ def test_from_the_file_to_the_finished_deployment(run, export):
     run_alembic('upgrade', 'head')
     assert state(run) == tool.MIGRATED
     assert run('load', export)[0] == tool.REFUSED
-    code, said = run('compare', export)
-    assert code == tool.OK and said.count('diferencias 0') == 8
     superuser = make_url(TEST_DATABASE_URL).render_as_string(hide_password=False)
+    assert run('finish', url=superuser)[0] == tool.REFUSED  # not compared with the file yet
+    code, said = run('compare', export, url=superuser)
+    assert code == tool.OK and said.count('diferencias 0') == 8 and state(run) == tool.COMPARED
+    # A cut after starting the application: somebody uses it, and the same command still finishes.
+    with legacy_db.begin() as conn:
+        conn.execute(text("INSERT INTO operations (kind, actor_type, reason) VALUES ('HALLWAY_GENERATE', 'ADMIN', NULL)"))
+        conn.execute(text("UPDATE teachers SET duty_weight = 2 WHERE id = (SELECT min(id) FROM teachers)"))
+    assert state(run) == tool.COMPARED and run('load', export)[0] == tool.REFUSED
     assert run('finish', url=superuser)[0] == tool.OK and state(run) == tool.DONE
 
 

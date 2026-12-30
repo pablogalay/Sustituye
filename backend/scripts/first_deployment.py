@@ -6,19 +6,21 @@ input, so that it is never copied into an image, a container or a volume.
 
     python -m scripts.first_deployment check-env               variables of .env
     python -m scripts.first_deployment check-json < copia.json format, without a database
+    python -m scripts.first_deployment check-sync < imported_ids.json   answers of the form already imported
     python -m scripts.first_deployment state                   what the database holds
     python -m scripts.first_deployment load < copia.json       empty database -> revision 008 with the data
     python -m scripts.first_deployment preflight               phase PRE of the preflight on it
-    python -m scripts.first_deployment compare < copia.json    migrated database against the file
+    python -m scripts.first_deployment compare < copia.json    migrated database against the file; leaves the mark COMPROBADA
     python -m scripts.first_deployment check --web URL         the whole deployment, already started
     python -m scripts.first_deployment finish                  leaves the mark that ends the procedure
 
-The database is the one of DATABASE_URL. Only ``load`` and ``finish`` write, and ``load`` never over data:
+The database is the one of DATABASE_URL. Only ``load``, ``compare`` (its mark) and ``finish`` write, and ``load`` never over data:
 it needs a database without tables, or one at 008 without rows. If it already holds the same file, it says so
 and writes nothing; if it holds anything else, it refuses.
 
 Output: codes, counts, dates and internal ids; never a value of a row, a password or a URL.
-Exit codes: 0 done; 1 warnings (preflight); 2 refused or not valid; 3 manual decision (preflight); 4 execution error.
+Exit codes: 0 done; 2 refused or not valid; 4 execution error; 11 and 13, codes 1 (warnings) and 3 (manual
+decision) of the preflight: Docker and Python also end with 1 when they cannot even run the command.
 """
 from __future__ import annotations
 
@@ -40,12 +42,15 @@ from app.core.startup_checks import EXPECTED_ALEMBIC_REVISION  # noqa: E402
 from scripts import import_json_history_rehearsal as rehearsal, preflight_migration as preflight  # noqa: E402
 from scripts.diagnose_seed_traces import ToolError, describe_error, make_engine, read_only_transaction  # noqa: E402
 
-OK, WARNINGS, REFUSED, MANUAL, FAILED = 0, 1, 2, 3, 4
+OK, WARNINGS, REFUSED, MANUAL, FAILED = 0, 11, 2, 13, 4
 LOAD_REVISION = rehearsal.IMPORT_REVISION
 MARK = 'sustituye: primer despliegue terminado'
+# The data were equal to the file before starting the application. From then on they may change: a cut between
+# starting and finishing resumes from here.
+COMPARED_MARK = 'sustituye: primer despliegue comprobado'
 # What the migration and the final check record. Anything else means that the application has been in use.
 OWN_OPERATIONS = ('LEGACY_MIGRATION', 'BACKUP_EXPORT')
-EMPTY, TO_LOAD, LOADED, MIGRATED, DONE, IN_USE, UNKNOWN = 'VACIA', 'SIN_CARGAR', 'CARGADA', 'MIGRADA', 'TERMINADA', 'EN_USO', 'DESCONOCIDA'
+EMPTY, TO_LOAD, LOADED, MIGRATED, COMPARED, DONE, IN_USE, UNKNOWN = 'VACIA', 'SIN_CARGAR', 'CARGADA', 'MIGRADA', 'COMPROBADA', 'TERMINADA', 'EN_USO', 'DESCONOCIDA'
 
 
 class Refused(Exception):
@@ -70,9 +75,16 @@ def read_state(connection) -> str:
         filled = any(connection.execute(text(f'SELECT EXISTS (SELECT 1 FROM {name})')).scalar() for name in (*rehearsal.EXPECTED_TABLES, 'email_logs'))
         return LOADED if filled else TO_LOAD
     if versions == [EXPECTED_ALEMBIC_REVISION]:
+        if (comment or '').startswith(COMPARED_MARK): return COMPARED
         kinds = [row[0] for row in connection.execute(text('SELECT DISTINCT kind FROM operations'))]
         return IN_USE if set(kinds) - set(OWN_OPERATIONS) else MIGRATED
     return UNKNOWN
+
+
+def leave_mark(connection, mark: str) -> None:
+    name = connection.engine.dialect.identifier_preparer.quote(connection.execute(text('SELECT current_database()')).scalar())
+    when = connection.execute(text("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI')")).scalar()
+    connection.execute(text(f"COMMENT ON DATABASE {name} IS '{mark} {when} UTC'"))
 
 
 def state(_args) -> int:
@@ -109,6 +121,17 @@ def check_json(_args) -> int:
     return OK
 
 
+def check_sync(_args) -> int:
+    """Without its ledger, the first sync would import every answer of the form again."""
+    try: ids = json.loads(sys.stdin.buffer.read().decode('utf-8-sig')).get('imported_ids')
+    except (UnicodeDecodeError, ValueError, AttributeError): ids = None
+    if not isinstance(ids, list) or not ids:
+        raise Refused('sync/data/imported_ids.json no contiene respuestas importadas: no es el del servidor anterior o está dañado. '
+                      'Si allí no se había sincronizado nunca, use la opción de desplegar sin estado del sync.')
+    print(f'Respuestas de EducaMadrid ya importadas: {len(ids)}.')
+    return OK
+
+
 def reflect(engine) -> MetaData:
     metadata = MetaData(); metadata.reflect(engine, only=list(rehearsal.EXPECTED_TABLES)); return metadata
 
@@ -136,6 +159,9 @@ def load(_args) -> int:
                 if differences(connection, metadata, rows): raise Refused('La base ya tiene otros datos, que no son los de este archivo: no se carga nada.')
                 print('Los datos de este archivo ya estaban cargados: no se ha escrito nada.')
                 return OK
+            # The server would write the offending values of a refused row in its log.
+            if connection.execute(text("SELECT current_setting('is_superuser')")).scalar() == 'on':
+                for setting in ('log_min_messages', 'log_min_error_statement'): connection.execute(text(f"SET LOCAL {setting} = 'panic'"))
             for name in rehearsal.EXPECTED_TABLES:
                 table = metadata.tables[name]
                 if rows[name]: connection.execute(table.insert(), rows[name])
@@ -159,9 +185,9 @@ def run_preflight(args) -> int:
     code = preflight.exit_code(checks)
     for check in checks:
         if check['status'] in (preflight.DETECTED, preflight.ERROR, preflight.NOT_EVALUABLE) and preflight.PRE in check['phases']:
-            print(f"  {check['code']}  {check['title']}: {check['count'] if check['count'] is not None else check['status']}  {', '.join(map(str, check['ids'][:20]))}")
+            print(f"  {check['code']}  {check['title']}: {check['count'] if check['count'] is not None else check['status']}  {', '.join(map(str, check['ids'][:20]))}{f" y {len(check['ids']) - 20} más" if len(check['ids']) > 20 else ''}")
     print(f'Validación previa: código {code}, {preflight.MEANING[code]}.')
-    return code
+    return {preflight.EXIT_WARNING: WARNINGS, preflight.EXIT_MANUAL: MANUAL}.get(code, code)
 
 
 def compare(_args) -> int:
@@ -170,7 +196,7 @@ def compare(_args) -> int:
     engine = make_engine(database_url())
     try:
         with engine.connect() as connection:
-            if (found := read_state(connection)) not in (MIGRATED, IN_USE, DONE): raise Refused(f'La base no está migrada (estado {found}).')
+            if (found := read_state(connection)) not in (MIGRATED, COMPARED, IN_USE, DONE): raise Refused(f'La base no está migrada (estado {found}).')
             metadata = MetaData(); metadata.reflect(engine, only=[rehearsal.AFTER_009.get(n, n) for n in rehearsal.EXPECTED_TABLES])
             expected = MetaData()
             for name in rehearsal.EXPECTED_TABLES:  # the old columns of each table, under its old name
@@ -180,11 +206,13 @@ def compare(_args) -> int:
             found_rows = rehearsal.compare_with_json(connection, expected, rehearsal.validate(tables, expected), rehearsal.AFTER_009)
             held = (sum(r['substitute_teacher_id'] is not None for r in tables['absences']) + sum(r['teacher_id'] is not None for r in tables['hallway_duties']))
             duties = connection.execute(text("SELECT count(*) FROM duty_assignments WHERE mode = 'LEGACY'")).scalar()
+        for name, in_file, in_base, differing in found_rows: print(f'  {name}: archivo {in_file}, base {in_base}, diferencias {differing}')
+        print(f'  guardias en el historial: archivo {held}, base {duties}')
+        if duties != held or any(differing for *_, differing in found_rows): raise Refused('La base migrada no es equivalente al archivo.')
+        if found == MIGRATED:
+            with engine.begin() as connection: leave_mark(connection, COMPARED_MARK)
     finally:
         engine.dispose()
-    for name, in_file, in_base, differing in found_rows: print(f'  {name}: archivo {in_file}, base {in_base}, diferencias {differing}')
-    print(f'  guardias en el historial: archivo {held}, base {duties}')
-    if duties != held or any(differing for *_, differing in found_rows): raise Refused('La base migrada no es equivalente al archivo.')
     return OK
 
 
@@ -265,10 +293,8 @@ def finish(_args) -> int:
     try:
         with engine.begin() as connection:
             found = read_state(connection)
-            if found not in (MIGRATED, IN_USE, DONE): raise Refused(f'La base no está migrada (estado {found}).')
-            name = connection.engine.dialect.identifier_preparer.quote(connection.execute(text('SELECT current_database()')).scalar())
-            when = connection.execute(text("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI')")).scalar()
-            if found != DONE: connection.execute(text(f"COMMENT ON DATABASE {name} IS '{MARK} {when} UTC'"))
+            if found not in (COMPARED, DONE): raise Refused(f'La base no se ha comparado con el archivo (estado {found}).')
+            if found != DONE: leave_mark(connection, MARK)
     finally:
         engine.dispose()
     return OK
@@ -277,7 +303,7 @@ def finish(_args) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='python -m scripts.first_deployment', description=__doc__.split('\n\n')[0])
     commands = parser.add_subparsers(required=True, metavar='orden')
-    for name, run in (('check-env', check_env), ('check-json', check_json), ('state', state), ('load', load), ('preflight', run_preflight),
+    for name, run in (('check-env', check_env), ('check-json', check_json), ('check-sync', check_sync), ('state', state), ('load', load), ('preflight', run_preflight),
                       ('compare', compare), ('check', check), ('finish', finish)):
         command = commands.add_parser(name); command.set_defaults(run=run)
         if name == 'preflight': command.add_argument('--baseline', choices=sorted(preflight.BASELINES), default=preflight.DEFAULT_BASELINE)

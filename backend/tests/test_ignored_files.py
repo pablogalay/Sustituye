@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 REPO_DIR = Path(__file__).resolve().parents[2]
-PATTERNS = {'**/*.key', '**/*.age', '**/copia*.json', '**/informe-ensayo-*.md'}
+PATTERNS = {'**/*.key', '**/*.age', '**/copia*.json', '**/backup-*.json', '**/informe-ensayo-*.md'}
 
 
 @pytest.mark.parametrize('path', ['backend/.dockerignore', 'sync/.dockerignore', 'frontend/.dockerignore', '.gitignore'])

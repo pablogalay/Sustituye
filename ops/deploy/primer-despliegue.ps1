@@ -111,6 +111,8 @@ function Read-Secretos {
     foreach ($clave in @($env:POSTGRES_PASSWORD) + @($script:claves.Values)) {
         if ($clave -notmatch '^[A-Za-z0-9_-]{16,}$') { Stop-Despliegue 'Una contraseña de .env, .env.migrator o .env.deploy falta o no vale: 16 o más letras, cifras, «-» o «_».' }
     }
+    # Con otros signos, Compose y las tareas programadas podrían leer una contraseña distinta de la escrita.
+    if ((Get-Valor '.env' 'ADMIN_PASSWORD') -notmatch '^[A-Za-z0-9_-]{12,}$') { Stop-Despliegue 'ADMIN_PASSWORD en .env no vale: 12 o más letras sin acento, cifras, «-» o «_», sin comillas.' }
     if (-not (Get-Valor '.env' 'SUSTITUYE_TAG')) { Stop-Despliegue 'Falta SUSTITUYE_TAG en .env.' }
     $script:urlAdmin = "postgresql+psycopg://substitutions:$($env:POSTGRES_PASSWORD)@db:5432/substitutions"
 }
@@ -118,9 +120,9 @@ function Read-Secretos {
 function Invoke-Comprobaciones {
     Show-Paso '12. Comprobaciones finales'
     $env:DATABASE_URL = $urlApp
-    # La API puede tardar unos segundos en aceptar conexiones.
+    # La API y el sync pueden tardar unos segundos en aceptar conexiones.
     foreach ($intento in 1..30) {
-        Invoke-Compose @('exec', '-T', 'api', 'python', '-c', "import socket;exit(socket.socket().connect_ex(('127.0.0.1',8000))!=0)") @(0..255)
+        Invoke-Compose @('exec', '-T', 'api', 'python', '-c', "import socket;exit(any(socket.socket().connect_ex(a) for a in (('127.0.0.1',8000),(socket.gethostbyname('sync'),8080))))") @(0..255)
         if ($script:codigo -eq 0) { break }
         Start-Sleep -Seconds 1
     }
@@ -132,6 +134,8 @@ function Start-Despliegue {
     if (-not $Json) { Stop-Despliegue 'Falta -Json con el archivo exportado por la versión anterior.' }
     $ruta = [IO.Path]::Combine($desde, $Json)
     if (-not (Test-Path -LiteralPath $ruta -PathType Leaf)) { Stop-Despliegue 'No se puede leer el archivo de -Json.' }
+    # Windows PowerShell no sabe entregar por la entrada estándar un archivo con corchetes en la ruta.
+    if ("$ruta$repo" -match '[\[\]]') { Stop-Despliegue 'La ruta del JSON o la de esta carpeta tiene corchetes: cámbiele el nombre.' }
 
     Show-Paso '1. Requisitos y variables'
     Test-Requisitos; Read-Secretos
@@ -141,7 +145,9 @@ function Start-Despliegue {
     }
 
     # Antes de construir nada: en un servidor terminado las imágenes desplegadas no se cambian.
-    if (Invoke-Compose @('ps', '-q', 'db')) {
+    $nombre = "$(Invoke-Compose @('config') | Where-Object { $_ -match '^name: ' })".Substring(6)
+    if (Invoke-Docker @('volume', 'ls', '-q', '--filter', "label=com.docker.compose.project=$nombre", '--filter', 'label=com.docker.compose.volume=postgres_data')) {
+        Invoke-Compose @('up', '-d', '--wait', 'db')
         $marca = "$(Invoke-Compose ($psql + @('substitutions', '-At')) @(0) "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database();")"
         if ($marca.StartsWith('sustituye: primer despliegue terminado')) { Stop-Terminado }
     }
@@ -151,6 +157,7 @@ function Start-Despliegue {
     $env:DATABASE_URL = $urlAdmin
     Invoke-Compose ($herramienta + 'check-env')
     Send-Archivo $ruta ($herramienta + 'check-json')
+    if (-not $SinEstadoSync) { Send-Archivo (Join-Path $repo 'sync\data\imported_ids.json') ($herramienta + 'check-sync') }
 
     Show-Paso '3. Base de datos'
     Invoke-Compose @('up', '-d', '--wait', 'db')
@@ -159,9 +166,9 @@ function Start-Despliegue {
     Write-Host "Estado: $estado"
     switch ($estado) {
         'TERMINADA' { Stop-Terminado }
-        'EN_USO' { Stop-Despliegue 'La aplicación ya se ha usado con esta base: no se ha tocado nada. Para actualizarla, docs/acta-despliegue-1c.md.' }
+        'EN_USO' { Stop-Despliegue 'La aplicación ya se ha usado con esta base: no se han tocado sus datos. Lea «Si algo falla» en docs/primer-despliegue.md.' }
         'DESCONOCIDA' { Stop-Despliegue 'La base tiene datos que no son de este procedimiento: no se ha tocado nada.' }
-        default { if ($estado -notin 'VACIA', 'SIN_CARGAR', 'CARGADA', 'MIGRADA') { Stop-Despliegue 'No se reconoce el estado de la base.' } }
+        default { if ($estado -notin 'VACIA', 'SIN_CARGAR', 'CARGADA', 'MIGRADA', 'COMPROBADA') { Stop-Despliegue 'No se reconoce el estado de la base.' } }
     }
 
     Show-Paso '4. Roles y contraseñas'
@@ -171,12 +178,13 @@ function Start-Despliegue {
     foreach ($rol in $claves.Keys) { $sql += "ALTER ROLE $rol PASSWORD '$($claves[$rol])';`n" }
     Invoke-Compose ($psql + 'substitutions') @(0) $sql
 
-    if ($estado -ne 'MIGRADA') {
+    if ($estado -notin 'MIGRADA', 'COMPROBADA') {
         Show-Paso '5 y 6. Base en la revisión 008 y carga del JSON'
         Send-Archivo $ruta ($herramienta + 'load')
         Invoke-Compose ($herramienta + 'preflight') @(0..255)
-        if ($script:codigo -in 1, 3) {
-            if ($Aceptar -ne "$script:codigo") { Stop-Despliegue "La validación previa pide una decisión. Lea «La validación previa» en docs/primer-despliegue.md y, si se acepta, repita la orden con -Aceptar $script:codigo" }
+        if ($script:codigo -in 11, 13) {
+            $codigo = $script:codigo - 10
+            if ($Aceptar -ne "$codigo") { Stop-Despliegue "La validación previa pide una decisión. Lea «La validación previa» en docs/primer-despliegue.md y, si se acepta, repita la orden con -Aceptar $codigo" }
         } elseif ($script:codigo -ne 0) { Stop-Despliegue 'La validación previa impide migrar. Lea «La validación previa» en docs/primer-despliegue.md.' }
 
         Show-Paso '7. Propiedad de los objetos'
@@ -196,9 +204,11 @@ function Start-Despliegue {
 
     Show-Paso '10. Comprobación del historial y equivalencia con el JSON'
     $historial = Invoke-Compose ($python + @('-m', 'app.history_check')) @(0..255)
-    $historial | Where-Object { $_ -match '^(==|All)' } | ForEach-Object { Write-Host $_ }
-    if ($script:codigo -ne 0) { Stop-Despliegue 'El historial no pasa la comprobación.' }
-    Send-Archivo $ruta ($herramienta + 'compare')
+    $correcto = $script:codigo -eq 0
+    $historial | Where-Object { -not $correcto -or $_ -match '^(==|All)' } | ForEach-Object { Write-Host $_ }
+    if (-not $correcto) { Stop-Despliegue 'El historial no pasa la comprobación.' }
+    # Comprobada una vez, no se repite: desde el paso 11 los datos ya pueden cambiar con el uso.
+    if ($estado -ne 'COMPROBADA') { Send-Archivo $ruta ($herramienta + 'compare') }
 
     Show-Paso '11. Arranque'
     Invoke-Compose @('up', '-d', '--wait')

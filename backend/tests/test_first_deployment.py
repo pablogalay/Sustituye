@@ -2,6 +2,7 @@
 import io
 import json
 import re
+import types
 from pathlib import Path
 
 import pyrage
@@ -30,6 +31,12 @@ def test_any_other_file_is_refused_with_its_reason(data, said):
     with pytest.raises(tool.Refused, match=said): tool.read_payload(io.BytesIO(data))
 
 
+@pytest.mark.parametrize('data, code', [('{"imported_ids": ["1"]}', 0), ('{"imported_ids": []}', 2), ('{}', 2), ('[]', 2), ('{"imp', 2), ('{"imported_ids": "12"}', 2)])
+def test_the_ledger_of_the_sync_must_hold_answers(monkeypatch, data, code):
+    monkeypatch.setattr('sys.stdin', types.SimpleNamespace(buffer=io.BytesIO(data.encode())))
+    assert tool.main(['check-sync']) == code
+
+
 def good_environment() -> dict:
     return {'JWT_SECRET': 'j' * 40, 'ADMIN_EMAIL': 'jefatura@example.test', 'ADMIN_PASSWORD': 'p' * 12, 'SYNC_TRIGGER_TOKEN': 't' * 40, 'SYNC_API_TOKEN': 's' * 40,
             'APP_DATABASE_URL': f'postgresql+psycopg://sustituye_app:{"c" * 32}@db:5432/substitutions'}
@@ -51,6 +58,13 @@ def test_an_unexpected_error_never_quotes_its_message(monkeypatch, capsys):
     monkeypatch.setattr(tool, 'state', explode)
     assert tool.main(['state']) == tool.FAILED
     assert 'ana@' not in ''.join(capsys.readouterr())
+
+
+def test_the_codes_that_ask_for_a_decision_are_not_those_of_a_command_that_could_not_run():
+    assert not {tool.WARNINGS, tool.MANUAL} & {1, 2, 3, 125, 126, 127}
+    for kind in ('sh', 'ps1'):
+        text = (DEPLOY / f'primer-despliegue.{kind}').read_text(encoding='utf-8-sig')
+        assert str(tool.WARNINGS) in text and str(tool.MANUAL) in text
 
 
 def test_both_scripts_follow_the_same_steps_and_fill_the_whole_template():

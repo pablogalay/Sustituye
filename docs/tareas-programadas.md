@@ -122,7 +122,71 @@ Register-ScheduledTask -TaskName 'Sustituye-Limpieza' -Settings $ajustes `
     -Trigger (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At '22:00')
 ```
 
-Comprobación:
+### En un servidor nuevo
+
+Además de las cinco tareas anteriores:
+
+**Sincronización del resto del día.** En un servidor nuevo no existe `EducaMadridSubstitutionSync`. Se registra ya
+sin las 07:19, que hace la tarea de la mañana (no use para esto `sync/scripts/register_task_scheduler.ps1`, que las
+incluye):
+
+```powershell
+$horas = @('10:10', '13:33', '16:02' | ForEach-Object { New-ScheduledTaskTrigger -Weekly -DaysOfWeek $laborables -At $_ })
+$horas += New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday, Sunday -At '20:02'
+Register-ScheduledTask -TaskName 'EducaMadridSubstitutionSync' -Trigger $horas `
+    -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopOnIdleEnd -ExecutionTimeLimit (New-TimeSpan -Minutes 5)) `
+    -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$repo\sync\scripts\trigger_sync.ps1`"")
+```
+
+**Hora local todo el año.** Algunas versiones de Windows guardan la hora de estas órdenes en UTC, y tras el cambio
+de hora la tarea se ejecutaría una hora antes o después. Esto la deja en hora local:
+
+```powershell
+foreach ($tarea in Get-ScheduledTask -TaskName 'Sustituye-*', 'EducaMadridSubstitutionSync' -ErrorAction SilentlyContinue) {
+    foreach ($inicio in $tarea.Triggers) { $inicio.StartBoundary = ([datetime]$inicio.StartBoundary).ToString('s') }
+    Set-ScheduledTask -InputObject $tarea
+}
+```
+
+**Centro sin EducaMadrid.** No registre esa tarea ni use `manana.ps1`: la mañana es solo la generación. Con
+`manana.ps1`, el resumen avisaría cada día de que la sincronización ha fallado.
+
+```powershell
+Register-ScheduledTask -TaskName 'Sustituye-Manana' -Settings $ajustes -Action (New-JobAction 'daily-generation --trigger SCHEDULED') `
+    -Trigger (New-ScheduledTaskTrigger -Weekly -DaysOfWeek $laborables -At '07:19')
+```
+
+### En Linux
+
+Guarde este guion como `/usr/local/bin/sustituye-manana`, con permiso de ejecución, y ajuste la ruta:
+
+```bash
+#!/bin/bash
+cd /ruta/Sustituye || exit 1
+# 0: todo importado; 1: importado, con respuestas por revisar; otro: no se ha sincronizado
+docker compose exec -T sync python -m educamadrid_sync.run; case $? in 0|1) sync=OK ;; *) sync=FAILED ;; esac
+docker compose exec -T api python -m app.jobs daily-generation --trigger SCHEDULED --sync-status $sync
+```
+
+En un centro sin EducaMadrid, quite la línea de `sync` y `--sync-status $sync`, y no ponga las cuatro líneas de
+`educamadrid_sync` del archivo siguiente. Con `crontab -e`, en la cuenta que maneja Docker y con el servidor en la hora de
+Madrid (`timedatectl set-timezone Europe/Madrid`):
+
+```
+19 7 * * 1-5          /usr/local/bin/sustituye-manana
+45 7 * * 1-5          cd /ruta/Sustituye && docker compose exec -T api python -m app.jobs daily-generation --trigger CATCH_UP
+30,45 8 * * 1-5       cd /ruta/Sustituye && docker compose exec -T api python -m app.jobs session-close --trigger SCHEDULED
+*/15 9-15 * * 1-5     cd /ruta/Sustituye && docker compose exec -T api python -m app.jobs session-close --trigger SCHEDULED
+0 16 * * 1-5          cd /ruta/Sustituye && docker compose exec -T api python -m app.jobs session-close --trigger SCHEDULED
+0 23 * * *            cd /ruta/Sustituye && docker compose exec -T api python -m app.jobs daily-finalize --trigger SCHEDULED
+0 22 * * 0            cd /ruta/Sustituye && docker compose exec -T api python -m app.jobs idempotency-cleanup --trigger SCHEDULED
+10 10 * * 1-5         cd /ruta/Sustituye && docker compose exec -T sync python -m educamadrid_sync.run
+33 13 * * 1-5         cd /ruta/Sustituye && docker compose exec -T sync python -m educamadrid_sync.run
+2 16 * * 1-5          cd /ruta/Sustituye && docker compose exec -T sync python -m educamadrid_sync.run
+2 20 * * 0,6          cd /ruta/Sustituye && docker compose exec -T sync python -m educamadrid_sync.run
+```
+
+### Comprobación
 
 ```powershell
 Get-ScheduledTask -TaskName 'Sustituye-*' | Get-ScheduledTaskInfo | Select-Object TaskName, LastRunTime, LastTaskResult, NextRunTime

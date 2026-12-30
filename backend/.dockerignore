@@ -11,4 +11,5 @@ tests/
 **/*.key
 **/*.age
 **/copia*.json
+**/backup-*.json
 **/informe-ensayo-*.md

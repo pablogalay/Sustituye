@@ -43,8 +43,8 @@ reescribe, y cada corrección queda anotada.
 
 ## Conviene saber
 
-- Los datos anteriores se conservan, aunque de las guardias antiguas no consta si se hicieron: figuran como
-  asignadas.
+- Los datos anteriores se conservan. Las guardias ya pasadas aparecen como importadas del registro anterior y sin
+  verificar, porque entonces no se anotaba si se hacían. Se pueden confirmar o corregir.
 - El registro de correos empieza vacío si la aplicación se instala en un servidor nuevo: la exportación de la
   versión anterior no lo incluye.
 - El curso abierto es 2026-2027. No se admiten fechas a partir del 1 de septiembre de 2027 hasta que exista
